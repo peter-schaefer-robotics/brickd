@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111719">
+  <title>SO-101 Pick Test Bench</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <p class="context">MuJoCo simulation</p>
+        <h1>SO-101 Pick Test Bench</h1>
+        <p class="intro">Click any visible brick. Reset to try another brick from the same pose, or randomize for a new trial.</p>
+      </div>
+      <form id="setup" class="controls">
+        <label for="seed">Layout seed
+          <input id="seed" type="number" min="0" max="4294967295" step="1" required disabled>
+        </label>
+        <label for="count">Bricks
+          <select id="count" disabled>
+            <option>1</option><option>2</option><option>3</option>
+            <option>4</option><option>5</option><option>6</option>
+          </select>
+        </label>
+        <button id="reset" type="submit" disabled>Reset scene</button>
+        <button id="randomize" type="button" disabled>Randomize</button>
+      </form>
+    </header>
+
+    <section class="status" aria-label="Simulation controls and status">
+      <div class="readout" aria-live="polite">
+        <span class="light" id="light" aria-hidden="true"></span>
+        <div><strong id="phase">Loading</strong><p id="message">Connecting to MuJoCo…</p></div>
+      </div>
+      <div class="targets" id="targets" aria-label="Pick a brick using the keyboard"></div>
+      <div class="mode"><span>Controller</span><strong>SmolVLA</strong></div>
+    </section>
+
+    <section class="workbench" aria-label="Simulation cameras">
+      <figure>
+        <figcaption><span>Overhead camera</span><span class="caption-detail">Click to select</span></figcaption>
+        <div id="pick-area" class="view">
+          <img id="top" alt="Overhead camera showing the arm, bricks and receptacles">
+          <div id="markers" aria-hidden="true"></div>
+        </div>
+      </figure>
+      <figure>
+        <figcaption><span>Inspection camera</span></figcaption>
+        <div class="view"><img id="inspect" alt="Inspection camera showing the arm from the side"></div>
+      </figure>
+    </section>
+    <section class="results" aria-labelledby="trials-heading">
+      <div class="results-head">
+        <div><h2 id="trials-heading">Trial results</h2><p id="summary">No trials yet.</p></div>
+        <button id="export" type="button" disabled>Download CSV</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Layout seed</th><th>Bricks</th><th>Target</th><th>Outcome</th><th>Peak lift</th><th>Detail</th></tr></thead>
+          <tbody id="trials"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

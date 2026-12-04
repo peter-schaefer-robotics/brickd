@@ -1,0 +1,395 @@
+"""Local, interactive SO-101 pick-and-place in the lab's MuJoCo environment."""
+
+import argparse
+import base64
+import hmac
+import json
+import logging
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from queue import Queue
+from secrets import randbits
+from threading import Lock, Thread
+
+import cv2
+import numpy as np
+
+from src.common import target_prompt
+from src.control.fsm import Decision, Phase
+from src.control.policy import PolicyRunner
+from src.control.run_sim import SimExecutor
+from src.perception.detector import GTDetector
+from src.sim.env import SO101Env
+from src.sim.geometry import exposed
+from src.sim.randomizer import SCATTER_CAPACITY
+
+FILES = {
+    "/": ("click_pick.html", "text/html; charset=utf-8"),
+    "/style.css": ("click_pick.css", "text/css; charset=utf-8"),
+    "/app.js": ("click_pick.js", "text/javascript; charset=utf-8"),
+}
+DEFAULT_SEED = 91005
+DEFAULT_COUNT = 4
+logger = logging.getLogger(__name__)
+
+
+def jpeg(image):
+    ok, encoded = cv2.imencode(
+        ".jpg", cv2.cvtColor(image, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 80]
+    )
+    if not ok:
+        raise RuntimeError("Could not encode camera frame")
+    return base64.b64encode(encoded).decode("ascii")
+
+
+class Simulation:
+    def __init__(self, checkpoint):
+        self.checkpoint = checkpoint
+        self.lock = Lock()
+        self.commands = Queue()
+        self.state = {
+            "phase": "loading",
+            "revision": 0,
+            "generation": 0,
+            "seed": DEFAULT_SEED,
+            "count": DEFAULT_COUNT,
+            "targets": [],
+            "trials": [],
+            "selected": None,
+            "message": "Loading SmolVLA and MuJoCo…",
+        }
+        self.hit_map = None
+
+    def publish(self, **changes):
+        with self.lock:
+            self.state = {
+                **self.state,
+                **changes,
+                "revision": self.state["revision"] + 1,
+            }
+
+    def submit(self, path, request):
+        with self.lock:
+            if self.state["phase"] in {"running", "loading"}:
+                return "Wait for the current simulation action to finish."
+            if request.get("generation") != self.state["generation"]:
+                return "The scene changed. Try again on the current view."
+            if path in {"/api/reset", "/api/randomize"}:
+                count = request.get("count")
+                seed = randbits(32) if path == "/api/randomize" else request.get("seed")
+                if type(count) is not int or not 1 <= count <= SCATTER_CAPACITY:
+                    return f"Choose between 1 and {SCATTER_CAPACITY} bricks."
+                if type(seed) is not int or not 0 <= seed < 2**32:
+                    return "Enter a seed between 0 and 4294967295."
+                self.state = {
+                    **self.state,
+                    "seed": seed,
+                    "count": count,
+                    "phase": "loading",
+                    "selected": None,
+                    "message": "Resetting the scene…",
+                    "targets": [],
+                    "generation": self.state["generation"] + 1,
+                    "revision": self.state["revision"] + 1,
+                }
+                self.commands.put(("reset", (seed, count)))
+                return None
+
+            if self.state["phase"] != "ready":
+                return "Reset the scene before picking again."
+            x, y = request.get("x"), request.get("y")
+            if not all(
+                type(coord) in (int, float) and 0 <= coord < 1 for coord in (x, y)
+            ):
+                return "Click inside the overhead view."
+            h, w = self.hit_map.shape
+            index = int(self.hit_map[int(y * h), int(x * w)])
+            if index == 0:
+                return "Click directly on a visible brick."
+            target = self.state["targets"][index - 1]
+            self.state = {
+                **self.state,
+                "phase": "running",
+                "selected": target["label"],
+                "message": f"Picking brick {target['label']}…",
+                "revision": self.state["revision"] + 1,
+            }
+            self.commands.put(("pick", target))
+            return None
+
+    def run(self):
+        # Keep rendering and all MuJoCo state on the thread that owns the EGL context.
+        env = None
+        try:
+            import torch
+
+            torch.set_num_threads(4)
+            cv2.setNumThreads(1)
+            self.runner = PolicyRunner(self.checkpoint, self_contained=True)
+            if self.runner.kind != "smolvla":
+                raise ValueError("Expected a SmolVLA checkpoint")
+            env = SO101Env(dr_profile="nominal")
+            scene = (DEFAULT_SEED, DEFAULT_COUNT)
+            while True:
+                try:
+                    self.reset(env, scene)
+                except Exception:
+                    logger.exception("Could not reset the simulation")
+                    self.publish(
+                        phase="error",
+                        message="Could not load the scene. Try resetting.",
+                    )
+                command, value = self.commands.get()
+                if command == "stop":
+                    return
+                if command == "reset":
+                    scene = value
+                    continue
+                try:
+                    self.pick(env, value)
+                except Exception:
+                    logger.exception("Pick failed")
+                    self.publish(
+                        phase="error",
+                        message="The simulation stopped. Reset to try again.",
+                    )
+                command, value = self.commands.get()
+                if command == "stop":
+                    return
+                scene = value
+        except Exception:
+            logger.exception("Could not initialize the simulation")
+            self.publish(
+                phase="error",
+                message="Could not load MuJoCo or SmolVLA. Check the server log.",
+            )
+        finally:
+            if env is not None:
+                env.close()
+
+    def reset(self, env, scene):
+        seed, count = scene
+        obs, _ = env.reset(seed=seed, options={"task": 2, "brick_count": count})
+        rgb, _, seg, _, _ = env.camera("top", noise=False)
+        masks = {d.source_id: d.mask for d in GTDetector(env.model).detect(seg)}
+        hit_map = np.zeros(rgb.shape[:2], dtype=np.uint8)
+        targets = []
+        h, w = hit_map.shape
+        for brick in env.rnd.bricks:
+            mask = masks.get(brick.name)
+            if mask is None:
+                continue
+            y, x = np.nonzero(mask)
+            nearest = int(np.argmin((x - x.mean()) ** 2 + (y - y.mean()) ** 2))
+            targets.append(
+                {
+                    "id": brick.name,
+                    "label": chr(ord("A") + len(targets)),
+                    "x": (int(x[nearest]) + 0.5) / w,
+                    "y": (int(y[nearest]) + 0.5) / h,
+                }
+            )
+            hit_map[mask] = len(targets)
+        self.hit_map = hit_map
+        self.publish(
+            phase="ready",
+            targets=targets,
+            selected=None,
+            tick=0,
+            message="Click any visible brick in the overhead view.",
+            top=jpeg(rgb),
+            inspect=jpeg(obs["observation.images.inspect"]),
+        )
+
+    def pick(self, env, target):
+        brick_id = target["id"]
+        initial_z = env.brick_position(brick_id)[2]
+        lift = 0.0
+
+        def camera_frames():
+            for name in ("top", "inspect"):
+                env.renderer.update_scene(env.data, camera=name)
+                yield jpeg(env.renderer.render())
+
+        def frame():
+            nonlocal lift
+            lift = max(lift, float(env.brick_position(brick_id)[2] - initial_z))
+            if env.frame % 3:
+                return
+            top, inspect = camera_frames()
+            self.publish(top=top, inspect=inspect, tick=env.frame)
+
+        self.runner.rng.manual_seed(env.seed_value)
+        executor = SimExecutor(
+            env, "smolvla_multitask", self.runner, on_policy_tick=frame, sort_limit=240
+        )
+        graph = executor.scan()
+        node = next(
+            (
+                key
+                for key, item in graph["nodes"].items()
+                if item.get("source_id") == brick_id
+            ),
+            None,
+        )
+        success = False
+        if node is None or "bin_good" not in graph["bins"]:
+            detail = "The selected brick or destination could not be located."
+        else:
+            candidates = {
+                brick.name: env.brick_position(brick.name)
+                for brick in exposed(env, env.rnd.bricks)
+            }
+            candidates.setdefault(brick_id, env.brick_position(brick_id))
+            prompt = target_prompt(2, brick_id, candidates)
+            success = executor.execute(
+                Decision(Phase.SORT, prompt, node, "bin_good"), graph
+            )
+            detail = executor.guard.fault or (
+                "Placement verified"
+                if success
+                else "No placement within the 240-step limit"
+            )
+        wrong = [
+            brick.name
+            for brick in env.rnd.bricks
+            if brick.name != brick_id and env.settled_in_bin(brick.name, "bin_good")
+        ]
+        if wrong:
+            success = False
+            detail = f"Wrong brick placed: {', '.join(wrong)}"
+        message = (
+            "The selected brick is resting in the green receptacle."
+            if success
+            else detail
+        )
+        top, inspect = camera_frames()
+        self.publish(
+            phase="success" if success else "failed",
+            message=message,
+            tick=env.frame,
+            trials=[
+                *self.state["trials"],
+                {
+                    "seed": env.seed_value,
+                    "count": len(env.rnd.bricks),
+                    "target": brick_id,
+                    "label": target["label"],
+                    "outcome": "Placed" if success else "Miss",
+                    "lift_mm": round(lift * 1000, 1),
+                    "reason": detail,
+                },
+            ],
+            top=top,
+            inspect=inspect,
+        )
+
+
+class Handler(BaseHTTPRequestHandler):
+    def authenticated(self):
+        expected = self.server.authorization
+        supplied = self.headers.get("Authorization", "").encode("utf-8")
+        if expected is None or hmac.compare_digest(expected, supplied):
+            return True
+        self.send_response(HTTPStatus.UNAUTHORIZED)
+        self.send_header("WWW-Authenticate", 'Basic realm="SO-101 Pick Test Bench"')
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return False
+
+    def respond(self, status, data, content_type="application/json"):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_json(self, status, data):
+        self.respond(status, json.dumps(data).encode("utf-8"))
+
+    def do_GET(self):
+        if not self.authenticated():
+            return
+        path, _, query = self.path.partition("?")
+        if path in FILES:
+            name, content_type = FILES[path]
+            self.respond(
+                HTTPStatus.OK, Path(__file__).with_name(name).read_bytes(), content_type
+            )
+            return
+        if path == "/api/state":
+            with self.server.sim.lock:
+                state = self.server.sim.state
+            if query == f"after={state['revision']}":
+                self.respond(HTTPStatus.NO_CONTENT, b"")
+                return
+            self.send_json(HTTPStatus.OK, state)
+            return
+        self.send_error(HTTPStatus.NOT_FOUND)
+
+    def do_POST(self):
+        if not self.authenticated():
+            return
+        if self.path not in {"/api/pick", "/api/reset", "/api/randomize"}:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if (
+                self.headers.get_content_type() != "application/json"
+                or not 0 < length <= 1024
+            ):
+                raise ValueError
+            payload = json.loads(self.rfile.read(length))
+            if not isinstance(payload, dict):
+                raise TypeError
+        except (TypeError, ValueError):
+            self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid request."})
+            return
+        error = self.server.sim.submit(self.path, payload)
+        self.send_json(
+            HTTPStatus.CONFLICT if error else HTTPStatus.ACCEPTED, {"error": error}
+        )
+
+    def log_message(self, fmt, *args):
+        if not self.path.startswith("/api/state"):
+            super().log_message(fmt, *args)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=18766)
+    parser.add_argument("--checkpoint", required=True, type=Path)
+    parser.add_argument(
+        "--auth-file", type=Path, help="File containing one username:password line"
+    )
+    args = parser.parse_args()
+    expected = None
+    if args.auth_file:
+        credentials = args.auth_file.read_bytes().strip()
+        username, separator, password = credentials.partition(b":")
+        if not username or not separator or not password or b"\n" in credentials:
+            parser.error("--auth-file must contain one nonempty username:password line")
+        expected = b"Basic " + base64.b64encode(credentials)
+    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+        server.authorization = expected
+        server.sim = Simulation(args.checkpoint.resolve())
+        worker = Thread(target=server.sim.run, daemon=True)
+        worker.start()
+        print(
+            f"SO-101 click-to-pick: http://127.0.0.1:{server.server_port}/", flush=True
+        )
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.sim.commands.put(("stop", None))
+            worker.join(timeout=3)
+
+
+if __name__ == "__main__":
+    main()

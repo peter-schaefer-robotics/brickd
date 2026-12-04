@@ -6,6 +6,7 @@ from scipy.spatial.transform import Rotation
 from src.common import JOINTS
 
 MAX_BRICKS = 8
+SCATTER_CAPACITY = 6
 
 def s(a): return ' '.join(f'{float(v):.8g}' for v in a)
 def quat(r): return s(np.roll(r.as_quat(),1))
@@ -25,7 +26,7 @@ class Randomizer:
         self.c=cfg; self.r=np.random.default_rng(seed); self.physics_rng=np.random.default_rng(np.random.SeedSequence([seed,2026])); self.dr=profile=='full_dr'; self.held=held_out
     def u(self, bounds): return self.physics_rng.uniform(*bounds) if self.dr else sum(bounds)/2
     def jitter(self, scale, n): return self.physics_rng.uniform(-scale,scale,n) if self.dr else np.zeros(n)
-    def build(self, path, task):
+    def build(self, path, task, *, brick_count=None):
         c=self.c; r=self.r; b=c['brick']; rob=c['robot']; dr=c['randomization']; root=ET.parse(path).getroot()
         root.find('compiler').set('meshdir',str(path.parent/'assets'))
         opt=root.find('option'); opt.set('timestep',str(c['physics_dt'])); opt.set('gravity',s([0,0,-9.81*(1+self.jitter(dr['gravity_fraction'],1)[0])]))
@@ -81,6 +82,11 @@ class Randomizer:
         scenario=str(r.choice(['single','edge','scattered','stack','cluster','double'],p=[.12,.08,.28,.18,.27,.07])) if task in (0,-1) else ('cluster' if task==1 else ('double' if task==3 and r.random()<.35 else str(r.choice(['single','edge','scattered','stack']))))
         self.scenario=scenario; self.bricks=[]
         n={'single':1,'edge':1,'double':1,'stack':int(r.integers(2,4)),'scattered':int(r.integers(3,7)),'cluster':int(r.integers(4,MAX_BRICKS+1))}[scenario]
+        if brick_count is not None:
+            if type(brick_count) is not int or not 1 <= brick_count <= SCATTER_CAPACITY:
+                raise ValueError(f'expected 1 to {SCATTER_CAPACITY} scattered bricks')
+            self.scenario=scenario='scattered'
+            n=brick_count
         center=np.array([r.uniform(.225,.245),r.uniform(-.012,.012)]) if scenario!='edge' else np.array([r.uniform(.30,.32),r.uniform(-.035,.035)])
         if c['bins'].get('structural_bin') and scenario=='edge': center[0]=min(center[0],.285)
         # Piles use a near-contact grid with an outward-accessible perimeter. Scatter cells
@@ -97,7 +103,9 @@ class Randomizer:
             idx=0 if scenario in ('stack','cluster') else int(r.integers(2)); size=np.array(b['sizes'][idx]); double=active and i==fused_index; size[2]=b['double_height'] if double else size[2]
             xy=center.copy()
             if scenario=='cluster' and active: xy+=grid[i]*.0355
-            elif scenario=='scattered' and active: xy=scatter[i]+r.uniform(-.002,.002,2)
+            elif scenario=='scattered' and active:
+                jitter=.002 if brick_count is None else .006
+                xy=scatter[i]+r.uniform(-jitter,jitter,2)
             yaw=0. if scenario in ('cluster','stack') else r.uniform(-np.pi,np.pi)
             z=(last_top if scenario=='stack' else 0)+size[2]/2+.0008; last_top=z+size[2]/2
             defect=double or (task==3 and i==(n-1 if scenario=='stack' else 0)) or (task in (-1,0,4) and r.random()<.40); side_defect=(task==4 and i==(n-1 if scenario=='stack' else 0)) or (task!=3 and bool(r.integers(2)))

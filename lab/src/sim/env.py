@@ -21,7 +21,7 @@ class SO101Env(gym.Env):
         self.action_space=gym.spaces.Box(np.array([-1.91986,-1.74533,-1.69,-1.65806,-2.74385,-.17453],np.float32),np.array([1.91986,1.74533,1.69,1.65806,2.84121,1.74533],np.float32))
     def reset(self,*,seed=None,options=None):
         super().reset(seed=seed); self.close(); self.task=(options or {}).get('task',0); self.seed_value=int(seed if seed is not None else self.np_random.integers(2**31)); self.rnd=Randomizer(self.cfg,self.seed_value,self.profile,self.held_out)
-        xml=self.rnd.build(self.assets,self.task); key=(self.seed_value,self.task,self.profile,self.held_out,xml)
+        xml=self.rnd.build(self.assets,self.task,brick_count=(options or {}).get('brick_count')); key=(self.seed_value,self.task,self.profile,self.held_out,xml)
         # Repeated identical seeds reuse the compiled model. New geometry/inertial
         # randomization is compiled to preserve MuJoCo collision BVH correctness.
         if self.model_key!=key:

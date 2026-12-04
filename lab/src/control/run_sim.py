@@ -10,7 +10,7 @@ from src.perception.anomaly import AnomalyFusion,MarkerBaseline,OVAnomaly
 from src.perception.detector import GTDetector,RFDETRDetector,YOLODetector
 
 class SimExecutor:
-    def __init__(self,env,mode='classical_ik',runner=None,detector=None,fusion=None,inspect_clean_top=True):
+    def __init__(self,env,mode='classical_ik',runner=None,detector=None,fusion=None,inspect_clean_top=True,*,on_policy_tick=None,sort_limit=600):
         from src.sim.ik_teacher import Teacher,IK
         from src.control.robot_interface import SimRobot
         from src.control.safety_watchdog import Watchdog
@@ -20,6 +20,7 @@ class SimExecutor:
             self.ik.d.qpos[:]=env.data.qpos; self.ik.d.qpos[env.qidx]=q; mj.mj_forward(env.model,self.ik.d); return self.ik.d.site_xpos[env.site].copy()
         self.guard=Watchdog(robot,env.limits,fk)
         self.guard.fk=fk; self.policy_latencies=[]
+        self.on_policy_tick=on_policy_tick; self.sort_limit=sort_limit
     def detections(self,rgb,seg): return self.detector.detect(seg if isinstance(self.detector,GTDetector) else rgb)
     def scan(self):
         e=self.e; normal=e.rnd.table_rotation[:,2]
@@ -41,10 +42,12 @@ class SimExecutor:
             obs=self.conditioning.prepare(e.observe()); start_inference=time.perf_counter(); chunk=self.runner.chunk(obs,prompt); self.policy_latencies.append(time.perf_counter()-start_inference)
             try:
                 for target in chunk:
+                    if e.frame-start>=limit: return False
                     cmd=self.guard.step(self.robot.get_observation(),target)
                     # The next policy chunk requests a fresh synchronized camera frame.
                     # Preserve camera noise sampling during domain-randomized rollouts.
                     self.teacher.obs,*_=e.step(cmd,observe=e.profile=='full_dr')
+                    if self.on_policy_tick is not None: self.on_policy_tick()
                     if on_frame is not None and on_frame(): break
                     if until(): return True
             except SafetyFault as exc:
@@ -110,7 +113,7 @@ class SimExecutor:
             def done():
                 expected=destination_for(next(b for b in e.rnd.bricks if b.name==physical),e.rnd.bins)
                 return target_bin==expected and e.settled_in_bin(physical,expected) and (decision.phase!=Phase.INSPECT or max_rotation>.8)
-            return self.policy_step(decision.prompt,done,600,update_inspection)
+            return self.policy_step(decision.prompt,done,self.sort_limit,update_inspection)
         hover=p+[0,0,c['teacher']['approach_height']]
         if not t.move(hover,yaw,opened,vertical_weight=.025):
             if not t.move(hover,None,opened,vertical_weight=.025): return False

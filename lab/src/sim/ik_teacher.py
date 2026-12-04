@@ -39,13 +39,15 @@ class IK:
         return best[1],best[0]
 
 class Teacher:
-    def __init__(self,env): self.e=env; self.ik=IK(env); self.frames=[]; self.local=[]; self.obs=None; self.record=True; self.encode=lambda row:row; self.prompt=TASKS[max(0,env.task)]; self.conditioning=PolicyConditioning(CanonicalView(**env.cfg['canonical_view']))
+    def __init__(self,env,*,on_step=None): self.e=env; self.ik=IK(env); self.frames=[]; self.local=[]; self.obs=None; self.record=True; self.encode=lambda row:row; self.prompt=TASKS[max(0,env.task)]; self.conditioning=PolicyConditioning(CanonicalView(**env.cfg['canonical_view'])); self.on_step=on_step
     def tick(self,q,local=False):
         e=self.e; q=e.q+np.clip(np.asarray(q)-e.q,-e.cfg['robot']['max_relative_target'],e.cfg['robot']['max_relative_target']); q=np.clip(q,*e.limits.T).astype(np.float32)
         if self.record:
             row=self.encode({**self.conditioning.prepare(self.obs),'action':q.copy(),'task':self.prompt}); self.frames.append(row)
             if local: self.local.append(row)
         self.obs,*_=e.step(q)
+        if self.on_step is not None:
+            self.on_step(self.obs)
     def hold(self,q,n,local=False):
         for _ in range(n): self.tick(q,local)
     def move(self,xyz,yaw=None,grip=None,local=False,tolerance=None,*,vertical_weight=.10):
