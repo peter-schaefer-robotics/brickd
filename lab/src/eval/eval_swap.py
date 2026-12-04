@@ -41,6 +41,8 @@ def evaluate(seeds: list[int],checkpoint: str|None=None,count: int=6,profile: st
                         from src.eval.preview_disturbance import write_frame
                         raw=e.observe();row=ex.prepare_policy(raw);write_frame(video,raw,row,f'{disturbance or "clean"} | tick {e.frame}')
                 ex=SimExecutor(e,'smolvla_multitask' if runner else 'classical_ik',runner,sort_limit=limit,adaptive_budget=adaptive_budget,semantic_monitor=semantic_monitor,on_policy_tick=on_tick if perturb or video is not None else None); graph=ex.scan(); target=next((k for k,n in graph['nodes'].items() if n['source_id']==b.name and not n['missed']),None)
+                # Tracking can expire the selected node while the arm occludes it.
+                target_xy=np.asarray(graph['nodes'][target]['pos_3d'][:2]).tolist() if target is not None else None
                 if runner:
                     runner.rng.manual_seed(seed); candidates={k:n['pos_3d'] for k,n in graph['nodes'].items() if not n['missed'] and not n.get('in_bin')}; ok=bool(target in candidates and ex.execute(Decision(Phase.SORT,target_prompt(2,target,candidates),target,'bin_good'),graph)); reason=ex.guard.fault
                 else:
@@ -51,7 +53,7 @@ def evaluate(seeds: list[int],checkpoint: str|None=None,count: int=6,profile: st
                 if video is not None:video.release()
                 if perturb:perturb.close()
                 wrong=[other.name for other in e.rnd.bricks if other.name!=b.name and any(e.settled_in_bin(other.name,d) for d in e.rnd.bins)]
-                rows.append({'seed':seed,'brick':b.name,'slot':e.rnd.scatter_slots[b.name],'target_xy':np.asarray(graph['nodes'][target]['pos_3d'][:2]).tolist() if target else None,'success':bool(ok and e.settled_in_bin(b.name,'bin_good') and not wrong and not ex.guard.fault and (perturb is None or perturb.valid)),'wrong':wrong,'fault':ex.guard.fault,'reason':reason,'steps':e.frame,'wall_seconds':time.perf_counter()-start,'rapl_package_joules':energy_delta(power),'latencies_ms':[v*1000 for v in ex.policy_latencies],'vla_actions':ex.vla_actions,'brick_size':np.asarray(b.size).tolist(),'bin_side':'left' if e.bin_position('bin_good')[1]>0 else 'right','bin_kind':e.rnd.bin_specs['bin_good']['kind'],'backbone':runner.kind if runner else 'classical_ik','disturbance':None,'calibration_offset_mm':calibration_offset_mm,'ik_fallback_actions':0,**(perturb.report() if perturb else {})}); print(json.dumps(rows[-1]),flush=True)
+                rows.append({'seed':seed,'brick':b.name,'slot':e.rnd.scatter_slots[b.name],'target_xy':target_xy,'success':bool(ok and e.settled_in_bin(b.name,'bin_good') and not wrong and not ex.guard.fault and (perturb is None or perturb.valid)),'wrong':wrong,'fault':ex.guard.fault,'reason':reason,'steps':e.frame,'wall_seconds':time.perf_counter()-start,'rapl_package_joules':energy_delta(power),'latencies_ms':[v*1000 for v in ex.policy_latencies],'vla_actions':ex.vla_actions,'brick_size':np.asarray(b.size).tolist(),'bin_side':'left' if e.bin_position('bin_good')[1]>0 else 'right','bin_kind':e.rnd.bin_specs['bin_good']['kind'],'backbone':runner.kind if runner else 'classical_ik','disturbance':None,'calibration_offset_mm':calibration_offset_mm,'ik_fallback_actions':0,**(perturb.report() if perturb else {})}); print(json.dumps(rows[-1]),flush=True)
     finally:e.close()
     return summarize(rows,oracle=not checkpoint,count=count)
 
