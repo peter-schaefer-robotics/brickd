@@ -1,0 +1,12 @@
+__pycache__/
+*.egg-info/
+.venv*/
+.cache/
+runs/
+checkpoints/
+MUJOCO_LOG.TXT
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
