@@ -17,7 +17,7 @@ class Decision:
     @property
     def target_bin_id(self): return self.destination
 class ScanFSM:
-    def __init__(self,inspect_clean_top=False): self.scanned=False; self.phase=Phase.SCAN; self.attempts={}; self.inspect_clean_top=inspect_clean_top
+    def __init__(self,inspect_clean_top=False): self.scanned=False; self.phase=Phase.SCAN; self.attempts={}; self.inspect_clean_top=inspect_clean_top; self.order_mode='greedy';self.joint_route=None
     def next(self,graph,fault=None,gripper_xyz=None):
         if fault: self.phase=Phase.RECOVER; return Decision(self.phase,None,None,None)
         if not self.scanned: self.phase=Phase.SCAN; return Decision(self.phase,TASKS[0],None,None)
@@ -27,7 +27,11 @@ class ScanFSM:
         touching={k for a,e,b in graph['edges'] if e=='TOUCHING' and a in candidates and b in candidates for k in (a,b)}
         topmost={a for a,e,b in graph['edges'] if e=='ON_TOP_OF' and a in candidates and b in nodes}
         isolated=set(candidates)-touching; gripper=np.asarray(gripper_xyz if gripper_xyz is not None else graph.get('gripper_xyz',[0,0,0]))
-        def nearest(keys): return min(keys,key=lambda k:(np.linalg.norm(candidates[k]['pos_3d']-gripper),k))
+        def nearest(keys):
+            if self.order_mode=='energy_optimal' and self.joint_route and len(keys)>1:
+                selected=self.joint_route(graph,keys,{k:sort(k)[2] for k in keys})
+                if selected is not None:return selected
+            return min(keys,key=lambda k:(np.linalg.norm(candidates[k]['pos_3d']-gripper),k))
         def structural(n): return 'height outlier' in n.get('anomaly_reason','')
         def sort(key):
             n=candidates[key]; status=n['anomaly_status']
@@ -58,8 +62,10 @@ class ScanController:
     """
     def __init__(self,capture,execute,graph,fusion,watchdog=None,gripper_xyz=None,table_z=0.,view=None):
         self.capture=capture; self.execute=execute; self.graph=graph; self.fusion=fusion; self.watchdog=watchdog; self.fsm=ScanFSM(); self.conditioning=PolicyConditioning(view); self.gripper_xyz=gripper_xyz; self.table_z=table_z
-    def policy_observation(self,raw,decision,graph):
+    def policy_observation(self,raw,decision,graph,carrying=False):
         if (self.conditioning.target_brick_id,self.conditioning.target_bin_id)!=(decision.target,decision.destination): self.conditioning.select(graph,decision.target,decision.destination)
+        if self.conditioning.retrack(graph,carrying=carrying):
+            if self.watchdog is not None: self.watchdog.cancel_pending()
         return self.conditioning.prepare(raw)
     def scan(self,frames=5):
         for _ in range(frames):
