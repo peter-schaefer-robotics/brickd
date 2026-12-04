@@ -34,7 +34,8 @@ from src.common import JOINTS, ROOT, config
 from src.sim import duplo
 
 MENAGERIE = ROOT / 'assets/so101/menagerie/so101.xml'
-CLASSES = ('good', 'circle', 'cross', 'tape', 'stain')
+CLASSES = ('good', 'circle', 'cross', 'mark', 'tape', 'stain')
+MARKS = ('line', 'triangle', 'asterisk', 'star5', 'star6', 'check', 'zigzag')  # class 'mark'; plus = rotated cross, minus = short line
 SYSTEMS = {  # stud pitch, brick and plate height, stud radius and height, wall, underside tube and post radius
     'duplo': dict(pitch=duplo.PITCH, brick=duplo.BRICK_H, plate=duplo.PLATE_H, stud_r=duplo.STUD_R,
                   stud_h=duplo.STUD_H, wall=.0016, tube=.0066, post=.0035),
@@ -108,6 +109,7 @@ class Brick:
     xy: list = field(default_factory=lambda: [0.0, 0.0])
     z: float = 0.0
     defect: str = 'good'
+    mark: str = ''              # shape of a 'mark' defect
     support: int = -1           # index of the brick it sits on
     covered: bool = False       # another brick sits on it
 
@@ -179,6 +181,8 @@ def sample_bricks(r, c, obstacles):
             continue
         if pose != 'upside_down' and r.random() < c['defects']['probability']:
             brick.defect = pick(r, c['defects']['types'])
+            if brick.defect == 'mark':
+                brick.mark = str(r.choice(MARKS))
         brick.name = f'brick{len(bricks)}'
         bricks.append(brick)
     for b_ in bricks:  # a brick that carries another one cannot be inspected from above
@@ -193,24 +197,50 @@ def smooth_noise(r, n, scale):
     return x / (np.abs(x).max() + 1e-9) * scale
 
 
-def strokes(kind, r, U, V):
+def wobble(a, b, r, amp, n=8):
+    """Hand-drawn stroke from a to b: points with smooth sideways noise."""
+    a, d = np.asarray(a, float), np.asarray(b, float) - np.asarray(a, float)
+    side = np.array([-d[1], d[0]]) / (np.linalg.norm(d) + 1e-12)
+    return a + np.linspace(0, 1, n)[:, None] * d + side * smooth_noise(r, n, amp)[:, None]
+
+
+def polyline(corners, r, amp, closed=True):
+    pts = list(corners) + ([corners[0]] if closed else [])
+    return np.concatenate([wobble(p, q, r, amp)[:-1] for p, q in zip(pts[:-1], pts[1:])] + [np.array([pts[-1]])])
+
+
+def strokes(shape, r, U, V):
     """Hand-drawn marker polylines in face coordinates; the face spans [-U, U] x [-V, V]."""
-    m = min(U, V)
-    if kind == 'cross':
-        centre = r.uniform(-.3, .3, 2) * [U - m * .5, V - m * .5]
-        t, lines = r.uniform(0, np.pi), []
-        for a in (t, t + np.pi / 2 + r.uniform(-.3, .3)):
-            dvec, h = np.array([np.cos(a), np.sin(a)]), r.uniform(.5, .95) * m
-            pts = centre + np.linspace(-h, h, 9)[:, None] * dvec
-            lines.append(pts + np.array([-dvec[1], dvec[0]]) * smooth_noise(r, 9, .05 * m)[:, None])
-        return lines
-    if kind == 'circle':
-        centre = r.uniform(-.25, .25, 2) * [U - m * .6, V - m * .6]
-        a = r.uniform(0, 2 * np.pi) + np.linspace(0, r.uniform(1.85, 2.1) * np.pi, 28)
-        rad = r.uniform(.4, .8) * m * (1 + smooth_noise(r, 28, .07))
-        e = r.uniform(.85, 1.15)
-        return [centre + np.c_[rad * np.cos(a) * e, rad * np.sin(a) / e]]
-    raise ValueError(f'unknown stroke kind {kind}')
+    size = r.uniform(.25, .95) * min(U, V)  # half size of the mark: small dot-like marks up to face-filling ones
+    centre = r.uniform(-1, 1, 2) * np.maximum([U - size, V - size], 0)
+    t, amp = r.uniform(0, 2 * np.pi), .04 * size
+    R = np.array([[np.cos(t), -np.sin(t)], [np.sin(t), np.cos(t)]])
+    at = lambda x, y: centre + R @ (size * np.array([x, y]))
+    ring = lambda k, n, o=0.0: at(np.cos(o + 2 * np.pi * k / n), np.sin(o + 2 * np.pi * k / n)) + r.normal(0, .06 * size, 2)
+    if shape == 'circle':  # not always closed, slightly elliptic
+        a = np.linspace(0, r.uniform(1.85, 2.1) * np.pi, 28)
+        rad, e = 1 + smooth_noise(r, 28, .07), r.uniform(.85, 1.15)
+        return [np.array([at(x, y) for x, y in zip(rad * np.cos(a) * e, rad * np.sin(a) / e)])]
+    if shape == 'cross':  # X or +, depending on the rotation
+        return [wobble(at(-h * np.cos(a), -h * np.sin(a)), at(h * np.cos(a), h * np.sin(a)), r, amp)
+                for a, h in ((0, r.uniform(.85, 1.15)), (np.pi / 2 + r.uniform(-.3, .3), r.uniform(.85, 1.15)))]
+    if shape == 'line':  # a long line or a short minus
+        h = r.uniform(.3, 1.0)
+        return [wobble(at(-h, 0), at(h, 0), r, amp)]
+    if shape == 'triangle':
+        return [polyline([ring(k, 3) for k in range(3)], r, amp)]
+    if shape == 'asterisk':  # annotation star: three crossing lines
+        return [wobble(at(-np.cos(a), -np.sin(a)), at(np.cos(a), np.sin(a)), r, amp) for a in np.arange(3) * np.pi / 3]
+    if shape == 'star5':  # five-pointed star drawn in one stroke
+        return [polyline([ring(2 * k, 5) for k in range(5)], r, amp)]
+    if shape == 'star6':  # six-pointed star: two triangles
+        return [polyline([ring(k, 3, o) for k in range(3)], r, amp) for o in (0, np.pi / 3)]
+    if shape == 'check':
+        return [polyline([at(-.6, .05), at(-.15, -.5), at(.65, .6)], r, amp, closed=False)]
+    if shape == 'zigzag':
+        n = int(r.integers(4, 7))
+        return [polyline([at(x, .35 * (-1) ** k) for k, x in enumerate(np.linspace(-1, 1, n))], r, amp, closed=False)]
+    raise ValueError(f'unknown mark {shape}')
 
 
 def up_face(brick):
@@ -244,11 +274,11 @@ def defect_geoms(brick, r, c):
     kind, dc, base = brick.defect, c['defects'], np.array(brick.rgb)
     dark = float(base @ [.299, .587, .114]) < .22
     geoms = []
-    if kind in ('circle', 'cross'):
-        width = d['pitch'] * r.uniform(*dc['ink_width'])
+    if kind in ('circle', 'cross', 'mark'):
+        width = float(np.exp(r.uniform(*np.log(dc['ink_width']))))  # absolute: fineliner to thick marker
         # nobody marks a black brick with a black marker: paint markers on dark bricks
         rgb = contrasting(r, dc['light_ink' if dark else 'ink'], base, 0) + r.uniform(-.03, .05)
-        for line in strokes(kind, r, U * .94, V * .94):
+        for line in strokes(brick.mark or kind, r, U * .94, V * .94):
             line = np.clip(line, [-U * .97, -V * .97], [U * .97, V * .97])
             for a, b in zip(line[:-1], line[1:]):
                 n = max(1, int(np.ceil(np.linalg.norm(b - a) / (d['pitch'] * .06))))
@@ -357,7 +387,7 @@ def scene_xml(scene, c, r):
     w, h, ss = c['image']['width'], c['image']['height'], c['image']['supersample']
     visual = root.find('visual') if root.find('visual') is not None else add(root, 'visual')
     add(visual, 'global', offwidth=w * ss, offheight=h * ss)
-    add(visual, 'quality', shadowsize=8192)
+    add(visual, 'quality', shadowsize=int(os.environ.get('VISION_SHADOWSIZE', 8192)))  # smaller for software rendering
     add(visual, 'map', znear=.005, shadowclip=.6)
     add(root, 'statistic', extent=1, center='.24 0 .05')  # the big table would otherwise blur shadow maps and depth
     a = scene['ambient']
@@ -679,6 +709,20 @@ def preview(out, n=8):
         cv2.imwrite(str(out / 'preview.jpg'), np.vstack(sheet))
 
 
+def make_textures(out, seed, n=48):
+    """The pool of table textures, identical for a given seed on every machine."""
+    c = config('vision_sim.yaml')
+    (Path(out) / 'textures').mkdir(parents=True, exist_ok=True)
+    r, paths = np.random.default_rng([seed, 99]), []
+    for k in range(n):
+        path = Path(out) / 'textures' / f'table{k:02d}.png'
+        img = make_texture(c['table']['kinds'][k % len(c['table']['kinds'])], r)
+        if not path.exists():
+            cv2.imwrite(str(path), img[..., ::-1])
+        paths.append(str(path))
+    return paths
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--out', default='datasets/vision_sim')
@@ -690,16 +734,7 @@ def main():
     if not MENAGERIE.is_file():
         raise SystemExit(f'{MENAGERIE} missing: run python assets/so101/fetch.py')
     out = Path(a.out).resolve()
-    c = config('vision_sim.yaml')
-    tex_dir = out / 'textures'
-    tex_dir.mkdir(parents=True, exist_ok=True)
-    r = np.random.default_rng([a.seed, 99])
-    textures = []
-    for k in range(48):
-        path = tex_dir / f'table{k:02d}.png'
-        if not path.exists():
-            cv2.imwrite(str(path), make_texture(c['table']['kinds'][k % len(c['table']['kinds'])], r)[..., ::-1])
-        textures.append(str(path))
+    textures = make_textures(out, a.seed)
     jobs = [(i, a.seed, str(out), textures) for i in range(a.start, a.start + a.scenes)]
     counts = {}
     with get_context('spawn').Pool(a.workers) as pool:

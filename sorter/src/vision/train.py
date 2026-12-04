@@ -2,7 +2,7 @@
 
   detect     YOLO11n-seg, one class "brick", trained on overhead and close-up frames. The box is the ROI
              the arm approaches; the mask gives position and yaw (src.perception.detector.YOLODetector).
-  classify   YOLO11n-cls on close-up crops: good, circle, cross, tape, stain.
+  classify   YOLO11n-cls on close-up crops: good, circle, cross, mark, tape, stain.
   patchcore  PatchCore (anomalib) fitted on good close-up crops only; it scores anything unusual.
   evaluate   sim test split and, with --real, folders of real images (<folder>/<class>/*.jpg). Real images
              run through the deployed chain: detector box -> square crop -> classifier, PatchCore and
@@ -20,7 +20,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-DEFECTS = ('circle', 'cross', 'tape', 'stain')
+DEFECTS = ('circle', 'cross', 'mark', 'tape', 'stain')
 DET_EPOCHS, DET_IMGSZ = 20, 640
 CLS_EPOCHS, CLS_IMGSZ = 20, 224
 PC_IMAGES, PC_SIZE, PC_CORESET, BACKBONE = 200, 256, 0.02, 'wide_resnet50_2'
