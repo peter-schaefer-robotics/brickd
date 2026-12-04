@@ -7,8 +7,18 @@
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
-      python = pkgs.python312;
-      ffmpeg = pkgs.ffmpeg_7;
+      studioUv = pkgs.stdenvNoCC.mkDerivation {
+        pname = "studio-uv";
+        version = "0.13.7";
+        src = pkgs.fetchurl {
+          url = "https://github.com/astral-sh/uv/releases/download/0.13.7/uv-x86_64-unknown-linux-musl.tar.gz";
+          sha256 = "287491da03f2a785c70fa75b13e1f849918c2f2b5415fe84876b8214eeb792f9";
+        };
+        dontBuild = true;
+        installPhase = ''
+          install -Dm755 uv "$out/bin/uv"
+        '';
+      };
       rerunView = pkgs.writeShellScriptBin "rerun-view" ''
         set -e
         viewer=$(uv run --locked python -c 'from pathlib import Path; import rerun_cli; print(Path(next(iter(rerun_cli.__path__))) / "rerun")')
@@ -31,18 +41,17 @@
         libxinerama
         libxkbcommon
         libusb1
+        libjpeg_turbo
         wayland
         udev
-        ffmpeg.lib
       ];
-    in {
-      devShells.${system}.default = pkgs.mkShell {
-        packages = [ python pkgs.uv ffmpeg pkgs.git pkgs.curl rerunView ];
-        UV_PYTHON = "${python}/bin/python3.12";
+      mkDevShell = { python, ffmpeg, uv, extraPackages } : pkgs.mkShell {
+        packages = [ python uv ffmpeg pkgs.git pkgs.curl ] ++ extraPackages;
+        UV_PYTHON = "${python}/bin/python3";
         UV_PYTHON_DOWNLOADS = "never";
         UV_NO_MANAGED_PYTHON = "1";
         shellHook = ''
-          export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath wheelLibraries}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath (wheelLibraries ++ [ ffmpeg.lib ])}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           # evdev looks for input headers directly when generating its bindings.
           export C_INCLUDE_PATH="${pkgs.linuxHeaders}/include''${C_INCLUDE_PATH:+:$C_INCLUDE_PATH}"
           export MUJOCO_GL="''${MUJOCO_GL:-egl}"
@@ -51,6 +60,21 @@
           export LIBGL_ALWAYS_SOFTWARE="''${LIBGL_ALWAYS_SOFTWARE:-1}"
           export PYNPUT_BACKEND="''${PYNPUT_BACKEND:-dummy}"
         '';
+      };
+    in {
+      devShells.${system} = {
+        default = mkDevShell {
+          python = pkgs.python312;
+          ffmpeg = pkgs.ffmpeg_7;
+          uv = pkgs.uv;
+          extraPackages = [ rerunView ];
+        };
+        studio = mkDevShell {
+          python = pkgs.python313;
+          ffmpeg = pkgs.ffmpeg_8;
+          uv = studioUv;
+          extraPackages = [ pkgs.nodejs_24 ];
+        };
       };
     };
 }
