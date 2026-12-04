@@ -33,7 +33,7 @@ SEED = 0
 def data_yaml(data, out):
     """YOLO data file pointing at the dataset's current location (it may have moved, e.g. to a cloud volume)."""
     path = out / 'detect_data.yaml'
-    path.write_text(f'path: {data / "detect"}\ntrain: train/images\nval: val/images\ntest: test/images\nnames:\n  0: brick\n')
+    path.write_text(f'path: {data / "detect"}\ntrain: train/images\nval: val/images\ntest: test/images\nnames:\n  0: brick\n  1: bin\n')
     return str(path)
 
 

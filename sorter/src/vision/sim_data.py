@@ -555,32 +555,36 @@ def render(renderer, d, name, option, ss, size):
 
 
 def instance_maps(m, seg):
-    """Per pixel: brick index or -1, and whether the pixel shows a defect decal."""
-    brick_of, anom = np.full(m.ngeom, -1), np.zeros(m.ngeom, bool)
+    """Per pixel: brick index or -1, whether it shows a defect decal, and receptacle index or -1."""
+    brick_of, anom, bin_of = np.full(m.ngeom, -1), np.zeros(m.ngeom, bool), np.full(m.ngeom, -1)
     for g in range(m.ngeom):
-        name = m.geom(g).name
+        name, body = m.geom(g).name, m.body(int(m.geom_bodyid[g])).name
         if name.startswith('brick'):
             brick_of[g], anom[g] = int(name[5:name.index('_')]), '_anom' in name
+        elif body.startswith('bin'):
+            bin_of[g] = int(body[3:])
     valid = (seg[..., 1] == int(mj.mjtObj.mjOBJ_GEOM)) & (seg[..., 0] >= 0)
     ids = np.where(valid, seg[..., 0], 0)
-    return np.where(valid, brick_of[ids], -1), valid & anom[ids]
+    return np.where(valid, brick_of[ids], -1), valid & anom[ids], np.where(valid, bin_of[ids], -1)
 
 
-def yolo_labels(bid, n, min_pixels=15):
-    """YOLO-seg polygons (class 0) for every brick with enough visible pixels."""
+def yolo_labels(bid, n, binid=None, nbins=0, min_pixels=15):
+    """YOLO-seg polygons for every brick (class 0) and receptacle (class 1) with enough visible pixels."""
     h, w = bid.shape
     lines, boxes = [], {}
-    for i in range(n):
-        mask = (bid == i).astype(np.uint8)
-        if mask.sum() < min_pixels:
-            continue
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        poly = cv2.approxPolyDP(max(contours, key=cv2.contourArea), 1.0, True).reshape(-1, 2)
-        if len(poly) < 3:
-            continue
-        ys, xs = np.nonzero(mask)
-        boxes[i] = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1, int(mask.sum())]
-        lines.append('0 ' + ' '.join(f'{px / w:.5f} {py / h:.5f}' for px, py in poly))
+    for cls, ids, count in ((0, bid, n), (1, binid, nbins)):
+        for i in range(count):
+            mask = (ids == i).astype(np.uint8)
+            if mask.sum() < min_pixels:
+                continue
+            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            poly = cv2.approxPolyDP(max(contours, key=cv2.contourArea), 1.0, True).reshape(-1, 2)
+            if len(poly) < 3:
+                continue
+            if cls == 0:
+                ys, xs = np.nonzero(mask)
+                boxes[i] = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1, int(mask.sum())]
+            lines.append(f'{cls} ' + ' '.join(f'{px / w:.5f} {py / h:.5f}' for px, py in poly))
     return lines, boxes
 
 
@@ -624,8 +628,8 @@ def generate_scene(job):
         target = np.r_[centre + eye[2] * np.tan(np.deg2rad(r.uniform(-tc['tilt'], tc['tilt'], 2))), 0]
         cam = set_camera(m, d, 'top', eye, target, r.uniform(-np.pi, np.pi), r.uniform(*tc['fovy']))
         rgb, seg = render(renderer, d, 'top', show_robot, ss, (w, h))
-        bid, _ = instance_maps(m, seg)
-        lines, boxes = yolo_labels(bid, len(bricks))
+        bid, _, binid = instance_maps(m, seg)
+        lines, boxes = yolo_labels(bid, len(bricks), binid, len(scene['bins']))
         write_detection(out, split, f'{stem}_top', sensor(rgb, r, c['sensor']), lines)
         meta['images'].append(dict(file=f'{stem}_top.jpg', view='top', camera=cam, boxes=boxes))
 
@@ -642,7 +646,7 @@ def generate_scene(job):
             eye = target + dist * np.array([np.sin(tilt) * np.cos(azimuth), np.sin(tilt) * np.sin(azimuth), np.cos(tilt)])
             cam = set_camera(m, d, 'closeup', eye, target, r.uniform(-np.pi, np.pi), fovy)
             rgb, seg = render(renderer, d, 'closeup', hide_robot, ss, (w, h))
-            bid, anom = instance_maps(m, seg)
+            bid, anom, binid = instance_maps(m, seg)
             photo = sensor(rgb, r, c['sensor'])
             name = f'{stem}_b{int(i)}'
             pixels = int((anom & (bid == i)).sum())  # visible defect pixels of this brick
@@ -657,7 +661,7 @@ def generate_scene(job):
                 cv2.imwrite(str(folder / f'{name}.jpg'), crop[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 95])
                 record['crop'] = f'inspect/{split}/{label}/{name}.jpg'
             if r.random() < cc['detect_fraction']:
-                lines, boxes = yolo_labels(bid, len(bricks))
+                lines, boxes = yolo_labels(bid, len(bricks), binid, len(scene['bins']))
                 write_detection(out, split, name, photo, lines)
                 record['boxes'] = boxes
             meta['images'].append(record)
@@ -744,7 +748,7 @@ def main():
                 counts[split][label] += 1
             if k % 50 == 0 or k == len(jobs):
                 print(f'{k}/{len(jobs)} scenes', flush=True)
-    (out / 'detect' / 'data.yaml').write_text(f'path: {out / "detect"}\ntrain: train/images\nval: val/images\ntest: test/images\nnames:\n  0: brick\n')
+    (out / 'detect' / 'data.yaml').write_text(f'path: {out / "detect"}\ntrain: train/images\nval: val/images\ntest: test/images\nnames:\n  0: brick\n  1: bin\n')
     summary = {split: {'detect_images': len(list((out / 'detect' / split / 'images').glob('*.jpg'))),
                        'closeups': dict(sorted(counts.get(split, {}).items()))} for split in ('train', 'val', 'test')}
     (out / 'summary.json').write_text(json.dumps(summary, indent=2))
