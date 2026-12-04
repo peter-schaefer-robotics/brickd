@@ -1,0 +1,85 @@
+[project]
+name = "intelhack"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "lerobot[dataset,training,viz,core-scripts,feetech,kinematics,smolvla,diffusion]==0.6.0",
+    "mujoco==3.3.7",  # Pinned by the upstream SO-101 tabletop scene.
+    "gymnasium",
+    "placo==0.9.15",
+    "pin==3.4.0",  # Placo's Pinocchio ABI.
+    "rerun-sdk",
+    "anomalib[cpu,openvino]==2.7.1",
+    "opencv-python-headless>=4.12,<4.14",
+    "scikit-image",
+    "scikit-learn",
+    "kornia",
+    "torch==2.10.0+cpu",
+    "torchvision==0.25.0+cpu",
+    "torchcodec==0.10.0",
+    "transformers",
+    "timm",
+    "ultralytics==8.4.220",
+    "onnx",
+    "onnxruntime",
+    "openvino",
+    "nncf",
+    "open3d",
+    "trimesh",
+    "huggingface-hub",
+    "datasets",
+    "pyarrow",
+    "av",
+    "numpy",
+    "scipy",
+    "pandas",
+    "matplotlib",
+    "plotly",
+    "jupyterlab",
+    "ipywidgets",
+]
+
+[project.optional-dependencies]
+molmoact2 = ["lerobot[molmoact2]==0.6.0"]
+
+[dependency-groups]
+dev = ["pytest", "ruff"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.uv]
+package = false
+python-downloads = "never"
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+required-environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchvision = { index = "pytorch-cpu" }
+torchcodec = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+# Both OpenCV wheel variants install the same cv2 files. Use the headless
+# provider required by LeRobot and Anomalib for YOLO as well.
+[[tool.uv.dependency-metadata]]
+name = "ultralytics"
+version = "8.4.220"
+requires-dist = [
+    "numpy>=1.23.0",
+    "matplotlib>=3.3.0",
+    "opencv-python-headless!=4.13.0.90,>=4.7.0",
+    "pillow>=7.1.2",
+    "requests>=2.23.0",
+    "torch>=1.8.0",
+    "torchvision>=0.9.0",
+    "psutil>=5.8.0",
+    "polars>=0.20.0",
+    "nvidia-ml-py>=12.0.0",
+    "ultralytics-thop>=2.2.4",
+    "ultralytics-platform>=0.1.102",
+]
