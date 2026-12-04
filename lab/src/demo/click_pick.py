@@ -5,6 +5,8 @@ import base64
 import hmac
 import json
 import logging
+import os
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -44,9 +46,9 @@ def jpeg(image):
 
 
 class Simulation:
-    def __init__(self, checkpoint, dino_ir=None, dino_device="GPU", wrist="grayscale"):
+    def __init__(self, checkpoint, dino_ir=None, dino_device="GPU", wrist="grayscale", device="auto"):
         self.checkpoint = checkpoint
-        self.dino_ir=dino_ir;self.dino_device=dino_device;self.wrist=wrist;self.reference_crops=[];self.enroll_seen=set();self.memory=None
+        self.dino_ir=dino_ir;self.dino_device=dino_device;self.wrist=wrist;self.device=device;self.reference_crops=[];self.enroll_seen=set();self.memory=None
         self.lock = Lock()
         self.commands = Queue()
         self.state = {
@@ -133,13 +135,15 @@ class Simulation:
         try:
             import torch
 
-            torch.set_num_threads(4)
+            torch.set_num_threads(min(12, os.cpu_count() or 4))
             cv2.setNumThreads(1)
-            self.runner = PolicyRunner(self.checkpoint, self_contained=True)
+            dev = ("cuda" if torch.cuda.is_available() else "cpu") if self.device == "auto" else self.device
+            self.runner = PolicyRunner(self.checkpoint, device=dev, self_contained=True)
             if self.dino_ir:
                 from src.perception.inspection_planner import PatchMemory,DinoOVEncoder
                 self.memory=PatchMemory(DinoOVEncoder(self.dino_ir,self.dino_device))
             env = SO101Env(dr_profile="nominal", held_out=True,wrist_color_mode=self.wrist)
+            env.cfg["brick"]["kinds"] = {"brick_2x2": 1.0, "brick_2x4": 1.0}  # normal blocks only
             scene = (DEFAULT_SEED, DEFAULT_COUNT)
             while True:
                 try:
@@ -239,17 +243,33 @@ class Simulation:
                 env.renderer.update_scene(env.data, camera=name)
                 yield jpeg(env.renderer.render())
 
+        base = []
+
+        def rel(t):
+            if not base:
+                base.append(t)
+            return t - base[0]
+
+        period = 1.0 / env.fps
+        deadline = [time.monotonic()]
+
         def frame():
             nonlocal lift
+            # Real-time pacing: one control tick per 1/fps seconds. Inference pauses
+            # the sim clock, so slow chunks never get fast-forwarded afterwards.
+            now = time.monotonic()
+            deadline[0] = now if now - deadline[0] > 2 * period else deadline[0] + period
+            if deadline[0] > now:
+                time.sleep(deadline[0] - now)
             lift = max(lift, float(env.brick_position(brick_id)[2] - initial_z))
             if env.frame % 3:
                 return
             top, inspect = camera_frames()
-            self.publish(top=top, inspect=inspect, tick=env.frame)
+            self.publish(top=top, inspect=inspect, tick=rel(env.frame))
 
         self.runner.rng.manual_seed(env.seed_value)
         executor = SimExecutor(
-            env, "smolvla_multitask", self.runner, on_policy_tick=frame, sort_limit=240, on_chunk=lambda tick,phase,latency:self.publish(tick=tick, fsm_phase=phase, chunk_latency_ms=None if latency is None else round(latency*1000), inferring=latency is None)
+            env, "smolvla_multitask", self.runner, on_policy_tick=frame, sort_limit=360, on_chunk=lambda tick,phase,latency:self.publish(tick=rel(tick), fsm_phase=phase, chunk_latency_ms=None if latency is None else round(latency*1000), inferring=latency is None)
         )
         if self.memory is not None and self.memory.bank is not None:
             from src.perception.anomaly import AnomalyFusion
@@ -278,7 +298,7 @@ class Simulation:
             detail = executor.guard.fault or (
                 "Placement verified"
                 if success
-                else "No placement within the 240-step limit"
+                else "No placement within the 360-step limit"
             )
         wrong = [
             brick.name
@@ -297,7 +317,7 @@ class Simulation:
         self.publish(
             phase="success" if success else "failed",
             message=message,
-            tick=env.frame,
+            tick=rel(env.frame),
             trials=[
                 *self.state["trials"],
                 {
@@ -392,7 +412,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=18766)
     parser.add_argument("--checkpoint", required=True, type=Path)
-    parser.add_argument("--dino-ir",type=Path);parser.add_argument("--dino-device",default="GPU");parser.add_argument("--wrist-color-mode",choices=["rgb","grayscale"],default="grayscale")
+    parser.add_argument("--dino-ir",type=Path);parser.add_argument("--dino-device",default="GPU");parser.add_argument("--wrist-color-mode",choices=["rgb","grayscale"],default="rgb");parser.add_argument("--device",choices=["auto","cuda","cpu"],default="auto")
     parser.add_argument(
         "--auth-file", type=Path, help="File containing one username:password line"
     )
@@ -410,7 +430,7 @@ def main():
             parser.error(f'Port {args.port} already in use; check ss -ltnp or stop previous click_pick server (this PID {os.getpid()})')
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
         server.authorization = expected
-        server.sim = Simulation(args.checkpoint.resolve(),args.dino_ir,args.dino_device,args.wrist_color_mode)
+        server.sim = Simulation(args.checkpoint.resolve(),args.dino_ir,args.dino_device,args.wrist_color_mode,args.device)
         worker = Thread(target=server.sim.run, daemon=True)
         worker.start()
         print(

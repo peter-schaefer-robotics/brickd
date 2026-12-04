@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 from src.common import CAMERAS,TASKS,task_index
 LOW=np.array([-1.91986,-1.74533,-1.69,-1.65806,-2.74385,-.17453]); HIGH=np.array([1.91986,1.74533,1.69,1.65806,2.84121,1.74533])
-def validate_frames(rows,dim,h,w,wrist='grayscale'):
+def validate_frames(rows,dim,h,w,wrist='grayscale',*,cameras=CAMERAS,wrist_size=None):
     from src.data.generate_dataset import decode_frame
     if not rows: raise ValueError('empty episode')
     task=rows[0]['task']
@@ -15,18 +15,22 @@ def validate_frames(rows,dim,h,w,wrist='grayscale'):
         if action.shape!=(6,) or action.dtype!=np.float32 or not np.isfinite(action).all() or np.any(action<LOW-.001) or np.any(action>HIGH+.001): raise ValueError('invalid action')
         if row['task']!=task: raise ValueError('invalid task')
         task_index(task)
-        for k in CAMERAS:
+        for k in cameras:
             im=row['observation.images.'+k]
-            if im.shape!=((256,256,3) if k=='top' else (h,w,3)) or im.dtype!=np.uint8: raise ValueError('invalid camera')
+            expected=(256,256,3) if k=='top' else ((wrist_size,wrist_size,3) if k=='wrist' and wrist_size else (h,w,3))
+            if im.shape!=expected or im.dtype!=np.uint8: raise ValueError('invalid camera')
             if k=='wrist' and wrist=='grayscale' and not (np.array_equal(im[...,0],im[...,1]) and np.array_equal(im[...,1],im[...,2])): raise ValueError('wrist not grayscale')
 
 def validate(root,local=False):
     import pyarrow.parquet as pq
     root=Path(root); info=json.loads((root/'meta/info.json').read_text()); f=info['features']; dim=f['observation.state']['shape'][0]
     if info['fps']!=30 or dim not in (13,19,25) or f['action']['shape']!=[6] or info['codebase_version']!='v3.0': raise ValueError('incorrect v3 schema')
-    cams=('wrist',) if local else CAMERAS
+    cams=('wrist',) if local else tuple(k for k in CAMERAS if 'observation.images.'+k in f)
+    if not local and 'top' not in cams: raise ValueError('camera schema mismatch: top view missing')
     for k in cams:
-        if f['observation.images.'+k]['shape']!=([3,256,256] if k=='top' else [3,480,640]): raise ValueError('camera schema mismatch')
+        shape=f['observation.images.'+k]['shape']
+        ok=shape==[3,256,256] if k=='top' else (shape==[3,480,640] or (k=='wrist' and shape[0]==3 and shape[1]==shape[2]))
+        if not ok: raise ValueError('camera schema mismatch')
     data=sorted((root/'data').rglob('*.parquet')); n=0; prev={}; tasks=Counter()
     for path in data:
         for batch in pq.ParquetFile(path).iter_batches(columns=['observation.state','action','episode_index','timestamp','task_index']):

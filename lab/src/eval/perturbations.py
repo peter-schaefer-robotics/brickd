@@ -26,7 +26,7 @@ class ExternalDisturbance:
             jaws=set()
             for c in e.data.contact[:e.data.ncon]:
                 bodies=[int(e.model.geom_bodyid[g]) for g in (c.geom1,c.geom2)]
-                if self.bid in bodies:jaws.update(e.model.body(b).name for b in bodies if b!=self.bid)
+                if self.bid in bodies:jaws.update(e.jaw_bodies.get(b,e.model.body(b).name) for b in bodies if b!=self.bid)
             grasped={'gripper','moving_jaw_so101_v1'}<=jaws
         if s.ready(float(np.linalg.norm(delta[:2])),float(delta[2]),float(p[2]-self.initial[2]),grasped):s.started=True;self.origin=p.copy()
         if not s.started or s.completed:return

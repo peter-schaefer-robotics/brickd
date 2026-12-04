@@ -25,7 +25,7 @@ class MixedBatchSampler:
             ids=np.r_[self.rng.integers(self.nr,size=nr),self.nr+self.rng.integers(self.ns,size=ns)];self.rng.shuffle(ids);yield ids.tolist()
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--sim-root');p.add_argument('--sim-repo-id',default='local/so101_sim');p.add_argument('--real-fraction',type=float,default=.7);p.add_argument('--swap-every',type=int,default=0);p.add_argument('--swap-patience',type=int,default=2);p.add_argument('--swap-seeds',type=int,nargs='+',default=[91000,91001]);p.add_argument('--swap-device',default='cpu');p.add_argument('--swap-wrist',choices=['rgb','grayscale'],default='grayscale'); a,rest=p.parse_known_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--sim-root');p.add_argument('--sim-repo-id',default='local/so101_sim');p.add_argument('--real-fraction',type=float,default=.7);p.add_argument('--swap-every',type=int,default=0);p.add_argument('--swap-patience',type=int,default=2);p.add_argument('--swap-seeds',type=int,nargs='+',default=[91000,91001]);p.add_argument('--swap-device',default='cpu');p.add_argument('--swap-wrist',choices=['rgb','grayscale'],default='rgb'); a,rest=p.parse_known_args()
     import torch, importlib.metadata
     from lerobot.scripts import lerobot_train as lt
     if importlib.metadata.version('lerobot')!='0.4.4':raise RuntimeError('co-training adapter requires lerobot==0.4.4')

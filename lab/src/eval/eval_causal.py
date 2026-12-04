@@ -31,7 +31,7 @@ def evaluate(checkpoint: str,seeds: list[int],device: str='cpu',count: int=4,wri
     try:
         for seed in seeds:
             for condition in CONDITIONS:
-                e.reset(seed=seed,options={'task':2,'brick_count':count});ex=SimExecutor(e,'smolvla_multitask',runner,sort_limit=240);g=ex.scan();nodes={k:n for k,n in g['nodes'].items() if not n['missed'] and not n.get('in_bin')};physical=sorted(e.rnd.bricks,key=lambda b:e.rnd.scatter_slots[b.name]);ids={letter:next((k for k,n in nodes.items() if n['source_id']==b.name),None) for letter,b in zip(('A','B'),(physical[0],physical[-1]))};label='/'.join(v or 'None' for v in condition)
+                e.reset(seed=seed,options={'task':2,'brick_count':count});ex=SimExecutor(e,'smolvla_multitask',runner,sort_limit=360);g=ex.scan();nodes={k:n for k,n in g['nodes'].items() if not n['missed'] and not n.get('in_bin')};physical=sorted(e.rnd.bricks,key=lambda b:e.rnd.scatter_slots[b.name]);ids={letter:next((k for k,n in nodes.items() if n['source_id']==b.name),None) for letter,b in zip(('A','B'),(physical[0],physical[-1]))};label='/'.join(v or 'None' for v in condition)
                 if None in ids.values():rows.append({'seed':seed,'condition':label,'outcome':'none','reason':'target not observed'});continue
                 lang,vis,num=condition;target=ids[lang];ex.causal=CausalCondition(nodes[ids[vis]] if vis else None,nodes[ids[num]]);runner.rng.manual_seed(seed);prompt=target_prompt(2,target,{k:n['pos_3d'] for k,n in nodes.items()});ex.execute(Decision(Phase.SORT,prompt,target,'bin_good'),g)
                 placed=[b.name for b in e.rnd.bricks if any(e.settled_in_bin(b.name,d) for d in e.rnd.bins)];a,b=physical[0].name,physical[-1].name

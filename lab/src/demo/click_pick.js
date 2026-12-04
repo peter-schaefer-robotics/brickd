@@ -65,7 +65,7 @@ function display(next) {
   state = next;
   if (state.top) topImage.src = `data:image/jpeg;base64,${state.top}`;
   if (state.inspect) inspect.src = `data:image/jpeg;base64,${state.inspect}`;
-  const title = state.phase === "running" ? `Picking brick ${state.selected} · Tick ${state.tick ?? 0} / 240 · ${state.fsm_phase ?? "SORT"} · ${state.inferring ? "Inferring…" : `${state.chunk_latency_ms ?? "–"} ms/chunk`}` : labels[state.phase];
+  const title = state.phase === "running" ? `Picking brick ${state.selected} · Tick ${state.tick ?? 0} / 360 · ${state.fsm_phase ?? "SORT"} · ${state.inferring ? "Inferring…" : `${state.chunk_latency_ms ?? "–"} ms/chunk`}` : labels[state.phase];
   if (phase.textContent !== title) phase.textContent = title;
   if (message.textContent !== state.message) message.textContent = state.message;
   light.dataset.phase = state.phase;

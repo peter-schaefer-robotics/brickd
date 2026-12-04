@@ -23,7 +23,15 @@ robot:
 brick:
   scatter_x: [0.162, 0.225, 0.288]
   scatter_y: [-0.042, 0.042]
-  scatter_jitter: 0.002
+  # Per-slot xy jitter (m) and yaw policy; layouts are rejection-sampled to keep
+  # min_clearance (m) between footprints so the open jaws fit between neighbours.
+  scatter_jitter: 0.015
+  scatter_yaw: full          # full | legacy (legacy: 2x4 within pi/2 +- 0.22 rad)
+  min_clearance: 0.018
+  scatter_x_range: [0.160, 0.295]  # reach envelope for jittered slots (folded arm saturates nearer the base)
+  balanced_sizes: true       # alternate 2x2 / 2x4 when kinds are only the two box bricks
+  # Scattered-scene shape mix (src/sim/duplo.py): bricks, flat plate, 45-degree slope, curved bricks.
+  kinds: {brick_2x2: 0.28, brick_2x4: 0.28, plate_2x4: 0.11, slope_2x2: 0.09, curved_2x2: 0.08, curved_2x3: 0.08, curved_2x4: 0.08}
   sizes: [[0.0318, 0.0318, 0.0237], [0.0636, 0.0318, 0.0237]]
   masses: [0.008, 0.016]
   mass_ranges: [[0.005, 0.025], [0.010, 0.045]]
@@ -35,7 +43,7 @@ brick:
   max_bricks: 8
   solref_time: [0.008, 0.018]
   solimp_width: [0.0007, 0.002]
-  height_reject: 0.034
+  height_reject: 0.036        # top above this = possible hidden stack (1.5-brick slopes reach 33.5 mm)
   colors: [[0.8,0.07,0.07], [0.06,0.38,0.85], [0.95,0.75,0.06], [0.07,0.65,0.2]]
 bins:
   inner_half: [0.078, 0.055]
@@ -72,14 +80,49 @@ safety:
   stall_ticks: 8
   empty_closed: -0.10
   max_observation_age: 0.15
+gripper:
+  model: rigid               # rigid | flex (compliant TPU fin-ray style pads, src/sim/gripper.py)
+  flex:
+    proud_m: 0.0015          # pad sits this far inward of the rigid finger; TPU compression limit
+    slide_stiffness: 4000.0  # N/m normal compliance (~2 mm at a 8 N squeeze)
+    slide_damping: 4.0       # N s/m
+    slide_armature: 0.05     # kg, numerical stability at dt=2 ms
+    hinge_stiffness: 1.0     # N m/rad fin-ray wrap about the gripper axis
+    hinge_damping: 0.004
+    hinge_armature: 2.0e-5   # kg m^2
+    hinge_range_deg: 12
+    stiffness_scale: [0.7, 1.3]
+    friction: [0.9, 1.3]     # TPU on ABS
+    solref: [0.012, 1]
+    solimp: [0.85, 0.95, 0.003]
 teacher:
   scan_waypoints: [[0.20, -0.075, 0.085], [0.25, 0.0, 0.085], [0.20, 0.075, 0.085]]
   position_tolerance: 0.013
   waypoint_timeout_frames: 120
-  settle_frames: 22
+  settle_frames: 22           # cap for the contact-terminated grasp hold
+  grasp_stable_frames: 3      # bilateral contact + low gripper speed for this many frames ends the hold
+  grasp_gripper_speed: 0.3    # rad/s
+  release_cap_frames: 20      # cap for the release hold; ends once the jaws lose the brick
+  release_clear_frames: 3
+  final_hold_frames: 4        # recorded frames after retreat; settling is verified unrecorded
+  verify_frames: 30           # unrecorded physics frames allowed to verify bin settlement
+  joint_speed: 2.0            # rad/s peak for joint-space min-jerk moves
+  cartesian_speed: 0.35       # m/s peak for Cartesian min-jerk lines
+  descent_speed: 0.20         # m/s peak for the final grasp descent
+  min_move_s: 0.2
+  settle_cap_frames: 45       # convergence frames allowed after a trajectory ends (torque-limited lag)
   approach_height: 0.055
+  approach_clearance: 0.10    # first hover height above the target (clears neighbours)
+  grasp_open: 0.45            # pre-shaped jaw opening for grasps (~55 mm gap; robot.open is ~87 mm)
   transport_height: 0.115
   singulation_push: 0.035
   singulation_clearance: 0.020
   singulation_height: 0.010
   singulation_step: 0.004
+dataset:
+  cameras: [top, wrist]       # inspect is not a policy input for pick-and-place skills
+  wrist_size: 256             # stored square wrist resolution (null keeps 480x640)
+oracle_gate:                  # classical-IK teacher on held-out seeds 91000-91009 (60 episodes)
+  min_cell: 0.6               # per scatter slot; far row is hardest (measured: 0.6-1.0)
+  min_mean: 0.8               # measured: 0.87
+  max_fault_rate: 0.08        # watchdog trips on the teacher (measured: 3/60)

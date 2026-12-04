@@ -21,6 +21,13 @@ def annotate_visible_target(image, mask):
         cv2.drawMarker(out, center, color, cv2.MARKER_CROSS, 16, width, cv2.LINE_AA)
         cv2.putText(out, 'TARGET', label, cv2.FONT_HERSHEY_SIMPLEX, .53, color, width, cv2.LINE_AA)
     return out
+def target_yaw(node) -> float:
+    """State yaw of a brick node: 4-fold wrap [-pi/4, pi/4) for squares, 2-fold [-pi/2, pi/2) otherwise."""
+    from src.perception.scene_graph import canonical_yaw, yaw_symmetry
+    symmetry=node.get('symmetry') or yaw_symmetry(node['size_3d'])
+    return canonical_yaw(float(node['yaw']),symmetry)
+
+
 BIN_COLORS={'bin_good':(35,120,255),'bin_reject':(255,45,45),'bin_structural':(255,180,25)}
 
 @dataclass(frozen=True)
@@ -85,7 +92,7 @@ class PolicyConditioning:
     def prepare(self,obs):
         out={k:v for k,v in obs.items() if k.startswith('observation.')}; target=np.zeros(7,np.float32)
         if self.target is not None:
-            yaw=float(self.target['yaw']); target[:4]=[*self.target['pos_3d'],(yaw+np.pi/2)%np.pi-np.pi/2]
+            target[:4]=[*self.target['pos_3d'],target_yaw(self.target)]
         if self.bin_node is not None: target[4:]=self.bin_node['pos_3d']
         if self.modality_augmentation and self.rng is not None:
             from src.data.augmentation import jitter_coordinates,wrist_augment
