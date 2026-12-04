@@ -9,6 +9,12 @@
       pkgs = import nixpkgs { inherit system; };
       python = pkgs.python312;
       ffmpeg = pkgs.ffmpeg_7;
+      rerunView = pkgs.writeShellScriptBin "rerun-view" ''
+        set -e
+        viewer=$(uv run --locked python -c 'from pathlib import Path; import rerun_cli; print(Path(next(iter(rerun_cli.__path__))) / "rerun")')
+        unset EGL_PLATFORM
+        exec ${pkgs.glibc}/lib/ld-linux-x86-64.so.2 "$viewer" "$@"
+      '';
       wheelLibraries = with pkgs; [
         stdenv.cc.cc.lib
         zlib
@@ -31,7 +37,7 @@
       ];
     in {
       devShells.${system}.default = pkgs.mkShell {
-        packages = [ python pkgs.uv ffmpeg pkgs.git pkgs.curl ];
+        packages = [ python pkgs.uv ffmpeg pkgs.git pkgs.curl rerunView ];
         UV_PYTHON = "${python}/bin/python3.12";
         UV_PYTHON_DOWNLOADS = "never";
         UV_NO_MANAGED_PYTHON = "1";
