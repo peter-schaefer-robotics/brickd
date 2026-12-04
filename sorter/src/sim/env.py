@@ -43,12 +43,14 @@ class SO101Env(gym.Env):
     def update_state(self):
         gd=self.gravity_data; gd.qpos[:]=self.data.qpos; gd.qvel[:]=0; mj.mj_forward(self.model,gd)
         self.raw_torque=self.data.qfrc_actuator[self.vidx].copy(); self.gravity=gd.qfrc_bias[self.vidx].copy(); self.full_state=self.telemetry.update(self.q,self.target,self.raw_torque,self.gravity); self.state=self.full_state[:STATE_DIMS[self.telemetry_mode]]
-    def step(self,action):
+    def step(self,action,*,observe=True):
         action=vec(action); self.target=np.clip(action,*self.limits.T); self.commands.append(self.target.copy()); requested=self.commands[0]+self.offset
         delta=requested-self.applied; delta=np.sign(delta)*np.maximum(abs(delta)-self.deadzone,0); speed=self.cfg['robot']['max_velocity_rad_s']/self.fps; self.applied=np.clip(self.applied+np.clip(delta,-speed,speed),*self.limits.T); self.data.ctrl[self.aidx]=self.applied
         self.frame+=1; end=self.start_time+self.frame/self.fps
         while self.data.time+self.model.opt.timestep/2<end: mj.mj_step(self.model,self.data)
-        self.update_state(); return self.observe(),0.,False,False,{'time':self.frame/self.fps,'raw_torque':self.raw_torque.copy(),'xyz':self.xyz}
+        self.update_state()
+        observation=self.observe() if observe else {'observation.state':self.state.copy()}
+        return observation,0.,False,False,{'time':self.frame/self.fps,'raw_torque':self.raw_torque.copy(),'xyz':self.xyz}
     def observe(self):
         obs={'observation.state':self.state.copy()}
         if self.renderer is not None:
@@ -83,6 +85,28 @@ class SO101Env(gym.Env):
     def bin_position(self,name): return self.data.body(name).xpos.copy()
     def in_bin(self,name,destination):
         center=self.brick_position(name); p=self.rnd.table_rotation.T@(center-self.bin_position(destination)); half=np.array(self.cfg['bins']['inner_half']); brick=next(b for b in self.rnd.bricks if b.name==name); R=self.rnd.table_rotation.T@self.data.body(name).xmat.reshape(3,3); extent=abs(R)@(brick.size/2); bottom=p[2]-extent[2]; bid=self.model.body(name).id; speed=np.linalg.norm(self.data.cvel[bid]); spec=self.rnd.bin_specs[destination]; inside=(np.linalg.norm(abs(p[:2])+extent[:2])<spec['radius']+.001 if spec['kind']=='bowl' else np.all(abs(p[:2])+extent[:2]<half+.001)); return bool(inside and -.004<bottom<spec['rim']+.065 and speed<.12)
+    def settled_in_bin(self,name,destination):
+        """Require a released brick and a contact path to the receptacle."""
+        if not self.in_bin(name,destination):
+            return False
+        brick_id=self.model.body(name).id
+        bin_id=self.model.body(destination).id
+        jaws={self.model.body(jaw).id for jaw in ('gripper','moving_jaw_so101_v1')}
+        containing={self.model.body(brick.name).id for brick in self.rnd.bricks
+                    if self.in_bin(brick.name,destination)}
+        support={bin_id}
+        contacts=[tuple(int(self.model.geom_bodyid[g]) for g in (c.geom1,c.geom2))
+                  for c in self.data.contact[:self.data.ncon] if c.dist<=0.0005]
+        if any(brick_id in pair and not jaws.isdisjoint(pair) for pair in contacts):
+            return False
+        while True:
+            reachable={b for a,b in contacts if a in support and b in containing}
+            reachable.update(a for a,b in contacts if b in support and a in containing)
+            if brick_id in reachable:
+                return True
+            if reachable<=support:
+                return False
+            support.update(reachable)
     def close(self):
         if self.renderer is not None: self.renderer.close(); self.renderer=None
     def render(self): return self.camera('top',noise=False)[0]

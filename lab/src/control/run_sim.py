@@ -41,7 +41,10 @@ class SimExecutor:
             obs=self.conditioning.prepare(e.observe()); start_inference=time.perf_counter(); chunk=self.runner.chunk(obs,prompt); self.policy_latencies.append(time.perf_counter()-start_inference)
             try:
                 for target in chunk:
-                    cmd=self.guard.step(self.robot.get_observation(),target); self.teacher.obs,*_=e.step(cmd)
+                    cmd=self.guard.step(self.robot.get_observation(),target)
+                    # The next policy chunk requests a fresh synchronized camera frame.
+                    # Preserve camera noise sampling during domain-randomized rollouts.
+                    self.teacher.obs,*_=e.step(cmd,observe=e.profile=='full_dr')
                     if on_frame is not None and on_frame(): break
                     if until(): return True
             except SafetyFault as exc:
@@ -74,9 +77,9 @@ class SimExecutor:
             if self.mode=='smolvla_multitask':
                 positions=[]
                 def sweep_done():
-                    positions.append(e.xyz.copy()); return all(any(np.linalg.norm(p-v)<.04 for p in positions) for v in [np.array([.20,-.075,.115]),np.array([.25,0,.115]),np.array([.20,.075,.115])])
+                    positions.append(e.xyz.copy()); return all(any(np.linalg.norm(p-v)<.04 for p in positions) for v in c['teacher']['scan_waypoints'])
                 return self.policy_step(decision.prompt,sweep_done)
-            return all(t.move([x,y,.115],None,opened) for x,y in [(.20,-.075),(.25,0),(.20,.075)])
+            return all(t.move(point,None,opened) for point in c['teacher']['scan_waypoints'])
         node=graph['nodes'][decision.target]; p=node['pos_3d'].copy(); yaw=node['yaw']+(np.pi/2 if node['size_3d'][1]>node['size_3d'][0] else 0); physical=self.physical_id(node); before=e.brick_position(physical); target_bin=decision.destination
         if decision.phase==Phase.SINGULATE:
             neighbor=next((b if a==decision.target else a for a,relation,b in graph['edges'] if relation=='TOUCHING' and decision.target in (a,b)),None)
@@ -106,16 +109,18 @@ class SimExecutor:
                 target_bin=dest; decision.destination=dest; self.conditioning.set_bin(graph,dest); return True
             def done():
                 expected=destination_for(next(b for b in e.rnd.bricks if b.name==physical),e.rnd.bins)
-                return target_bin==expected and e.in_bin(physical,expected) and (decision.phase!=Phase.INSPECT or max_rotation>.8)
+                return target_bin==expected and e.settled_in_bin(physical,expected) and (decision.phase!=Phase.INSPECT or max_rotation>.8)
             return self.policy_step(decision.prompt,done,600,update_inspection)
-        if not t.move([*p[:2],max(high,p[2]+c['teacher']['approach_height'])],yaw,opened): return False
+        hover=p+[0,0,c['teacher']['approach_height']]
+        if not t.move(hover,yaw,opened,vertical_weight=.025):
+            if not t.move(hover,None,opened,vertical_weight=.025): return False
         if self.mode=='path4_ik_plus_local_act':
             if not self.policy_step(decision.prompt,lambda:e.brick_position(physical)[2]>before[2]+.045 and len(t.contacts(physical))==2,150): return False
         else:
-            if not t.move(p+[0,0,.004],yaw,opened):return False
+            if not t.follow_line(p+[0,0,.005],yaw,opened,vertical_weight=.055):return False
             q=e.q; q[-1]=closed; t.hold(q,c['teacher']['settle_frames']);
             if len(t.contacts(physical))<2:return False
-            if not t.move([*p[:2],high],yaw,closed) or e.brick_position(physical)[2]<before[2]+.045:return False
+            if not t.follow_line(e.xyz+[0,0,.056],yaw,closed,vertical_weight=.035) or e.brick_position(physical)[2]<before[2]+.045:return False
         if decision.phase==Phase.INSPECT:
             target_bin=self.inspect(decision.target,node,physical)
             if target_bin is not None: decision.destination=target_bin
@@ -127,9 +132,9 @@ class SimExecutor:
         # Use measured bin position; the central drop is conservative when occupancy is unknown.
         b=graph['bins'][target_bin]['pos_3d'];
         release=graph['bins'][target_bin].get('rim_z',b[2]+.05)+node['size_3d'][2]/2+.012; high=max(high,release+.012)
-        if not t.move([*b[:2],high],0,closed) or not t.move([*b[:2],release],0,closed):return False
-        q=e.q; q[-1]=opened; t.hold(q,35); t.move([*b[:2],high],0,opened); t.hold(e.q,20)
-        return e.in_bin(physical,target_bin)
+        if not t.move([*b[:2],high],None,closed,vertical_weight=.008) or not t.move([*b[:2],release],None,closed,vertical_weight=.008):return False
+        q=e.q; q[-1]=opened; t.hold(q,35); t.move([*b[:2],high],None,opened,vertical_weight=.008); t.hold(e.q,20)
+        return e.settled_in_bin(physical,target_bin)
     def run(self,max_cycles=15):
         records=[]
         for _ in range(max_cycles):

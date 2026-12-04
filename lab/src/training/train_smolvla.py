@@ -5,7 +5,7 @@ from src.common import config,CAMERAS
 
 def command(root,output,repo_id,policy='smolvla',device='cpu',steps=None,batch_size=None,tiny=False,checkpoint=None):
     cfg=config('smolvla_multitask.yaml' if policy=='smolvla' else 'act_local_grasp.yaml'); meta=json.loads((Path(root)/'meta/info.json').read_text()); features=meta['features']; dim=features['observation.state']['shape'][0]; assert dim in (13,19,25)
-    opts={**cfg['training']}; opts['steps']=steps or opts['steps']; opts['batch_size']=batch_size or opts['batch_size']; opts.update({'dataset.root':str(Path(root).resolve()),'dataset.repo_id':repo_id,'output_dir':str(Path(output).resolve()),'policy.device':device,'wandb.enable':False})
+    opts={**cfg['training']}; opts['steps']=steps or opts['steps']; opts['batch_size']=batch_size or opts['batch_size']; opts.update({'dataset.root':str(Path(root).resolve()),'dataset.repo_id':repo_id,'dataset.video_backend':'pyav','output_dir':str(Path(output).resolve()),'policy.device':device,'wandb.enable':False})
     opts.update({'policy.'+k:v for k,v in cfg['policy'].items()})
     if policy=='smolvla':
         # Base checkpoint already has a 32-wide projection. No slicing or resizing weights.

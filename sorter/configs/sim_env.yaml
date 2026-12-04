@@ -4,7 +4,8 @@ height: 480
 physics_dt: 0.002
 workspace: [[0.10, -0.22, 0.004], [0.43, 0.22, 0.37]]
 robot:
-  home: [0.0, -0.75, 0.95, 0.45, 0.0, 0.85]
+  # Park the arm to one side so the overhead camera can see the center at reset.
+  home: [0.32, -0.75, 0.95, 0.45, 0.0, 0.85]
   open: 0.85
   closed: -0.13
   max_relative_target: 0.055
@@ -67,6 +68,7 @@ safety:
   empty_closed: -0.10
   max_observation_age: 0.15
 teacher:
+  scan_waypoints: [[0.20, -0.075, 0.085], [0.25, 0.0, 0.085], [0.20, 0.075, 0.085]]
   position_tolerance: 0.013
   waypoint_timeout_frames: 120
   settle_frames: 22

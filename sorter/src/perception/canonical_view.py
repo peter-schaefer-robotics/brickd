@@ -4,6 +4,23 @@ import cv2
 import numpy as np
 
 TARGET_NAMES=('target_brick_x','target_brick_y','target_brick_z','target_brick_yaw','target_bin_x','target_bin_y','target_bin_z')
+
+
+def annotate_visible_target(image, mask):
+    """Draw a callout at a visible instance mask's center for inspection replay."""
+    if mask is None or not np.any(mask):
+        return image
+    out = image.copy()
+    ys, xs = np.nonzero(mask)
+    nearest = int(np.argmin((xs - xs.mean()) ** 2 + (ys - ys.mean()) ** 2))
+    center = (int(xs[nearest]), int(ys[nearest]))
+    h, w = out.shape[:2]
+    label = (int(np.clip(center[0] + 22, 8, w - 80)), int(np.clip(center[1] - 22, 21, h - 5)))
+    for color, width in (((0, 0, 0), 4), ((30, 255, 65), 2)):
+        cv2.line(out, center, (label[0], label[1] + 3), color, width, cv2.LINE_AA)
+        cv2.drawMarker(out, center, color, cv2.MARKER_CROSS, 16, width, cv2.LINE_AA)
+        cv2.putText(out, 'TARGET', label, cv2.FONT_HERSHEY_SIMPLEX, .53, color, width, cv2.LINE_AA)
+    return out
 BIN_COLORS={'bin_good':(35,120,255),'bin_reject':(255,45,45),'bin_structural':(255,180,25)}
 
 @dataclass(frozen=True)

@@ -22,14 +22,14 @@ class Rollout:
 
 class IK:
     def __init__(self,env): self.e=env; self.d=mj.MjData(env.model)
-    def solve(self,xyz,yaw=None,seed=None,iterations=100):
+    def solve(self,xyz,yaw=None,seed=None,iterations=100,*,vertical_weight=.10):
         e=self.e; m=e.model; d=self.d; d.qpos[:]=e.data.qpos; d.qvel[:]=0; q=e.q.copy() if seed is None else np.array(seed).copy(); idx=e.vidx[:5]; target=np.asarray(xyz); jp=np.zeros((3,m.nv)); jr=jp.copy(); best=(np.inf,q.copy())
         # Site X is tool forward (-gripper local Z); site Z spans jaw opening.
         forward=np.array([0.,0.,-1.]); jaw=None if yaw is None else np.array([-np.sin(yaw),np.cos(yaw),0.])
         for _ in range(iterations):
             d.qpos[e.qidx]=q; mj.mj_forward(m,d); R=d.site_xmat[e.site].reshape(3,3); p=target-d.site_xpos[e.site]; mj.mj_jacSite(m,d,jp,jr,e.site)
             # Direction Jacobian: d(Ra)/dq = omega x Ra. Use direction residuals (5 DOF cannot enforce arbitrary 6D poses).
-            f=R[:,0]; rows=[jp[:,idx],.10*np.cross(jr[:,idx].T,f).T]; errors=[p,.10*(forward-f)]
+            f=R[:,0]; rows=[jp[:,idx],vertical_weight*np.cross(jr[:,idx].T,f).T]; errors=[p,vertical_weight*(forward-f)]
             if jaw is not None:
                 z=R[:,2]; j=jaw if z@jaw>=0 else -jaw; rows.append(.055*np.cross(jr[:,idx].T,z).T); errors.append(.055*(j-z))
             J=np.vstack(rows); err=np.concatenate(errors); cost=np.linalg.norm(err)
@@ -48,18 +48,31 @@ class Teacher:
         self.obs,*_=e.step(q)
     def hold(self,q,n,local=False):
         for _ in range(n): self.tick(q,local)
-    def move(self,xyz,yaw=None,grip=None,local=False,tolerance=None):
-        e=self.e; cfg=e.cfg['teacher']; q,cost=self.ik.solve(xyz,yaw)
-        if cost>.030:
+    def move(self,xyz,yaw=None,grip=None,local=False,tolerance=None,*,vertical_weight=.10):
+        e=self.e; cfg=e.cfg['teacher']; q,cost=self.ik.solve(xyz,yaw,vertical_weight=vertical_weight)
+        d=self.ik.d
+        def position_error(joints):
+            d.qpos[e.qidx]=joints
+            mj.mj_forward(e.model,d)
+            return np.linalg.norm(d.site_xpos[e.site]-xyz)
+        if cost>.030 or position_error(q)>.008:
             # Retry IK from other actual feasible joint configurations, never teleport.
             for seed in ([0,-.8,1.2,.3,0,e.q[-1]],[0,.5,-1.2,.6,0,e.q[-1]],[0,0,0,0,1.5,e.q[-1]]):
-                alt,c=self.ik.solve(xyz,yaw,seed)
+                alt,c=self.ik.solve(xyz,yaw,seed,vertical_weight=vertical_weight)
                 if c<cost: q,cost=alt,c
         if grip is not None: q[-1]=grip
         for _ in range(cfg['waypoint_timeout_frames']):
             self.tick(q,local)
             if np.linalg.norm(e.xyz-xyz)<(cfg['position_tolerance'] if tolerance is None else tolerance) and np.max(abs(e.q[:5]-q[:5]))<.13: return True
         return False
+    def follow_line(self,xyz,yaw,grip,*,vertical_weight=.10):
+        start=self.e.xyz
+        steps=max(1,int(np.ceil(np.linalg.norm(xyz-start)/.018)))
+        for fraction in np.linspace(0,1,steps+1)[1:]:
+            if not self.move(start+fraction*(xyz-start),yaw,grip,local=True,
+                             tolerance=.007,vertical_weight=vertical_weight):
+                return False
+        return True
     def contacts(self,brick):
         e=self.e; bid=e.model.body(brick).id; contacts=set()
         for c in e.data.contact[:e.data.ncon]:
@@ -98,7 +111,7 @@ class Teacher:
         remaining=unsorted(e); visible=exposed(e,remaining); brick=brick or (self.choose(task,remaining) if task else None); self.prompt=target_prompt(task,brick.name,{b.name:e.brick_position(b.name) for b in visible}) if brick else TASKS[task]
         self.conditioning=PolicyConditioning(self.conditioning.view); graph=self.target_graph(); dest_hint=destination_for(brick,e.rnd.bins) if brick and task in (2,3) else None
         rob=e.cfg['robot']; opened=rob['open']; closed=rob['closed']; cfg=e.cfg['teacher']; high=cfg['transport_height']
-        def move(x,y=None,g=None,local=False): return self.move(np.asarray(x),y,g,local)
+        def move(x,y=None,g=None,local=False,**kwargs): return self.move(np.asarray(x),y,g,local,**kwargs)
         def finish(success,reason): return Rollout(self.prompt,self.frames,success,reason,e.seed_value,self.local,task,brick.name if brick else None,len(remaining),self.conditioning.target_bin_id)
         if record and task and brick is not None and e.renderer is not None:
             # Match the runtime's depth-derived OBB features, not perfect object transforms.
@@ -112,16 +125,21 @@ class Teacher:
             graph={'nodes':measured_nodes,'bins':measured['bins']}
         self.conditioning.select(graph,brick.name if brick and task else None,dest_hint)
         if task==0:
-            visited=[]; seen=set()
-            for x,y in [(.20,-.075),(.25,0),(.20,.075)]:
-                if not move([x,y,.115],None,opened): return finish(False,'sweep waypoint unreachable')
-                visited.append(e.xyz.copy())
-                if e.renderer is not None:
-                    from src.perception.detector import GTDetector
+            seen=set()
+            if e.renderer is not None:
+                from src.perception.detector import GTDetector
+                detector=GTDetector(e.model)
+                def observe_bricks():
                     for camera in ('top','wrist'):
-                        _,_,seg,_,_=e.camera(camera); seen.update(d.label for d in GTDetector(e.model).detect(seg))
+                        _,_,seg,_,_=e.camera(camera)
+                        seen.update(d.label for d in detector.detect(seg))
+                observe_bricks()
+            for waypoint in cfg['scan_waypoints']:
+                if not move(waypoint,None,opened): return finish(False,'sweep waypoint unreachable')
+                if e.renderer is not None:
+                    observe_bricks()
             visible_ok=all(b.name in seen for b in visible)
-            return finish(visible_ok and len(visited)==3,'sweep completed and exposed bricks observed' if visible_ok else 'no verified camera observation of all exposed bricks')
+            return finish(visible_ok,'sweep completed and exposed bricks observed' if visible_ok else 'no verified camera observation of all exposed bricks')
         if brick is None:return finish(False,'no eligible exposed target')
         p=e.brick_position(brick.name); yaw=footprint(e,brick)['yaw']
         if task==1:
@@ -140,12 +158,19 @@ class Teacher:
             ok=final>=cfg['singulation_clearance'] and final>initial+.005 and all(safe_on_table(e,b) for b in remaining)
             return finish(ok,f'singulation edge clearance {final:.4f} m (initial {initial:.4f} m)')
         dest=destination_for(brick,e.rnd.bins); binpos,level=drop_point(e,brick,dest)
-        if not move([*p[:2],max(high,p[2]+cfg['approach_height'])],yaw,opened): return finish(False,'approach unreachable')
-        if not move(p+[0,0,.004],yaw,opened,True): return finish(False,'grasp approach failed')
+        hover=p+[0,0,cfg['approach_height']]
+        if not move(hover,yaw,opened,vertical_weight=.025):
+            if not move(hover,None,opened,vertical_weight=.025): return finish(False,'approach unreachable')
+        # Align at the hover pose, then lower in short Cartesian segments.
+        # A direct joint-space move can sweep the fixed jaw through the brick.
+        p=e.brick_position(brick.name)
+        yaw=footprint(e,brick)['yaw']
+        if not self.follow_line(p+[0,0,.005],yaw,opened,vertical_weight=.055): return finish(False,'grasp approach failed')
         q=e.q; q[-1]=closed; self.hold(q,cfg['settle_frames'],True)
         if len(self.contacts(brick.name))<2: return finish(False,'no bilateral jaw contact')
-        before=e.brick_position(brick.name)[2]; lift=max(high,before+.055)
-        if not move([*p[:2],lift],yaw,closed,True): return finish(False,'lift failed')
+        before=e.brick_position(brick.name)[2]
+        lift=e.xyz+[0,0,.056]
+        if not self.follow_line(lift,yaw,closed,vertical_weight=.035): return finish(False,'lift failed')
         if e.brick_position(brick.name)[2]<before+.045: return finish(False,'brick not lifted')
         if task==4:
             # Physically obtain two side views; oracle labels are used only for supervision.
@@ -160,10 +185,10 @@ class Teacher:
             if e.brick_position(brick.name)[2]<before+.04: return finish(False,'brick lost during inspection')
             self.conditioning.set_bin(graph,dest)
         rim=e.rnd.bin_specs[dest]['rim']; release=max(binpos[2]+rim+brick.size[2]/2+.010,level+brick.size[2]/2+.018); height=max(high,release+.012)
-        if not move([*binpos[:2],height],0,closed): return finish(False,'transport failed')
-        if not move([*binpos[:2],release],0,closed): return finish(False,'bin approach failed')
+        if not move([*binpos[:2],height],None,closed,vertical_weight=.008): return finish(False,'transport failed')
+        if not move([*binpos[:2],release],None,closed,vertical_weight=.008): return finish(False,'bin approach failed')
         q=e.q; q[-1]=opened; self.hold(q,35)
-        if not move([*binpos[:2],height],0,opened): return finish(False,'retreat failed')
+        if not move([*binpos[:2],height],None,opened,vertical_weight=.008): return finish(False,'retreat failed')
         self.hold(e.q,25); ok=e.in_bin(brick.name,dest) and all(safe_on_table(e,b) or any(e.in_bin(b.name,d) for d in e.rnd.bins) for b in remaining) and all(not any(e.in_bin(b.name,d) for d in e.rnd.bins if d!=destination_for(b,e.rnd.bins)) for b in e.rnd.bricks)
         return finish(ok,'physical bin containment' if ok else 'brick outside bin or displaced off table')
     def clear(self,obs=None,record=True,max_skills=28):

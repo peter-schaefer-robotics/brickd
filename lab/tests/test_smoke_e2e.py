@@ -112,6 +112,31 @@ def test_multibrick_pool_physics_and_seed_consistency(tmp_path):
     prompts=[target_prompt(2,k,nodes) for k in nodes]; assert len(set(prompts))==3 and all(task_index(p)==2 for p in prompts)
     assert 'brick 2 of 3' in prompts[1]
 
+def test_bin_success_requires_support():
+    mj = pytest.importorskip('mujoco')
+    pytest.importorskip('gymnasium')
+    path = ROOT / 'assets/so101/menagerie/so101.xml'
+    if not path.exists():
+        pytest.skip('official CAD assets missing; run assets/so101/fetch.py')
+    from src.sim.env import SO101Env
+
+    env = SO101Env(dr_profile='nominal', render=False)
+    try:
+        env.reset(seed=14, options={'task': 2})
+        brick = env.rnd.bricks[0].name
+        destination = 'bin_good'
+        joint = env.model.joint(brick + '_free').id
+        address = env.model.jnt_qposadr[joint]
+        env.data.qpos[address:address+3] = env.bin_position(destination) + [0, 0, .06]
+        env.data.qpos[address+3:address+7] = [1, 0, 0, 0]
+        mj.mj_forward(env.model, env.data)
+        assert env.in_bin(brick, destination)
+        assert not env.settled_in_bin(brick, destination)
+        mj.mj_step(env.model, env.data, nstep=350)
+        assert env.settled_in_bin(brick, destination)
+    finally:
+        env.close()
+
 def test_canonical_view_and_shared_conditioning():
     from src.perception.canonical_view import CanonicalView,PolicyConditioning,TARGET_NAMES
     rgb,d,K,T,det=calibrated_fixture(); g=SceneGraph().update(det,d,K,T); g['bins']['bin_reject']={'pos_3d':np.array([.23,.15,0.])}; view=CanonicalView(); a=view.render(rgb,d,K,T); assert a.shape==(256,256,3) and a.dtype==np.uint8
