@@ -7,6 +7,11 @@ brick is detected, cropped and judged by the classifier, PatchCore and the hybri
 with the simulator's ground truth.
 
     python -m src.vision.approach --models runs/vision_v2 --seeds 20 --video 2
+    python -m src.vision.approach --collect datasets/lab_closeups --first-seed 50000 --seeds 300
+
+--collect instead renders labelled wrist close-ups in the lab simulation for fine-tuning: the arm is posed by IK
+3.5-6.5 cm above each brick, and the crop is labelled from the ground truth (the lab's cross and circle marks
+map to our classes, its scratch to 'mark'; hidden marks and structural defects are left out).
 """
 import argparse
 import json
@@ -30,7 +35,7 @@ from src.vision.train import Inspector, decide
 
 HOVER = 0.05       # m between the brick top and the gripper frame (higher is out of reach for a vertical gripper near the base)
 VERTICAL = 0.3     # IK weight that keeps the gripper pointing down (the lab default is 0.1)
-MIN_MARK_PX = 25   # visible mark pixels for the ground truth "defect visible from above"
+MIN_MARK_PX = 150  # visible mark pixels for "defect visible": the lab's marks are thin capsules, a sliver is not recognizable
 MATCH = 0.03       # m between a detected and a true brick position
 
 
@@ -54,10 +59,25 @@ def remove_jaws(rgb, mask):
     return out
 
 
+def geom_mask(env, seg, keep):
+    """Pixels of the geoms whose name passes keep(name)."""
+    m = env.model
+    valid = (seg[..., 1] == int(mj.mjtObj.mjOBJ_GEOM)) & (seg[..., 0] >= 0)
+    wanted = np.array([keep(m.geom(g).name) for g in range(m.ngeom)])
+    return valid & wanted[np.where(valid, seg[..., 0], 0)]
+
+
 def geom_pixels(env, seg, prefix):
-    m, ids = env.model, seg[..., 0][(seg[..., 1] == int(mj.mjtObj.mjOBJ_GEOM)) & (seg[..., 0] >= 0)]
-    names = {g: m.geom(int(g)).name for g in np.unique(ids)}
-    return int(sum(np.count_nonzero(ids == g) for g, n in names.items() if n.startswith(prefix)))
+    return int(geom_mask(env, seg, lambda n: n.startswith(prefix)).sum())
+
+
+def mark_kind(env, brick):
+    """The lab's mark pattern in our classes: circle, cross, or its two-stroke scratch as 'mark'."""
+    m = env.model
+    ids = [g for g in range(m.ngeom) if m.geom(g).name.startswith(brick.name + '_mark')]
+    if len(ids) > 4:
+        return 'circle'
+    return 'cross' if np.linalg.norm(m.geom_pos[ids[0]] - m.geom_pos[ids[1]]) < 1e-3 else 'mark'  # cross strokes share a centre
 
 
 def truth(env, brick, seg):
@@ -153,6 +173,51 @@ def run_scene(seed, insp, detector, a, writer):
         env.close()
 
 
+def collect(a):
+    """Labelled wrist close-ups from the lab simulation, cropped and pre-processed as at inference."""
+    from src.common import config
+    from src.vision.sim_data import closeup_crop, sensor
+    c, out, counts = config('vision_sim.yaml'), Path(a.collect), {}
+    for seed in range(a.first_seed, a.first_seed + a.seeds):
+        r, split = np.random.default_rng(seed), 'test' if seed % 10 == 0 else 'val' if seed % 10 == 1 else 'train'
+        env = SO101Env(dr_profile=a.profile, wrist_color_mode='rgb', cameras=('wrist',))
+        try:
+            obs, _ = env.reset(seed=seed, options={'task': 0, 'brick_count': a.bricks})
+            teacher = Teacher(env)
+            teacher.record, teacher.obs = False, obs
+            for b in env.rnd.bricks:
+                if b.fused:  # structural defect: nothing to see on the surface
+                    continue
+                p = env.brick_position(b.name)
+                for view in range(2):
+                    target = np.r_[p[:2] + r.normal(0, .01, 2), p[2] + b.size[2] / 2 + r.uniform(.035, .065)]
+                    q, _ = teacher.solve(target, vertical_weight=r.uniform(.1, .5))
+                    if teacher.position_error(q, target) > .02:
+                        continue
+                    q[-1] = r.uniform(.3, 1.) * env.cfg['robot']['open']  # the jaw opening varies
+                    env.data.qpos[env.qidx] = q  # pose the arm directly; no physics step, so the bricks stay put
+                    mj.mj_forward(env.model, env.data)
+                    rgb, _, seg, _, _ = env.camera('wrist', noise=False)
+                    if not b.defective:
+                        label = 'good'
+                    elif geom_pixels(env, seg, b.name + '_mark') >= MIN_MARK_PX:
+                        label = mark_kind(env, b)
+                    else:
+                        continue  # the mark is hidden in this view
+                    photo = remove_jaws(sensor(rgb, r, c['sensor']), robot_mask(env, seg))
+                    crop, window = closeup_crop(photo, geom_mask(env, seg, lambda n: n.startswith(b.name + '_')), r, c['closeups'])
+                    others = geom_mask(env, seg, lambda n: '_mark' in n and not n.startswith(b.name + '_'))
+                    if crop is None or others[window].sum() >= MIN_MARK_PX:
+                        continue
+                    folder = out / 'inspect' / split / label
+                    folder.mkdir(parents=True, exist_ok=True)
+                    cv2.imwrite(str(folder / f'lab_{seed}_{b.name}_{view}.jpg'), crop[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 95])
+                    counts[f'{split}/{label}'] = counts.get(f'{split}/{label}', 0) + 1
+        finally:
+            env.close()
+    print(json.dumps(dict(sorted(counts.items())), indent=1))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--models', default='runs/vision_v2')
@@ -164,7 +229,10 @@ def main():
     p.add_argument('--threshold', type=float, default=0.5, help='PatchCore threshold for the hybrid rule')
     p.add_argument('--calibrate', type=int, default=10, help='scenes (other seeds) whose good bricks set the PatchCore threshold')
     p.add_argument('--video', type=int, default=2, help='record this many scenes as MP4')
+    p.add_argument('--collect', help='render labelled close-ups into this folder instead of evaluating')
     a = p.parse_args()
+    if a.collect:
+        return collect(a)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     insp = Inspector(Path(a.models), 'CPU')
