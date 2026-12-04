@@ -68,7 +68,12 @@ class PolicyRunner:
                     from src.common import CAMERAS
                     name='observation.images.camera'+str(CAMERAS.index(k.rsplit('.',1)[-1])+1)
                 if name not in self.cfg.image_features: continue
-                a=t.as_tensor(np.asarray(v)); batch[name]=a.permute(2,0,1).float()/255 if a.ndim==3 and a.shape[-1]==3 else a.float()
+                v=np.asarray(v); shape=tuple(self.cfg.image_features[name].shape)
+                if v.ndim==3 and v.shape[-1]==3 and v.shape[:2]!=shape[1:]:
+                    # Match the stored training resolution (e.g. 256x256 wrist) exactly.
+                    import cv2
+                    v=cv2.resize(v,(shape[2],shape[1]),interpolation=cv2.INTER_AREA)
+                a=t.as_tensor(v); batch[name]=a.permute(2,0,1).float()/255 if a.ndim==3 and a.shape[-1]==3 else a.float()
         return self.pre(batch)
     def inputs(self,batch):
         keys=list(self.cfg.image_features)+['observation.state']; values=[batch[k] for k in keys]
@@ -117,7 +122,7 @@ class PolicyRunner:
         if self.kind=='xvla' and result.ndim==2 and result.shape[1]>6:result=result[:,:6]
         if result.ndim!=2 or result.shape[1]!=6:raise ValueError('policy must output six joint commands')
         if not np.isfinite(result).all():raise ValueError('nonfinite policy action')
-        return result if full else result[:min(self.cfg.n_action_steps,12) if self.kind=='smolvla' else self.cfg.n_action_steps]
+        return result if full else result[:self.cfg.n_action_steps]
 
     def chunk(self, obs, task, uncertainty_samples: int = 1, *, full: bool=False, rtc_kwargs: dict|None=None,flow_steps: int|None=None):
         steps=flow_steps or getattr(self,'flow_steps',None)

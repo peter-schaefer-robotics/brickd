@@ -22,7 +22,7 @@ class ContactRecorder:
     def capture(self,e,teacher,brick: str,expect_grasp: bool) -> None:
         import mujoco as mj
         q=e.full_state; dq=e.data.qvel[e.vidx]; self.history.append(np.r_[q[:6],dq,q[6:]].astype(np.float32)); bilateral=len(teacher.contacts(brick))==2
-        force=np.zeros(6); collision=False; target=e.model.body(brick).id; jaws={e.model.body(n).id for n in ('gripper','moving_jaw_so101_v1')}
+        force=np.zeros(6); collision=False; target=e.model.body(brick).id; jaws=set(e.jaw_bodies)
         for i,c in enumerate(e.data.contact[:e.data.ncon]):
             bodies={int(e.model.geom_bodyid[g]) for g in (c.geom1,c.geom2)}
             if bodies & jaws and target not in bodies:

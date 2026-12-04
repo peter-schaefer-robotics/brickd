@@ -6,6 +6,38 @@ from src.common import TASKS,target_prompt,destination_for,task_index
 from src.perception.canonical_view import CanonicalView,PolicyConditioning
 from src.control.fsm import ScanFSM
 from src.sim.geometry import exposed,clearance,footprint,unsorted,safe_on_table,drop_point
+from src.perception.canonical_view import target_yaw
+from src.sim.duplo import grasp_dz
+from src.sim.geometry import brick_symmetry
+
+
+def blended_polyline(points, radius: float=.02, step: float=.002) -> np.ndarray:
+    """Dense polyline with each interior corner replaced by a quadratic Bezier of the given radius."""
+    points=[np.asarray(p,float) for p in points]
+    out=[points[0]]
+    for i in range(1,len(points)-1):
+        a,b,c=points[i-1],points[i],points[i+1]
+        r=min(radius,np.linalg.norm(b-a)/2,np.linalg.norm(c-b)/2)
+        p0=b+(a-b)*r/max(np.linalg.norm(a-b),1e-9); p2=b+(c-b)*r/max(np.linalg.norm(c-b),1e-9)
+        out.append(p0)
+        for t in np.linspace(0,1,8)[1:-1]:
+            out.append((1-t)**2*p0+2*(1-t)*t*b+t**2*p2)
+        out.append(p2)
+    out.append(points[-1])
+    dense=[out[0]]
+    for a,b in zip(out,out[1:]):
+        n=max(1,int(np.ceil(np.linalg.norm(b-a)/step)))
+        dense.extend(a+(b-a)*k/n for k in range(1,n+1))
+    return np.asarray(dense)
+
+
+LIMIT_MARGIN=.03  # rad: IK targets stay inside joint limits so servos never press on a hard stop
+
+
+def min_jerk(n: int) -> np.ndarray:
+    """Normalized min-jerk progress s(k/n) for k = 1..n (s(1) = 1)."""
+    t=np.arange(1,n+1)/n
+    return 10*t**3-15*t**4+6*t**5
 
 @dataclass
 class Rollout:
@@ -24,11 +56,17 @@ class Rollout:
     target_xy: list[float] | None = None
     counterfactual: bool = False
     disturbance_metrics: dict | None = None
+    localization_error_mm: float | None = None
+    grasp_yaw: float | None = None
+    state_yaw: float | None = None
+    yaw_flip: bool = False
+    quality: dict | None = None
 
 class IK:
     def __init__(self,env): self.e=env; self.d=mj.MjData(env.model)
-    def solve(self,xyz,yaw=None,seed=None,iterations=100,*,vertical_weight=.10):
-        e=self.e; m=e.model; d=self.d; d.qpos[:]=e.data.qpos; d.qvel[:]=0; q=e.q.copy() if seed is None else np.array(seed).copy(); idx=e.vidx[:5]; target=np.asarray(xyz); jp=np.zeros((3,m.nv)); jr=jp.copy(); best=(np.inf,q.copy())
+    def solve(self,xyz,yaw=None,seed=None,iterations=100,*,vertical_weight=.10,lock_roll=False):
+        """Damped least squares; lock_roll keeps wrist_roll at the seed (free-yaw lines don't unwind it)."""
+        e=self.e; m=e.model; d=self.d; d.qpos[:]=e.data.qpos; d.qvel[:]=0; q=e.q.copy() if seed is None else np.array(seed).copy(); n=4 if lock_roll else 5; idx=e.vidx[:n]; target=np.asarray(xyz); jp=np.zeros((3,m.nv)); jr=jp.copy(); best=(np.inf,q.copy())
         # Site X is tool forward (-gripper local Z); site Z spans jaw opening.
         forward=np.array([0.,0.,-1.]); jaw=None if yaw is None else np.array([-np.sin(yaw),np.cos(yaw),0.])
         for _ in range(iterations):
@@ -40,11 +78,11 @@ class IK:
             J=np.vstack(rows); err=np.concatenate(errors); cost=np.linalg.norm(err)
             if cost<best[0]: best=cost,q.copy()
             if np.linalg.norm(p)<.003 and cost<.013: break
-            dq=J.T@np.linalg.solve(J@J.T+.008**2*np.eye(len(err)),err); q[:5]=np.clip(q[:5]+np.clip(dq,-.14,.14),e.limits[:5,0],e.limits[:5,1])
+            dq=J.T@np.linalg.solve(J@J.T+.008**2*np.eye(len(err)),err); q[:n]=np.clip(q[:n]+np.clip(dq,-.14,.14),e.limits[:n,0]+LIMIT_MARGIN,e.limits[:n,1]-LIMIT_MARGIN)
         return best[1],best[0]
 
 class Teacher:
-    def __init__(self,env,*,on_step=None,disturbance_prob: float=0.,corrective_approach_prob: float=0.,grasp_affordances: bool=False,modality_augmentation: bool=False,disturbance_kinds: tuple[str,...]=('nudge','slip','bin_shift')): self.disturbance_kinds=disturbance_kinds; self.modality_augmentation=modality_augmentation; self.corrective_approach_prob=corrective_approach_prob; self.grasp_affordances=grasp_affordances; self.disturbance_prob=disturbance_prob; self.e=env; self.ik=IK(env); self.frames=[]; self.local=[]; self.obs=None; self.record=True; self.encode=lambda row:row; self.prompt=TASKS[max(0,env.task)]; self.conditioning=PolicyConditioning(CanonicalView(**env.cfg['canonical_view'])); self.on_step=on_step; self.watchdog=None; self.fault=None; self.contact_recorder=None
+    def __init__(self,env,*,on_step=None,disturbance_prob: float=0.,corrective_approach_prob: float=0.,grasp_affordances: bool=False,modality_augmentation: bool=False,disturbance_kinds: tuple[str,...]=('nudge','slip','bin_shift'),max_localization_error_m: float|None=0.015): self.disturbance_kinds=disturbance_kinds; self.modality_augmentation=modality_augmentation; self.corrective_approach_prob=corrective_approach_prob; self.grasp_affordances=grasp_affordances; self.disturbance_prob=disturbance_prob; self.max_localization_error_m=max_localization_error_m; self.e=env; self.ik=IK(env); self.frames=[]; self.local=[]; self.obs=None; self.record=True; self.encode=lambda row:row; self.prompt=TASKS[max(0,env.task)]; self.conditioning=PolicyConditioning(CanonicalView(**env.cfg['canonical_view'])); self.on_step=on_step; self.watchdog=None; self.fault=None; self.contact_recorder=None; self.tracer=None; self.external_tracer=None; self.last_command=None; self.collect_quality=True; self.yaw_flip=False
     def tick(self,q,local=False):
         e=self.e; q=e.q+np.clip(np.asarray(q)-e.q,-e.cfg['robot']['max_relative_target'],e.cfg['robot']['max_relative_target']); q=np.clip(q,*e.limits.T).astype(np.float32)
         if self.watchdog is not None:
@@ -57,72 +95,183 @@ class Teacher:
             if local: self.local.append(row)
         # IK reads simulator state directly. Render each tick only for consumers
         # of the camera frames; explicit RGB-D re-tracking still renders on demand.
+        self.last_command=q.copy()
         self.obs,*_=e.step(q,observe=self.record or self.on_step is not None)
+        if self.tracer is not None:
+            self.tracer.capture(q,recorded=self.record or self.tracer is self.external_tracer)
         if self.contact_recorder is not None and getattr(self,'active_brick',None):
             self.contact_recorder.capture(e,self,self.active_brick,q[-1]<.0)
         if self.on_step is not None:
             self.on_step(self.obs)
     def hold(self,q,n,local=False):
         for _ in range(n): self.tick(q,local)
-    def move(self,xyz,yaw=None,grip=None,local=False,tolerance=None,*,vertical_weight=.10):
-        e=self.e; cfg=e.cfg['teacher']; q,cost=self.ik.solve(xyz,yaw,vertical_weight=vertical_weight)
-        d=self.ik.d
-        def position_error(joints):
-            d.qpos[e.qidx]=joints
-            mj.mj_forward(e.model,d)
-            return np.linalg.norm(d.site_xpos[e.site]-xyz)
-        if cost>.030 or position_error(q)>.008:
-            # Retry IK from other actual feasible joint configurations, never teleport.
-            for seed in ([0,-.8,1.2,.3,0,e.q[-1]],[0,.5,-1.2,.6,0,e.q[-1]],[0,0,0,0,1.5,e.q[-1]]):
-                alt,c=self.ik.solve(xyz,yaw,seed,vertical_weight=vertical_weight)
-                if c<cost: q,cost=alt,c
-        if grip is not None: q[-1]=grip
-        for _ in range(cfg['waypoint_timeout_frames']):
+    def command(self):
+        """Last commanded joints (continuous action labels); measured joints before the first tick."""
+        return (self.last_command if self.last_command is not None else self.e.q).astype(np.float64).copy()
+    def settle(self,q,xyz,tolerance,local=False,cap=None):
+        """Hold the final target until the TCP converges (bounded); True when within tolerance."""
+        e=self.e; cfg=e.cfg['teacher']; cap=cfg.get('settle_cap_frames',45) if cap is None else cap
+        for _ in range(cap+1):
+            if np.linalg.norm(e.xyz-xyz)<tolerance and np.max(abs(e.q[:5]-q[:5]))<.13: return True
             self.tick(q,local)
-            if np.linalg.norm(e.xyz-xyz)<(cfg['position_tolerance'] if tolerance is None else tolerance) and np.max(abs(e.q[:5]-q[:5]))<.13: return True
+        return bool(np.linalg.norm(e.xyz-xyz)<tolerance and np.max(abs(e.q[:5]-q[:5]))<.13)
+    def joint_route(self,start,goal,samples=12):
+        """Joint-space segments from start to goal that avoid self-collision.
+
+        Straight interpolation first; if any sample self-collides (e.g. the wrist camera mount
+        sweeping into the shoulder), move the distal joints (lift/elbow/wrist) first, or pan first.
+        """
+        start=np.asarray(start,float); goal=np.asarray(goal,float)
+        def clear(segments):
+            return not any(self.self_collides(a+t*(b-a)) for a,b in segments for t in np.linspace(0,1,samples)[1:])
+        distal_first=start.copy(); distal_first[1:]=goal[1:]
+        pan_first=start.copy(); pan_first[0]=goal[0]; pan_first[4:]=goal[4:]
+        for route in ([(start,goal)],[(start,distal_first),(distal_first,goal)],[(start,pan_first),(pan_first,goal)]):
+            if clear(route): return route
+        return [(start,goal)]
+    def self_collides(self,joints,margin=0.):
+        """True if the arm touches itself at these joints (kinematic check on the IK scratch data)."""
+        e=self.e; d=self.ik.d; d.qpos[:]=e.data.qpos; d.qpos[e.qidx]=joints; mj.mj_forward(e.model,d)
+        robot=e.model.body('base').id
+        for c in d.contact[:d.ncon]:
+            roots=e.model.body_rootid[e.model.geom_bodyid[[c.geom1,c.geom2]]]
+            if np.all(roots==robot) and c.dist<-margin: return True
         return False
-    def follow_line(self,xyz,yaw,grip,*,vertical_weight=.10):
-        start=self.e.xyz
-        steps=max(1,int(np.ceil(np.linalg.norm(xyz-start)/.018)))
-        for fraction in np.linspace(0,1,steps+1)[1:]:
-            if not self.move(start+fraction*(xyz-start),yaw,grip,local=True,
-                             tolerance=.007,vertical_weight=vertical_weight):
-                return False
-        return True
+    def position_error(self,joints,xyz):
+        e=self.e; d=self.ik.d
+        d.qpos[e.qidx]=joints
+        mj.mj_forward(e.model,d)
+        return float(np.linalg.norm(d.site_xpos[e.site]-xyz))
+    def solve(self,xyz,yaw=None,*,vertical_weight=.10,seed=None,iterations=100,max_error=.008,lock_roll=False):
+        """IK with fallback seeds; never teleports."""
+        e=self.e; seed=self.command() if seed is None and lock_roll else seed
+        q,cost=self.ik.solve(xyz,yaw,seed=seed,iterations=iterations,vertical_weight=vertical_weight,lock_roll=lock_roll)
+        colliding=iterations>=100 and self.self_collides(q)
+        if cost>.030 or self.position_error(q,xyz)>max_error or colliding:
+            # Retry IK from other actual feasible joint configurations, never teleport;
+            # prefer solutions where the arm does not touch itself (camera mount vs shoulder).
+            roll=float(q[4])
+            for alt_seed in (e.q,[0,-.8,1.2,.3,roll if lock_roll else 0,e.q[-1]],[0,.5,-1.2,.6,roll if lock_roll else 0,e.q[-1]],[0,0,0,0,roll if lock_roll else 1.5,e.q[-1]]):
+                alt_seed=np.array(alt_seed,float)
+                if lock_roll: alt_seed[4]=roll
+                alt,c=self.ik.solve(xyz,yaw,alt_seed,vertical_weight=vertical_weight,lock_roll=lock_roll)
+                alt_colliding=self.self_collides(alt)
+                if (colliding and not alt_colliding and c<.03) or (alt_colliding==colliding and c<cost):
+                    q,cost,colliding=alt,c,alt_colliding
+        return q,cost
+    def move(self,xyz,yaw=None,grip=None,local=False,tolerance=None,*,vertical_weight=.10):
+        """Joint-space min-jerk move to the IK solution, then bounded convergence."""
+        e=self.e; cfg=e.cfg['teacher']; xyz=np.asarray(xyz,float); q,cost=self.solve(xyz,yaw,vertical_weight=vertical_weight,lock_roll=yaw is None and self.last_command is not None)
+        if grip is not None: q[-1]=grip
+        for a,b in self.joint_route(self.command(),q):
+            delta=b-a
+            duration=max(cfg.get('min_move_s',.2),1.875*float(np.max(abs(delta[:5])))/cfg.get('joint_speed',1.2))
+            for s_k in min_jerk(max(1,int(np.ceil(duration*e.fps)))):
+                self.tick(a+s_k*delta,local)
+        tol=cfg['position_tolerance'] if tolerance is None else tolerance
+        return self.settle(q,xyz,tol,local,cap=cfg['waypoint_timeout_frames'] if cost>.03 else None)
+    def follow_line(self,xyz,yaw,grip,*,vertical_weight=.10,speed=None,tolerance=.007):
+        """Cartesian straight line with a min-jerk time law; IK warm-started frame to frame."""
+        e=self.e; cfg=e.cfg['teacher']; xyz=np.asarray(xyz,float); start=e.xyz; distance=float(np.linalg.norm(xyz-start))
+        speed=cfg.get('cartesian_speed',.22) if speed is None else speed
+        duration=max(cfg.get('min_move_s',.2),1.875*distance/speed)
+        q=self.command(); grip_start=float(q[-1])
+        steps=min_jerk(max(1,int(np.ceil(duration*e.fps))))
+        for s_k in steps:
+            q=self.solve(start+s_k*(xyz-start),yaw,seed=q,iterations=30,vertical_weight=vertical_weight,max_error=.004,lock_roll=yaw is None)[0]
+            q[-1]=grip_start+s_k*(grip-grip_start)
+            self.tick(q,True)
+        return self.settle(q,xyz,tolerance,True)
+    def follow_path(self,waypoints,yaw,grip,*,vertical_weight=.10,speed=None,tolerance=.007,blend=.02):
+        """One min-jerk time law along a corner-blended polyline (no stop at intermediate waypoints)."""
+        e=self.e; cfg=e.cfg['teacher']; speed=cfg.get('cartesian_speed',.22) if speed is None else speed
+        points=blended_polyline([e.xyz,*map(np.asarray,waypoints)],blend)
+        arc=np.r_[0.,np.cumsum(np.linalg.norm(np.diff(points,axis=0),axis=1))]; length=float(arc[-1])
+        duration=max(cfg.get('min_move_s',.2),1.875*length/speed)
+        q=self.command(); grip_start=float(q[-1]); goal=points[-1]
+        for s_k in min_jerk(max(1,int(np.ceil(duration*e.fps)))):
+            target=np.array([np.interp(s_k*length,arc,points[:,i]) for i in range(3)])
+            q=self.solve(target,yaw,seed=q,iterations=30,vertical_weight=vertical_weight,max_error=.004,lock_roll=yaw is None)[0]
+            q[-1]=grip_start+s_k*(grip-grip_start)
+            self.tick(q,True)
+        return self.settle(q,goal,tolerance,True)
+    def close_on(self,brick,closed):
+        """Close until bilateral contact with a stalled jaw holds for a few frames (capped)."""
+        e=self.e; cfg=e.cfg['teacher']; q=self.command(); q[-1]=closed; stable=0; gid=e.vidx[-1]
+        for _ in range(cfg['settle_frames']):
+            self.tick(q,True)
+            # Commands are rate-clipped against the measured jaw, so a stalled jaw never reaches
+            # `closed`: squeezed = the servo has caught up with the (clipped) command and stopped.
+            squeezed=abs(e.applied[-1]-self.last_command[-1])<1e-3 and abs(e.data.qvel[gid])<cfg.get('grasp_gripper_speed',.3)
+            stable=stable+1 if squeezed and len(self.contacts(brick.name))==2 else 0
+            if stable>=cfg.get('grasp_stable_frames',3): break
+    def release(self,brick,opened):
+        """Open until the jaws have lost the brick for a few frames (capped)."""
+        e=self.e; cfg=e.cfg['teacher']; q=self.command(); q[-1]=opened; clear=0
+        for _ in range(cfg.get('release_cap_frames',20)):
+            self.tick(q)
+            clear=clear+1 if not self.contacts(brick.name) else 0
+            if clear>=cfg.get('release_clear_frames',3): break
+    def grasp_target_yaw(self,brick):
+        """Canonical yaw the policy is conditioned on: the measured node when available, else ground truth."""
+        node=self.conditioning.target if self.conditioning.target_brick_id==brick.name and self.conditioning.target is not None else footprint(self.e,brick)
+        return target_yaw(node)
     def grasp_yaw(self, brick, position, yaw, opened, approach_height):
-        if not np.isclose(brick.size[0], brick.size[1]):
+        """Keep the conditioned yaw; flip a square's grasp by pi/2 only when that approach is infeasible."""
+        self.yaw_flip = False
+        if brick_symmetry(brick) != 4:
             return yaw
         e = self.e
-        base = e.model.body('base').id
+        robot = e.model.body('base').id
+        # Neighbouring bricks and receptacles; the table and the target itself are allowed.
+        obstacles = {e.model.body(b.name).id for b in e.rnd.bricks if b.name != brick.name}
+        obstacles |= {e.model.body(name).id for name in e.rnd.bins}
+        closed = e.cfg['robot']['closed']
         d = self.ik.d
+
+        def penetration(sample):
+            d.qpos[e.qidx] = sample
+            mj.mj_forward(e.model, d)
+            depth = 0.
+            for contact in d.contact[:d.ncon]:
+                bodies = e.model.geom_bodyid[[contact.geom1, contact.geom2]]
+                roots = e.model.body_rootid[bodies]
+                # Robot self-contact, or the open / closing jaws sweeping through an obstacle.
+                if np.all(roots == robot) or (np.any(roots == robot) and any(int(b) in obstacles for b in bodies)):
+                    depth += max(0., -contact.dist)
+            return depth
 
         def score(angle):
             q = e.q
             collision = 0.
             error = 0.
-            for z, weight in ((approach_height, .025), (.024, .055), (.005, .055)):
+            for z, weight in ((approach_height, .025), (.024, .055), (grasp_dz(brick.kind), .055)):
                 goal = position + [0, 0, z]
                 goal_q, cost = self.ik.solve(goal, angle, seed=q, vertical_weight=weight)
                 goal_q[-1] = opened
-                for sample in np.linspace(q, goal_q, 9)[1:]:
-                    d.qpos[e.qidx] = sample
-                    mj.mj_forward(e.model, d)
-                    for contact in d.contact[:d.ncon]:
-                        bodies = e.model.geom_bodyid[[contact.geom1, contact.geom2]]
-                        if np.all(e.model.body_rootid[bodies] == base):
-                            collision += max(0., -contact.dist)
+                collision += sum(penetration(sample) for sample in np.linspace(q, goal_q, 9)[1:])
                 error += cost
                 q = goal_q
-            return error + 20 * collision
+            for grip in np.linspace(opened, closed, 5)[1:]:
+                sample = q.copy(); sample[-1] = grip
+                collision += penetration(sample)
+            return error, collision
 
-        return min((yaw, yaw + np.pi / 2), key=score)
+        error, collision = score(yaw)
+        if collision <= 1e-4 and error <= .06:
+            return yaw
+        alt_error, alt_collision = score(yaw + np.pi / 2)
+        if alt_error + 20 * alt_collision < error + 20 * collision:
+            self.yaw_flip = True
+            return yaw + np.pi / 2
+        return yaw
     def contacts(self,brick):
         e=self.e; bid=e.model.body(brick).id; contacts=set()
         for c in e.data.contact[:e.data.ncon]:
             for a,b in [(c.geom1,c.geom2),(c.geom2,c.geom1)]:
                 if e.model.geom_bodyid[a]==bid:
-                    body=e.model.body(int(e.model.geom_bodyid[b])).name
-                    if body in ('gripper','moving_jaw_so101_v1'): contacts.add(body)
+                    jaw=e.jaw_bodies.get(int(e.model.geom_bodyid[b]))
+                    if jaw is not None: contacts.add(jaw)
         return contacts
     def target_graph(self):
         e=self.e; remaining=unsorted(e); visible=exposed(e,remaining); nodes={}
@@ -165,7 +314,25 @@ class Teacher:
         self.conditioning=PolicyConditioning(self.conditioning.view, np.random.default_rng(e.seed_value+e.frame) if e.profile=='full_dr' or self.modality_augmentation else None, self.modality_augmentation,e.wrist_color_mode); graph=self.target_graph(); dest_hint=destination_for(brick,e.rnd.bins) if brick and task in (2,3) else None
         rob=e.cfg['robot']; opened=rob['open']; closed=rob['closed']; cfg=e.cfg['teacher']; high=cfg['transport_height']
         def move(x,y=None,g=None,local=False,**kwargs): return self.move(np.asarray(x),y,g,local,**kwargs)
-        def finish(success,reason): return Rollout(self.prompt,self.frames,success,reason,e.seed_value,self.local,task,brick.name if brick else None,len(remaining),self.conditioning.target_bin_id,disturbance,e.rnd.scatter_slots.get(brick.name) if brick else None,brick.pos[:2].tolist() if brick else None,disturbance_metrics=disturbance_metrics)
+        localization_error_mm=None; meta={'grasp_yaw':None}; self.yaw_flip=False
+        own_tracer=False
+        if self.external_tracer is not None:
+            self.tracer=self.external_tracer        # e.g. evaluation: the caller judges the trace
+        elif self.collect_quality and record and brick is not None and task in (2,3,4):
+            from src.data.quality import SimTraceRecorder
+            self.tracer=SimTraceRecorder(e,brick.name,destination_for(brick,e.rnd.bins)); own_tracer=True
+        else:
+            self.tracer=None
+        def finish(success,reason):
+            quality=None
+            if self.tracer is not None and not own_tracer:
+                self.tracer=None
+            if self.tracer is not None:
+                from src.data.quality import judge,config_from
+                quality=judge(self.tracer.trace(),config_from(e.cfg.get('quality')),success=success)
+                self.tracer=None
+            state_yaw=target_yaw(self.conditioning.target) if self.conditioning.target is not None else None
+            return Rollout(self.prompt,self.frames,success,reason,e.seed_value,self.local,task,brick.name if brick else None,len(remaining),self.conditioning.target_bin_id,disturbance,e.rnd.scatter_slots.get(brick.name) if brick else None,e.brick_position(brick.name)[:2].tolist() if brick else None,disturbance_metrics=disturbance_metrics,localization_error_mm=localization_error_mm,grasp_yaw=meta['grasp_yaw'],state_yaw=state_yaw,yaw_flip=self.yaw_flip,quality=quality)
         if record and task and brick is not None and e.renderer is not None:
             # Match the runtime's depth-derived OBB features, not perfect object transforms.
             from src.perception.detector import GTDetector
@@ -175,6 +342,10 @@ class Teacher:
             measured_nodes={n['source_id']:n for n in measured['nodes'].values()}
             if brick.name not in measured_nodes: return finish(False,'selected target not observed by overhead RGB-D')
             if task>=2 and destination_for(brick,e.rnd.bins) not in measured['bins']: return finish(False,'destination receptacle not observed by overhead RGB-D')
+            loc_err_m=float(np.linalg.norm(e.brick_position(brick.name)[:2]-np.asarray(measured_nodes[brick.name]['pos_3d'][:2])))
+            localization_error_mm=loc_err_m*1000.0
+            if self.max_localization_error_m is not None and loc_err_m>self.max_localization_error_m:
+                return finish(False,f'RGB-D target localization error {localization_error_mm:.1f}mm exceeds {self.max_localization_error_m*1000:.1f}mm gate')
             graph={'nodes':measured_nodes,'bins':measured['bins']}
         if task and brick is not None:
             candidates={b.name:graph['nodes'][b.name]['pos_3d'] for b in visible if b.name in graph['nodes']}
@@ -211,7 +382,7 @@ class Teacher:
             visible_ok=all(b.name in seen for b in visible)
             return finish(visible_ok,'sweep completed and exposed bricks observed' if visible_ok else 'no verified camera observation of all exposed bricks')
         if brick is None:return finish(False,'no eligible exposed target')
-        p=e.brick_position(brick.name); yaw=footprint(e,brick)['yaw']
+        p=e.brick_position(brick.name); yaw=self.grasp_target_yaw(brick)
         if task==1:
             others=[b for b in visible if b.name!=brick.name]; initial=clearance(e,brick,others)
             if not others or initial>=.015 or brick.fused:return finish(False,'not a singulatable cluster target')
@@ -246,12 +417,21 @@ class Teacher:
                 return .02*margin+.1*sing-.02*(c_lift+c_bin)
             grasps=candidates(brick.name,self.target_graph()['nodes'],ik_score)
             if grasps:yaw=grasps[0].yaw
+        # Pre-shape the jaws (a fully open SO-101 jaw spans ~87 mm and clips neighbours).
+        grasp_open=float(cfg.get('grasp_open',opened))
         if not self.grasp_affordances:
-            yaw=self.grasp_yaw(brick,p,yaw,opened,cfg['approach_height'])
+            yaw=self.grasp_yaw(brick,p,yaw,grasp_open,cfg['approach_height'])
         selected_yaw=yaw
+        # Approach high above the target first: a joint-space move from the parked pose can sweep
+        # the wrist low through neighbouring bricks.
         hover=p+[0,0,cfg['approach_height']]
-        if not move(hover,yaw,opened,vertical_weight=.025):
-            if not move(hover,None,opened,vertical_weight=.025): return finish(False,'approach unreachable')
+        for height in (cfg.get('approach_clearance',cfg['approach_height']),.08):
+            if height<=cfg['approach_height']: break
+            above=p+[0,0,height]; q_above,cost=self.solve(above,yaw,vertical_weight=.025)
+            if cost<.03 and self.position_error(q_above,above)<.006 and not self.self_collides(q_above):
+                hover=above; break
+        if not move(hover,yaw,grasp_open,vertical_weight=.025):
+            if not move(hover,None,grasp_open,vertical_weight=.025): return finish(False,'approach unreachable')
         from src.sim.hand import HAND_KINDS, HandActor
         if disturbance in HAND_KINDS:
             actor=HandActor(e,brick.name,disturbance,int(rng.integers(2**31)))
@@ -267,7 +447,7 @@ class Teacher:
                     if actor.robot_contacts:return finish(False,'hand contacted robot')
                     if not all(safe_on_table(e,b) or any(e.in_bin(b.name,d) for d in e.rnd.bins) for b in remaining):return finish(False,'hand moved object outside safe table')
                     self.hold(e.q,8);refresh_target()
-                    p=e.brick_position(brick.name);yaw=footprint(e,brick)['yaw'];selected_yaw=yaw
+                    p=e.brick_position(brick.name);yaw=self.grasp_yaw(brick,p,self.grasp_target_yaw(brick),opened,cfg['approach_height']);selected_yaw=yaw
                     if not move(p+[0,0,cfg['approach_height']],yaw,opened,vertical_weight=.025):return finish(False,'hand recovery hover failed')
                 if disturbance!='hand_occlude' and (not actor.contacts or (actor.rotation<.15 if disturbance=='hand_rotate' else actor.shift<.025)):
                     return finish(False,'hand disturbance did not physically change scene')
@@ -289,7 +469,7 @@ class Teacher:
             finally:e.data.xfrc_applied[bid]=0
             self.hold(e.q,12); shifted=np.linalg.norm(e.brick_position(brick.name)[:2]-origin[:2]); refresh_target()
             if not .025<=shifted<=.09 or not safe_on_table(e,brick):return finish(False,'nudge outside recoverable displacement')
-            p=e.brick_position(brick.name); yaw=self.grasp_yaw(brick,p,footprint(e,brick)['yaw'],opened,cfg['approach_height']); selected_yaw=yaw
+            p=e.brick_position(brick.name); yaw=self.grasp_yaw(brick,p,self.grasp_target_yaw(brick),opened,cfg['approach_height']); selected_yaw=yaw
             if not move(p+[0,0,cfg['approach_height']],yaw,opened,vertical_weight=.025):return finish(False,'nudge recovery hover failed')
         if self.corrective_approach_prob and rng.random()<self.corrective_approach_prob:
             angle=rng.uniform(0,2*np.pi); offset=rng.uniform(.010,.025)*np.array([np.cos(angle),np.sin(angle),0]); wrong_yaw=yaw+rng.uniform(-np.pi/12,np.pi/12)
@@ -308,12 +488,15 @@ class Teacher:
         # A direct joint-space move can sweep the fixed jaw through the brick.
         p=e.brick_position(brick.name)
         yaw=selected_yaw
-        if not self.follow_line(p+[0,0,.005],yaw,opened,vertical_weight=.055): return finish(False,'grasp approach failed')
-        q=e.q; q[-1]=closed; self.hold(q,cfg['settle_frames'],True)
+        meta['grasp_yaw']=float(yaw)
+        if not self.follow_line(p+[0,0,grasp_dz(brick.kind)],yaw,grasp_open,vertical_weight=.055,speed=cfg.get('descent_speed')): return finish(False,'grasp approach failed')
+        self.close_on(brick,closed)
         if len(self.contacts(brick.name))<2: return finish(False,'no bilateral jaw contact')
         before=e.brick_position(brick.name)[2]
         lift=e.xyz+[0,0,.056]
-        if not self.follow_line(lift,yaw,closed,vertical_weight=.035): return finish(False,'lift failed')
+        # Lift on position only with the grasp roll locked: a light vertical weight lets far-reach
+        # lifts tilt slightly instead of saturating wrist_flex.
+        if not self.follow_line(lift,None,closed,vertical_weight=.012): return finish(False,'lift failed')
         if e.brick_position(brick.name)[2]<before+.045: return finish(False,'brick not lifted')
         if disturbance in ('slip','external_slip'):
             # Lower to a modest drop height; open jaws and re-observe before retrying.
@@ -331,9 +514,9 @@ class Teacher:
                 if not lost:return finish(False,'external force did not cause verified slip')
             q=e.q; q[-1]=opened; self.hold(q,22); p=e.brick_position(brick.name)
             if not safe_on_table(e,brick) or len(self.contacts(brick.name))>=2:return finish(False,'slip not recoverable')
-            refresh_target(); yaw=footprint(e,brick)['yaw']
-            if not move(p+[0,0,cfg['approach_height']],yaw,opened,vertical_weight=.025) or not self.follow_line(p+[0,0,.005],yaw,opened,vertical_weight=.055):return finish(False,'slip recovery approach failed')
-            q=e.q; q[-1]=closed; self.hold(q,cfg['settle_frames'],True); before=e.brick_position(brick.name)[2]
+            refresh_target(); yaw=self.grasp_target_yaw(brick)
+            if not move(p+[0,0,cfg['approach_height']],yaw,opened,vertical_weight=.025) or not self.follow_line(p+[0,0,grasp_dz(brick.kind)],yaw,opened,vertical_weight=.055,speed=cfg.get('descent_speed')):return finish(False,'slip recovery approach failed')
+            self.close_on(brick,closed); before=e.brick_position(brick.name)[2]
             if len(self.contacts(brick.name))<2 or not self.follow_line(e.xyz+[0,0,.056],yaw,closed,vertical_weight=.035) or e.brick_position(brick.name)[2]<before+.045:return finish(False,'slip regrasp failed')
         if task==4:
             # Physically obtain two side views; oracle labels are used only for supervision.
@@ -353,13 +536,23 @@ class Teacher:
                 e.data.mocap_pos[mocap]=initial+frac*shift*direction; self.tick(e.q)
             refresh_target(carrying=True); binpos,level=drop_point(e,brick,dest)
         rim=e.rnd.bin_specs[dest]['rim']; release=max(binpos[2]+rim+brick.size[2]/2+.010,level+brick.size[2]/2+.018); height=max(high,release+.012)
-        if not self.follow_line([.225,e.xyz[1],e.xyz[2]],None,closed,vertical_weight=.008): return finish(False,'transport clearance failed')
-        if not self.follow_line([*e.xyz[:2],height],None,closed,vertical_weight=.008): return finish(False,'transport lift failed')
-        if not self.follow_line([*binpos[:2],height],None,closed,vertical_weight=.008): return finish(False,'transport failed')
-        if not self.follow_line([*binpos[:2],release],None,closed,vertical_weight=.008): return finish(False,'bin approach failed')
-        q=e.q; q[-1]=opened; self.hold(q,35)
+        # Clearance, climb, transport and bin descent as one blended path (no intermediate stops).
+        # Climb first, then move horizontally: low horizontal moves clip bowl rims near the base.
+        path=[[*e.xyz[:2],height],[.225,e.xyz[1],height],[*binpos[:2],height],[*binpos[:2],release]]
+        if not self.follow_path(path,None,closed,vertical_weight=.008): return finish(False,'transport failed')
+        self.release(brick,opened)
         if not move([*binpos[:2],height],None,opened,vertical_weight=.008): return finish(False,'retreat failed')
-        self.hold(e.q,25); ok=e.settled_in_bin(brick.name,dest) and all(safe_on_table(e,b) or any(e.in_bin(b.name,d) for d in e.rnd.bins) for b in remaining) and all(not any(e.in_bin(b.name,d) for d in e.rnd.bins if d!=destination_for(b,e.rnd.bins)) for b in e.rnd.bricks)
+        self.hold(self.command(),cfg.get('final_hold_frames',4))
+        recording=self.record; self.record=False
+        try:
+            # Verify settling with unrecorded physics frames: no dead hold in the demonstration.
+            for _ in range(cfg.get('verify_frames',30)):
+                if e.settled_in_bin(brick.name,dest): break
+                self.tick(self.command())
+        finally:
+            self.record=recording
+        if recording and e.renderer is not None: self.obs=e.observe()
+        ok=e.settled_in_bin(brick.name,dest) and all(safe_on_table(e,b) or any(e.in_bin(b.name,d) for d in e.rnd.bins) for b in remaining) and all(not any(e.in_bin(b.name,d) for d in e.rnd.bins if d!=destination_for(b,e.rnd.bins)) for b in e.rnd.bricks)
         return finish(ok,'physical bin containment' if ok else 'brick outside bin or displaced off table')
     def clear(self,obs=None,record=True,max_skills=28):
         """One reset, many verified skill segments, no object teleportation."""

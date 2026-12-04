@@ -27,6 +27,58 @@ class Randomizer:
         self.seed=seed; self.c=cfg; self.r=np.random.default_rng(seed); self.physics_rng=np.random.default_rng(np.random.SeedSequence([seed,2026])); self.dr=profile=='full_dr'; self.held=held_out
     def u(self, bounds): return self.physics_rng.uniform(*bounds) if self.dr else sum(bounds)/2
     def jitter(self, scale, n): return self.physics_rng.uniform(-scale,scale,n) if self.dr else np.zeros(n)
+    def scatter_kinds(self, n: int) -> list[str]:
+        """Shape per scattered brick: weighted draw from brick.kinds (src/sim/duplo.py catalogue).
+
+        With only the two box bricks and balanced_sizes, 2x2 / 2x4 alternate (shuffled) as before.
+        """
+        from src.sim.duplo import SHAPES
+        b=self.c['brick']; r=self.r
+        kinds=b.get('kinds') or {'brick_2x2':1.,'brick_2x4':1.}
+        unknown=set(kinds)-set(SHAPES)
+        if unknown: raise ValueError(f'unknown brick kinds {sorted(unknown)}')
+        names=sorted(kinds)
+        if b.get('balanced_sizes',True) and set(names)=={'brick_2x2','brick_2x4'}:
+            out=np.array([('brick_2x2','brick_2x4')[i%2] for i in range(n)]); r.shuffle(out); return [str(k) for k in out]
+        p=np.array([kinds[k] for k in names],float); p/=p.sum()
+        return [str(k) for k in r.choice(names,size=n,p=p)]
+
+    def scatter_layout(self, n: int, slots: np.ndarray) -> list[tuple[str, np.ndarray, float]]:
+        """Sizes, jittered slot positions and yaws for scattered bricks, rejection-sampled for jaw clearance.
+
+        Sizes are balanced (2x2 / 2x4 alternate, shuffled) unless brick.balanced_sizes is false.
+        Each brick keeps its slot identity; jitter and yaw are resampled until every footprint pair
+        keeps brick.min_clearance (room for the open jaws). The whole scene is retried with shrinking
+        jitter; the final fallback is the legacy layout (no jitter, 2x4 near pi/2), which always fits.
+        """
+        from src.perception.scene_graph import xy_gap
+        b=self.c['brick']; r=self.r
+        jitter=float(b['scatter_jitter']); clearance=float(b.get('min_clearance',.018))
+        full_yaw=b.get('scatter_yaw','full')=='full'
+        from src.sim.duplo import SHAPES
+        kinds=self.scatter_kinds(n); sizes=[SHAPES[k].size for k in kinds]
+        idxs=[1 if size[0]>1.3*size[1] else 0 for size in sizes]
+
+        def legacy_yaw(idx):
+            return float(r.uniform(-.22,.22)+np.pi/2) if idx==1 else float(r.uniform(-np.pi,np.pi))
+
+        for scale in (1.,1.,.75,.75,.5,.5,.25,0.):
+            placed=[]
+            for i in range(n):
+                size=sizes[i]
+                for _ in range(25):
+                    xy=slots[i]+r.uniform(-1,1,2)*jitter*scale
+                    xy[0]=np.clip(xy[0],*b.get('scatter_x_range',(-np.inf,np.inf)))
+                    yaw=float(r.uniform(-np.pi,np.pi)) if full_yaw else legacy_yaw(idxs[i])
+                    node={'pos_3d':np.r_[xy,0.],'size_3d':size,'yaw':yaw}
+                    if all(xy_gap(node,other)>=clearance for other in placed):
+                        placed.append(node); break
+                else:
+                    break
+            if len(placed)==n:
+                return [(kinds[i],placed[i]['pos_3d'][:2].copy(),placed[i]['yaw']) for i in range(n)]
+        return [(kinds[i],np.asarray(slots[i],float).copy(),legacy_yaw(idxs[i])) for i in range(n)]
+
     def build(self, path, task, *, brick_count=None, include_novel_objects: bool=False, include_hand: bool=False):
         c=self.c; r=self.r; b=c['brick']; rob=c['robot']; dr=c['randomization']; root=ET.parse(path).getroot()
         root.find('compiler').set('meshdir',str(path.parent/'assets'))
@@ -61,6 +113,12 @@ class Randomizer:
         for g in world.findall('.//geom'):
             if g.get('class') in ('collision_gripper','collision_gripper_mesh'):
                 g.set('condim','4'); g.set('priority','2'); g.set('friction',s([(b['jaw_friction'][0] if self.held and self.dr else self.u(b['jaw_friction'])),.005,.0001])); g.set('solref',contact['solref']); g.set('solimp',contact['solimp'])
+        gripper=c.get('gripper',{})
+        if gripper.get('model','rigid')=='flex':
+            from src.sim.gripper import add_flex_pads
+            add_flex_pads(root,gripper['flex'],self.u)
+        elif gripper.get('model','rigid')!='rigid':
+            raise ValueError(f"unknown gripper model {gripper.get('model')!r}")
         brick_contact={**contact,'friction':s([self.u(b['brick_friction']),.005,.0001])}
         self.bins={}; self.bin_specs={}; half=np.array(c['bins']['inner_half']); t=.004
         labels=[('good',[.08,.68,.22]),('reject',[.75,.10,.12])]
@@ -105,30 +163,40 @@ class Randomizer:
         if c['bins'].get('structural_bin'): scatter[:,0]=np.minimum(scatter[:,0],.29)
         r.shuffle(scatter)
         fused_index=0 if scenario=='double' else (int(r.integers(n)) if scenario=='cluster' and r.random()<.30 else -1)
+        layout=self.scatter_layout(n,scatter) if scenario=='scattered' else None
         last_top=0.
         for i in range(MAX_BRICKS):
             active=i<n
-            idx=0 if scenario in ('stack','cluster') else int(r.integers(2)); size=np.array(b['sizes'][idx]); double=active and i==fused_index; size[2]=b['double_height'] if double else size[2]
-            kind=('cap' if i%2==0 else 'l_bracket') if include_novel_objects and active and scenario in ('single','scattered','edge') and i<2 and not double else 'duplo'
+            from src.sim.duplo import SHAPES
+            shape=SHAPES[layout[i][0]] if layout is not None and active else None
+            idx=0 if scenario in ('stack','cluster') else ((1 if shape.size[0]>1.3*shape.size[1] else 0) if shape is not None else int(r.integers(2))); size=np.array(b['sizes'][idx]) if shape is None else shape.size.copy(); double=active and i==fused_index; size[2]=b['double_height'] if double else size[2]
+            kind=('cap' if i%2==0 else 'l_bracket') if include_novel_objects and active and scenario in ('single','scattered','edge') and i<2 and not double else (shape.name if shape is not None else 'duplo')
+            if kind in ('cap','l_bracket'): shape=None
             if kind=='cap': size=np.array([.032,.032,.022])
             elif kind=='l_bracket': size=np.array([.035,.035,.021])
             xy=center.copy()
             if scenario=='cluster' and active: xy+=grid[i]*.0355
             elif scenario=='scattered' and active:
-                jitter=b['scatter_jitter']
                 self.scatter_slots[f'brick_{i}']=int(np.argmin(np.linalg.norm(np.array([[x,y] for x in b['scatter_x'] for y in b['scatter_y']])-scatter[i],axis=1)))
-                xy=scatter[i]+r.uniform(-jitter,jitter,2)
-            yaw=0. if scenario in ('cluster','stack') else (r.uniform(-.22,.22)+np.pi/2 if scenario=='scattered' and idx==1 else r.uniform(-np.pi,np.pi))
+                xy=layout[i][1].copy()
+            if scenario=='scattered' and active:
+                yaw=layout[i][2]
+            else:
+                yaw=0. if scenario in ('cluster','stack') else r.uniform(-np.pi,np.pi)
             z=(last_top if scenario=='stack' else 0)+size[2]/2+.0008; last_top=z+size[2]/2
             defect=double or (task==3 and i==(n-1 if scenario=='stack' else 0)) or (task in (-1,0,4) and r.random()<.40); side_defect=(task==4 and i==(n-1 if scenario=='stack' else 0)) or (task!=3 and bool(r.integers(2)))
             name=f'brick_{i}'; pos=tilt.apply([*xy,z]) if active else np.array([0.,i*.12,-1.])
-            if kind!='duplo': defect=False;side_defect=False
+            # Marks are drawn for box bricks only (novel objects, slopes and curves stay clean).
+            if kind not in ('duplo','brick_2x2','brick_2x4'): defect=False;side_defect=False
             if active: self.bricks.append(Brick(name,size,pos,defect,side_defect,yaw,double,kind))
             body=add(world,'body',name=name,pos=s(pos),quat=quat(tilt*Rotation.from_euler('z',yaw)),gravcomp='0' if active else '1'); add(body,'freejoint',name=name+'_free')
             mass=(b['mass_ranges'][idx][1] if self.held and not double else self.u(b['double_mass'] if double else b['mass_ranges'][idx])) if self.dr else (0.03 if double else b['masses'][idx]); color=r.choice(b['colors']) if not self.held else r.choice([[.48,.13,.67],[.13,.72,.72]])
             # Base height excludes 4.7mm studs. Rigid fused double uses one body.
             h=size[2]-.0047
-            if kind=='cap':
+            if shape is not None and shape.profile is not None or kind=='plate_2x4':
+                from src.sim.duplo import add_shape
+                add_shape(root,body,name,shape,shape.mass*(self.u([.8,1.2]) if self.dr else 1.),color,brick_contact)
+            elif kind=='cap':
                 add(body,'geom',name=name+'_cap',type='cylinder',size=s([size[0]/2,size[2]/2]),mass=str(mass),rgba=s([*color,1]),**brick_contact)
             elif kind=='l_bracket':
                 w=.013; L=size[0]; z=size[2]/2

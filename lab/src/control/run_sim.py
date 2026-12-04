@@ -11,7 +11,7 @@ from src.perception.anomaly import AnomalyFusion,MarkerBaseline,OVAnomaly
 from src.perception.detector import GTDetector,RFDETRDetector,YOLODetector
 
 class SimExecutor:
-    def __init__(self,env,mode='classical_ik',runner=None,detector=None,fusion=None,inspect_clean_top=True,*,on_policy_tick=None,sort_limit=600, on_chunk=None, uncertainty_samples=1, uncertainty_threshold=.12, rtc=False, profiler=None,inference_horizon=12,adaptive_budget=False,semantic_monitor=False,order_mode='greedy',sim_delay_steps=0,on_delayed_state=None,causal=None,shadow_mpc=False):
+    def __init__(self,env,mode='classical_ik',runner=None,detector=None,fusion=None,inspect_clean_top=True,*,on_policy_tick=None,sort_limit=600, on_chunk=None, uncertainty_samples=1, uncertainty_threshold=.12, rtc=False, profiler=None,inference_horizon=20,adaptive_budget=False,semantic_monitor=False,order_mode='greedy',sim_delay_steps=0,on_delayed_state=None,causal=None,shadow_mpc=False):
         from src.sim.ik_teacher import Teacher,IK
         from src.control.robot_interface import SimRobot
         from src.control.safety_watchdog import Watchdog

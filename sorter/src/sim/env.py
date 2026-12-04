@@ -1,6 +1,7 @@
 """Gymnasium environment with genuine Menagerie rigid-body contact dynamics."""
 import os
 os.environ.setdefault('MUJOCO_GL','egl' if os.path.exists('/dev/dri/renderD128') else 'osmesa')
+import copy
 from collections import deque
 from pathlib import Path
 import gymnasium as gym
@@ -11,10 +12,25 @@ from src.common import ROOT,JOINTS,CAMERAS,STATE_DIMS,config,vec
 from src.sim.randomizer import Randomizer
 from src.sim.telemetry import Telemetry
 
+JAWS=('gripper','moving_jaw_so101_v1')
+
+
+def jaw_body_map(model) -> dict[int,str]:
+    """Body id -> jaw name, including optional compliant pad bodies (src.sim.gripper)."""
+    from src.sim.gripper import PAD_BODIES
+    out={model.body(name).id:name for name in JAWS}
+    for pad,jaw in PAD_BODIES.items():
+        try: out[model.body(pad).id]=jaw
+        except KeyError: pass
+    return out
+
+
 class SO101Env(gym.Env):
     metadata={'render_modes':['rgb_array'],'render_fps':30}
-    def __init__(self,cfg=None,assets=None,dr_profile='full_dr',telemetry_mode='full_smoothed_force',wrist_color_mode='grayscale',held_out=False,render=True):
-        self.cfg=cfg or config(); self.assets=Path(assets or ROOT/'assets/so101/menagerie/so101.xml'); self.profile=dr_profile; self.telemetry_mode=telemetry_mode; self.wrist_color_mode=wrist_color_mode; self.held_out=held_out; self.render_enabled=render
+    def __init__(self,cfg=None,assets=None,dr_profile='full_dr',telemetry_mode='full_smoothed_force',wrist_color_mode='grayscale',held_out=False,render=True,*,gripper_model=None,cameras=CAMERAS):
+        self.cfg=copy.deepcopy(cfg or config())
+        if gripper_model is not None: self.cfg.setdefault('gripper',{})['model']=gripper_model
+        self.cameras=tuple(cameras); self.assets=Path(assets or ROOT/'assets/so101/menagerie/so101.xml'); self.profile=dr_profile; self.telemetry_mode=telemetry_mode; self.wrist_color_mode=wrist_color_mode; self.held_out=held_out; self.render_enabled=render
         if not self.assets.is_file(): raise FileNotFoundError(f'{self.assets}; run python assets/so101/fetch.py')
         self.renderer=None; self.model=None; self.model_key=None; self.fps=self.cfg['fps']; self.h=self.cfg['height']; self.w=self.cfg['width']; self.task=0
         self.observation_space=gym.spaces.Dict({'observation.state':gym.spaces.Box(-np.inf,np.inf,(STATE_DIMS[telemetry_mode],),np.float32),**({'observation.images.'+k:gym.spaces.Box(0,255,(self.h,self.w,3),np.uint8) for k in CAMERAS} if render else {}),**({'top_depth':gym.spaces.Box(0,np.inf,(self.h,self.w),np.float32), 'top_K':gym.spaces.Box(-np.inf,np.inf,(3,3),np.float64), 'top_T':gym.spaces.Box(-np.inf,np.inf,(4,4),np.float64)} if render else {})})
@@ -26,8 +42,11 @@ class SO101Env(gym.Env):
         # randomization is compiled to preserve MuJoCo collision BVH correctness.
         if self.model_key!=key:
             self.model=mj.MjModel.from_xml_string(xml); self.model_key=key
+            # Disable offscreen MSAA so NVIDIA EGL never blends 24-bit integer
+            # segmentation IDs across silhouette edges.
+            self.model.vis.quality.offsamples=0
         self.data=mj.MjData(self.model); self.gravity_data=mj.MjData(self.model)
-        m=self.model; self.jids=np.array([m.joint(n).id for n in JOINTS]); self.qidx=m.jnt_qposadr[self.jids]; self.vidx=m.jnt_dofadr[self.jids]; self.aidx=np.array([m.actuator(n).id for n in JOINTS]); self.limits=m.actuator_ctrlrange[self.aidx].copy(); self.site=m.site('gripperframe').id
+        m=self.model; self.jaw_bodies=jaw_body_map(m); self.jids=np.array([m.joint(n).id for n in JOINTS]); self.qidx=m.jnt_qposadr[self.jids]; self.vidx=m.jnt_dofadr[self.jids]; self.aidx=np.array([m.actuator(n).id for n in JOINTS]); self.limits=m.actuator_ctrlrange[self.aidx].copy(); self.site=m.site('gripperframe').id
         self.data.qpos[self.qidx]=np.clip(self.cfg['robot']['home'],*self.limits.T); self.target=self.q.copy(); self.applied=self.q.copy(); self.data.ctrl[self.aidx]=self.applied
         r=self.rnd.r; rob=self.cfg['robot']; dr=self.cfg['randomization']; randomized=self.profile=='full_dr'; self.deadzone=np.deg2rad(r.uniform(*rob['backlash_deg'],6)) if randomized else np.zeros(6); self.offset=np.deg2rad(r.uniform(-rob['zero_offset_deg'],rob['zero_offset_deg'],6)) if randomized else np.zeros(6); delay=int(r.integers(rob['latency_frames'][0],rob['latency_frames'][1]+1)) if randomized else 0; self.commands=deque([self.target.copy()]*(delay+1),maxlen=delay+1)
         self.telemetry=Telemetry(delay=dr['telemetry_delay'] if randomized else 0,noise=dr['telemetry_noise'] if randomized else 0,drift=dr['telemetry_drift'] if randomized else 0,rng=r)
@@ -62,7 +81,7 @@ class SO101Env(gym.Env):
     def observe(self, *, top_capture=None):
         obs={'observation.state':self.state.copy()}
         if self.renderer is not None:
-            for k in CAMERAS:
+            for k in self.cameras:
                 if k=='top' and top_capture is not None:
                     continue
                 self.renderer.update_scene(self.data,camera=k); im=self.renderer.render().copy()
@@ -108,7 +127,7 @@ class SO101Env(gym.Env):
             return False
         brick_id=self.model.body(name).id
         bin_id=self.model.body(destination).id
-        jaws={self.model.body(jaw).id for jaw in ('gripper','moving_jaw_so101_v1')}
+        jaws=set(self.jaw_bodies)
         containing={self.model.body(brick.name).id for brick in self.rnd.bricks
                     if self.in_bin(brick.name,destination)}
         support={bin_id}
