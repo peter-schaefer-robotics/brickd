@@ -1,0 +1,6 @@
+/assets/so101/menagerie/
+/datasets/
+/runs/
+/ir/
+*.rrd
+/MUJOCO_LOG.TXT

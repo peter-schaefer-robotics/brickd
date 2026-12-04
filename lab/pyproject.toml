@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+[project]
+name = "so101-lab"
+version = "0.2.0"
+requires-python = ">=3.12"
+dependencies = ["numpy>=1.26,<3", "scipy>=1.12", "PyYAML>=6", "opencv-python-headless>=4.9", "mujoco>=3.3,<4", "gymnasium>=1.0,<2"]
+[project.optional-dependencies]
+test = ["pytest>=8"]
+dataset = ["lerobot==0.4.4", "pyarrow>=17"]
+train-cuda = ["lerobot[smolvla]==0.4.4", "anomalib>=2.1,<3", "lightning>=2.4"]
+intel-studio = ["physicalai[plugin-mujoco,plugin-so101,realsense]", "openvino>=2025.3", "nncf>=2.18", "onnxruntime>=1.20"]
+inspect = ["anomalib>=2.1,<3", "openvino>=2025.3", "nncf>=2.18", "onnxruntime>=1.20"]
+replay = ["rerun-sdk>=0.22,<0.30"]
+detector = ["ultralytics>=8.3", "onnxruntime>=1.20", "openvino>=2025.3"]
+[tool.setuptools.packages.find]
+include = ["src*"]
+[tool.pytest.ini_options]
+pythonpath = ["."]
