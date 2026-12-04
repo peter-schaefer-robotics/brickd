@@ -53,16 +53,22 @@ class SimExecutor:
         e=self.e; normal=e.rnd.table_rotation[:,2]
         # In hardware replace this with a calibrated plane or a robust plane fit.
         def table_z(xy): return -np.dot(normal[:2],xy)/normal[2]
+        # The scene does not advance during this scan. Keep all tracker updates
+        # but share the nominal image, where there are no independent noise draws.
+        capture=e.camera('top') if e.profile=='nominal' else None
         for i in range(5):
-            rgb,depth,seg,K,T=e.camera('top'); result=self.update_graph(self.detections(rgb,seg),depth,K,T,table_z)
+            rgb,depth,seg,K,T=e.camera('top') if capture is None else capture
+            result=self.update_graph(self.detections(rgb,seg),depth,K,T,table_z)
             for k,n in result['nodes'].items():
                 if not n['missed'] and not n.get('in_bin'): self.score_anomaly(k,n,rgb,n['mask'])
         result=self.graph.as_dict(); result['gripper_xyz']=e.xyz; return result
     def physical_id(self,node):
         # Ground truth is solely used to score physical success; not fed to policy or geometric target selection.
         e=self.e; return min(e.rnd.bricks,key=lambda b:np.linalg.norm(e.brick_position(b.name)-node['pos_3d'])).name
-    def refresh_conditioning(self):
-        e=self.e; rgb,depth,seg,K,T=e.camera('top'); normal=e.rnd.table_rotation[:,2]
+    def refresh_conditioning(self, top_capture=None):
+        e=self.e
+        rgb,depth,seg,K,T=e.camera('top') if top_capture is None else top_capture
+        normal=e.rnd.table_rotation[:,2]
         graph=self.update_graph(self.detections(rgb,seg),depth,K,T,lambda xy:-np.dot(normal[:2],xy)/normal[2]); node=graph['nodes'].get(self.conditioning.target_brick_id)
         carrying=bool(node and np.linalg.norm(node['pos_3d']-e.xyz)<.035 and e.q[-1]<.3)
         self.carrying=carrying; changed=self.conditioning.retrack(graph,carrying=carrying)
@@ -80,10 +86,14 @@ class SimExecutor:
         e=self.e; self.runner.reset(); start=e.frame; async_runner=AsyncRunner(self.runner,self.guard) if self.rtc else None; prepared=None; pending_frame=None; prepared_budget=12; prior_tail=np.empty((0,6),np.float32)
         try:
             while e.frame-start<limit:
-                if self.refresh_conditioning():prepared=None;prior_tail=np.empty((0,6),np.float32)
+                # Nominal RGB-D matches both consumers. Randomized tracking and
+                # policy observations retain their independent depth noise.
+                top_capture=e.camera('top') if e.profile=='nominal' else None
+                if self.refresh_conditioning(top_capture):prepared=None;prior_tail=np.empty((0,6),np.float32)
                 if self.semantic_event is not None:return False
                 if async_runner:async_runner.drain()
-                obs=self.prepare_policy(e.observe()); start_inference=time.perf_counter()
+                raw=e.observe() if top_capture is None else e.observe(top_capture=top_capture)
+                obs=self.prepare_policy(raw); start_inference=time.perf_counter()
                 if self.on_chunk:self.on_chunk(e.frame,self.fsm.phase.value,None)
                 budget=self.inference_horizon; flow=None
                 if self.adaptive_budget:

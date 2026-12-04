@@ -1,0 +1,15 @@
+policy:
+  path: lerobot/xvla-base
+  action_mode: auto
+  max_action_dim: 20
+  max_state_dim: 32
+  num_image_views: 3
+  dtype: bfloat16
+  n_action_steps: 12
+  push_to_hub: false
+l4_24gb:
+  batch_size: 4
+  gradient_accumulation: 4
+a100_80gb:
+  batch_size: 16
+  gradient_accumulation: 1

@@ -20,16 +20,20 @@ class Brick:
     side: bool
     yaw: float
     fused: bool = False
+    kind: str = "duplo"
 
 class Randomizer:
     def __init__(self,cfg,seed,profile='full_dr',held_out=False):
-        self.c=cfg; self.r=np.random.default_rng(seed); self.physics_rng=np.random.default_rng(np.random.SeedSequence([seed,2026])); self.dr=profile=='full_dr'; self.held=held_out
+        self.seed=seed; self.c=cfg; self.r=np.random.default_rng(seed); self.physics_rng=np.random.default_rng(np.random.SeedSequence([seed,2026])); self.dr=profile=='full_dr'; self.held=held_out
     def u(self, bounds): return self.physics_rng.uniform(*bounds) if self.dr else sum(bounds)/2
     def jitter(self, scale, n): return self.physics_rng.uniform(-scale,scale,n) if self.dr else np.zeros(n)
-    def build(self, path, task, *, brick_count=None):
+    def build(self, path, task, *, brick_count=None, include_novel_objects: bool=False, include_hand: bool=False):
         c=self.c; r=self.r; b=c['brick']; rob=c['robot']; dr=c['randomization']; root=ET.parse(path).getroot()
         root.find('compiler').set('meshdir',str(path.parent/'assets'))
         opt=root.find('option'); opt.set('timestep',str(c['physics_dt'])); opt.set('gravity',s([0,0,-9.81*(1+self.jitter(dr['gravity_fraction'],1)[0])]))
+        flag=opt.find('flag')
+        if flag is None: flag=add(opt,'flag')
+        flag.set('multiccd','enable')
         world=root.find('worldbody'); top=c['cameras']['top']; side=c['cameras']['inspect']
         # Randomize table tilt while retaining the arm base in the world frame.
         tilt=Rotation.from_euler('xy',self.jitter(dr['table_tilt_deg'],2),degrees=True)
@@ -61,10 +65,13 @@ class Randomizer:
         self.bins={}; self.bin_specs={}; half=np.array(c['bins']['inner_half']); t=.004
         labels=[('good',[.08,.68,.22]),('reject',[.75,.10,.12])]
         if c['bins'].get('structural_bin'): labels.append(('structural',[.88,.55,.08]))
+        swap=r.random()<c['bins'].get('swap_probability',0.0)
         for label,col in labels:
             name='bin_'+label; xy=np.array(c['bins'][label+'_center'])+r.uniform(-c['bins']['jitter'],c['bins']['jitter'],2)
+            if label!='structural':
+                xy[0]=r.uniform(*c['bins']['perimeter_x']); xy[1]*=-1 if swap else 1
             if self.held and label!='structural': xy[0]+=.015
-            self.bins[name]=xy; binbody=add(table,'body',name=name,pos=s([*xy,0]))
+            self.bins[name]=xy; binbody=add(world,'body',name=name,mocap='true',pos=s(tilt.apply([*xy,0])),quat=quat(tilt))
             bowl=bool(r.random()<c['bins']['bowl_probability']) or label=='structural'; wall=c['bins']['bowl_rim_height'] if bowl else c['bins']['wall_height']; radius=c['bins']['bowl_radius']; self.bin_specs[name]={'kind':'bowl' if bowl else 'box','radius':radius,'rim':wall+.004}
             if bowl:
                 # Flat-bottomed, circular receptacle with a 16-facet collision rim.
@@ -93,7 +100,8 @@ class Randomizer:
         # fit even a 2x4 brick at arbitrary yaw without initial interpenetration.
         grid=np.array([[x,y] for x in range(3) for y in range(3)],float)-1
         r.shuffle(grid)
-        scatter=np.array([[.145,-.042],[.145,.042],[.23,-.042],[.23,.042],[.315,-.042],[.315,.042]])
+        scatter=np.array([[x,y] for x in b['scatter_x'] for y in b['scatter_y']])
+        self.scatter_slots={}
         if c['bins'].get('structural_bin'): scatter[:,0]=np.minimum(scatter[:,0],.29)
         r.shuffle(scatter)
         fused_index=0 if scenario=='double' else (int(r.integers(n)) if scenario=='cluster' and r.random()<.30 else -1)
@@ -101,29 +109,41 @@ class Randomizer:
         for i in range(MAX_BRICKS):
             active=i<n
             idx=0 if scenario in ('stack','cluster') else int(r.integers(2)); size=np.array(b['sizes'][idx]); double=active and i==fused_index; size[2]=b['double_height'] if double else size[2]
+            kind=('cap' if i%2==0 else 'l_bracket') if include_novel_objects and active and scenario in ('single','scattered','edge') and i<2 and not double else 'duplo'
+            if kind=='cap': size=np.array([.032,.032,.022])
+            elif kind=='l_bracket': size=np.array([.035,.035,.021])
             xy=center.copy()
             if scenario=='cluster' and active: xy+=grid[i]*.0355
             elif scenario=='scattered' and active:
-                jitter=.002 if brick_count is None else .006
+                jitter=b['scatter_jitter']
+                self.scatter_slots[f'brick_{i}']=int(np.argmin(np.linalg.norm(np.array([[x,y] for x in b['scatter_x'] for y in b['scatter_y']])-scatter[i],axis=1)))
                 xy=scatter[i]+r.uniform(-jitter,jitter,2)
-            yaw=0. if scenario in ('cluster','stack') else r.uniform(-np.pi,np.pi)
+            yaw=0. if scenario in ('cluster','stack') else (r.uniform(-.22,.22)+np.pi/2 if scenario=='scattered' and idx==1 else r.uniform(-np.pi,np.pi))
             z=(last_top if scenario=='stack' else 0)+size[2]/2+.0008; last_top=z+size[2]/2
             defect=double or (task==3 and i==(n-1 if scenario=='stack' else 0)) or (task in (-1,0,4) and r.random()<.40); side_defect=(task==4 and i==(n-1 if scenario=='stack' else 0)) or (task!=3 and bool(r.integers(2)))
             name=f'brick_{i}'; pos=tilt.apply([*xy,z]) if active else np.array([0.,i*.12,-1.])
-            if active: self.bricks.append(Brick(name,size,pos,defect,side_defect,yaw,double))
+            if kind!='duplo': defect=False;side_defect=False
+            if active: self.bricks.append(Brick(name,size,pos,defect,side_defect,yaw,double,kind))
             body=add(world,'body',name=name,pos=s(pos),quat=quat(tilt*Rotation.from_euler('z',yaw)),gravcomp='0' if active else '1'); add(body,'freejoint',name=name+'_free')
             mass=(b['mass_ranges'][idx][1] if self.held and not double else self.u(b['double_mass'] if double else b['mass_ranges'][idx])) if self.dr else (0.03 if double else b['masses'][idx]); color=r.choice(b['colors']) if not self.held else r.choice([[.48,.13,.67],[.13,.72,.72]])
             # Base height excludes 4.7mm studs. Rigid fused double uses one body.
             h=size[2]-.0047
-            if double:
-                lower=.019; upper=h-lower
-                for suffix,height,z,shade in [('lower',lower,-size[2]/2+lower/2,1.),('upper',upper,-size[2]/2+lower+upper/2,.83)]:
-                    add(body,'geom',name=name+'_shell_'+suffix,type='box',size=s([size[0]/2,size[1]/2,height/2]),pos=s([0,0,z]),mass=str(mass*.96*height/h),rgba=s([*(np.array(color)*shade),1]),**brick_contact)
-            else: add(body,'geom',name=name+'_shell',type='box',size=s([size[0]/2,size[1]/2,h/2]),pos=s([0,0,-.00235]),mass=str(mass*.96),rgba=s([*color,1]),**brick_contact)
-            count=4 if idx==0 else 8
-            for j in range(count):
-                x=(j//2-(count//2-1)/2)*.0159; y=(j%2-.5)*.0159
-                add(body,'geom',name=f'{name}_stud{j}',type='cylinder',size='.005 .00235',pos=s([x,y,size[2]/2-.00235]),mass=str(mass*.04/count),rgba=s([*color,1]),**brick_contact)
+            if kind=='cap':
+                add(body,'geom',name=name+'_cap',type='cylinder',size=s([size[0]/2,size[2]/2]),mass=str(mass),rgba=s([*color,1]),**brick_contact)
+            elif kind=='l_bracket':
+                w=.013; L=size[0]; z=size[2]/2
+                add(body,'geom',name=name+'_leg_a',type='box',pos=s([0,-(L-w)/2,0]),size=s([L/2,w/2,z]),mass=str(mass*L/(2*L-w)),rgba=s([*color,1]),**brick_contact)
+                add(body,'geom',name=name+'_leg_b',type='box',pos=s([-(L-w)/2,w/2,0]),size=s([w/2,(L-w)/2,z]),mass=str(mass*(L-w)/(2*L-w)),rgba=s([*color,1]),**brick_contact)
+            else:
+                if double:
+                    lower=.019; upper=h-lower
+                    for suffix,height,z,shade in [('lower',lower,-size[2]/2+lower/2,1.),('upper',upper,-size[2]/2+lower+upper/2,.83)]:
+                        add(body,'geom',name=name+'_shell_'+suffix,type='box',size=s([size[0]/2,size[1]/2,height/2]),pos=s([0,0,z]),mass=str(mass*.96*height/h),rgba=s([*(np.array(color)*shade),1]),**brick_contact)
+                else: add(body,'geom',name=name+'_shell',type='box',size=s([size[0]/2,size[1]/2,h/2]),pos=s([0,0,-.00235]),mass=str(mass*.96),rgba=s([*color,1]),**brick_contact)
+                count=4 if idx==0 else 8
+                for j in range(count):
+                    x=(j//2-(count//2-1)/2)*.0159; y=(j%2-.5)*.0159
+                    add(body,'geom',name=f'{name}_stud{j}',type='cylinder',size='.005 .00235',pos=s([x,y,size[2]/2-.00235]),mass=str(mass*.04/count),rgba=s([*color,1]),**brick_contact)
             if defect and not double:
                 # Non-contact dark capsules, either on visible top or on one side.
                 pattern=r.choice(['cross','circle','scratch']); segments=[]
@@ -136,4 +156,7 @@ class Randomizer:
             if not active:
                 for g in body.findall('geom'):
                     g.set('contype','0'); g.set('conaffinity','0'); g.set('rgba','0 0 0 0'); g.set('group','5')
+        if include_hand:
+            from src.sim.hand import add_hand
+            add_hand(world,self.seed)
         return ET.tostring(root,encoding='unicode')

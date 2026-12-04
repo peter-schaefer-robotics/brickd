@@ -21,7 +21,7 @@ class SO101Env(gym.Env):
         self.action_space=gym.spaces.Box(np.array([-1.91986,-1.74533,-1.69,-1.65806,-2.74385,-.17453],np.float32),np.array([1.91986,1.74533,1.69,1.65806,2.84121,1.74533],np.float32))
     def reset(self,*,seed=None,options=None):
         super().reset(seed=seed); self.close(); self.task=(options or {}).get('task',0); self.seed_value=int(seed if seed is not None else self.np_random.integers(2**31)); self.rnd=Randomizer(self.cfg,self.seed_value,self.profile,self.held_out)
-        xml=self.rnd.build(self.assets,self.task,brick_count=(options or {}).get('brick_count')); key=(self.seed_value,self.task,self.profile,self.held_out,xml)
+        xml=self.rnd.build(self.assets,self.task,brick_count=(options or {}).get('brick_count'),include_novel_objects=(options or {}).get('include_novel_objects',False),include_hand=(options or {}).get('include_hand',False)); key=(self.seed_value,self.task,self.profile,self.held_out,xml)
         # Repeated identical seeds reuse the compiled model. New geometry/inertial
         # randomization is compiled to preserve MuJoCo collision BVH correctness.
         if self.model_key!=key:
@@ -33,7 +33,7 @@ class SO101Env(gym.Env):
         self.telemetry=Telemetry(delay=dr['telemetry_delay'] if randomized else 0,noise=dr['telemetry_noise'] if randomized else 0,drift=dr['telemetry_drift'] if randomized else 0,rng=r)
         mj.mj_forward(m,self.data)
         for _ in range(round(.35/m.opt.timestep)): mj.mj_step(m,self.data)
-        self.start_time=self.data.time; self.frame=0; self.update_state()
+        self.hand_goal=None; self.sensor_dropout_until=-1; self.start_time=self.data.time; self.frame=0; self.update_state()
         if self.render_enabled: self.renderer=mj.Renderer(m,height=self.h,width=self.w)
         return self.observe(),{'seed':self.seed_value,'scenario':self.rnd.scenario}
     @property
@@ -47,23 +47,40 @@ class SO101Env(gym.Env):
         action=vec(action); self.target=np.clip(action,*self.limits.T); self.commands.append(self.target.copy()); requested=self.commands[0]+self.offset
         delta=requested-self.applied; delta=np.sign(delta)*np.maximum(abs(delta)-self.deadzone,0); speed=self.cfg['robot']['max_velocity_rad_s']/self.fps; self.applied=np.clip(self.applied+np.clip(delta,-speed,speed),*self.limits.T); self.data.ctrl[self.aidx]=self.applied
         self.frame+=1; end=self.start_time+self.frame/self.fps
-        while self.data.time+self.model.opt.timestep/2<end: mj.mj_step(self.model,self.data)
+        hand_mocap=None; initial=None
+        if self.hand_goal is not None:
+            from src.sim.hand import HAND_NAME
+            hand_mocap=int(self.model.body_mocapid[self.model.body(HAND_NAME).id]);initial=self.data.mocap_pos[hand_mocap].copy();t0=self.data.time
+        while self.data.time+self.model.opt.timestep/2<end:
+            if hand_mocap is not None:
+                frac=np.clip((self.data.time+self.model.opt.timestep-t0)/max(end-t0,1e-9),0.,1.)
+                self.data.mocap_pos[hand_mocap]=initial+(self.hand_goal-initial)*frac
+            mj.mj_step(self.model,self.data)
         self.update_state()
         observation=self.observe() if observe else {'observation.state':self.state.copy()}
         return observation,0.,False,False,{'time':self.frame/self.fps,'raw_torque':self.raw_torque.copy(),'xyz':self.xyz}
-    def observe(self):
+    def observe(self, *, top_capture=None):
         obs={'observation.state':self.state.copy()}
         if self.renderer is not None:
             for k in CAMERAS:
+                if k=='top' and top_capture is not None:
+                    continue
                 self.renderer.update_scene(self.data,camera=k); im=self.renderer.render().copy()
                 if k=='wrist' and self.wrist_color_mode=='grayscale': im=np.repeat(cv2.cvtColor(im,cv2.COLOR_RGB2GRAY)[...,None],3,axis=-1)
                 obs['observation.images.'+k]=im
-            self.renderer.update_scene(self.data,camera='top'); self.renderer.enable_depth_rendering()
-            try: obs['top_depth']=self.renderer.render().copy()
-            finally: self.renderer.disable_depth_rendering()
-            obs['top_K'],obs['top_T']=self.camera_calibration('top')
+            if top_capture is None:
+                self.renderer.update_scene(self.data,camera='top'); self.renderer.enable_depth_rendering()
+                try: obs['top_depth']=self.renderer.render().copy()
+                finally: self.renderer.disable_depth_rendering()
+                obs['top_K'],obs['top_T']=self.camera_calibration('top')
+            else:
+                rgb,depth,_,K,T=top_capture
+                obs.update({'observation.images.top':rgb,'top_depth':depth,'top_K':K,'top_T':T})
             if self.profile=='full_dr':
                 d=obs['top_depth']; c=self.cfg['cameras']; r=self.rnd.r; d[:]=np.maximum(0,d+r.normal(0,c['depth_noise_m'],d.shape)); d[r.random(d.shape)<c['depth_dropout']]=0
+        if self.frame<self.sensor_dropout_until and 'observation.images.wrist' in obs:
+            # Sensor-only corruption, never modify watchdog telemetry or physics.
+            obs['observation.images.wrist']=np.zeros_like(obs['observation.images.wrist'])
         return obs
     def camera(self,name='top',noise=True):
         if self.renderer is None: raise RuntimeError('rendering disabled')

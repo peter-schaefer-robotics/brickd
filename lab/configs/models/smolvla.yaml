@@ -1,0 +1,15 @@
+policy:
+  path: lerobot/smolvla_base
+  max_state_dim: 32
+  max_action_dim: 32
+  train_state_proj: true
+  train_expert_only: true
+  chunk_size: 50
+  n_action_steps: 12
+  push_to_hub: false
+l4_24gb:
+  batch_size: 8
+  gradient_accumulation: 1
+a100_80gb:
+  batch_size: 16
+  gradient_accumulation: 1

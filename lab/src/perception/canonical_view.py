@@ -35,6 +35,8 @@ class CanonicalView:
         """2x2 splatting with highest world-Z wins; fill only small empty holes."""
         rgb=np.asarray(rgb); depth=np.asarray(depth); K=np.asarray(K); T=np.asarray(T)
         if rgb.shape!=(*depth.shape,3) or rgb.dtype!=np.uint8 or K.shape!=(3,3) or T.shape!=(4,4): raise ValueError('invalid aligned RGB-D/calibration')
+        if depth.shape==(480,640):
+            rgb=rgb[::2,::2]; depth=depth[::2,::2]; K=K.copy(); K[:2,:]*=.5
         v,u=np.nonzero(np.isfinite(depth)&(depth>0)); z=depth[v,u].astype(np.float32)
         # Pinhole rays, including nonzero skew; avoid an expensive point-cloud sort.
         A=(T[:3,:3]@np.linalg.inv(K)).astype(np.float32); translation=T[:3,3].astype(np.float32)
@@ -66,17 +68,35 @@ class CanonicalView:
 
 class PolicyConditioning:
     """Freeze selected pose per skill (even during occlusion); reveal bin after inspection."""
-    def __init__(self,view=None): self.view=view or CanonicalView(); self.target=None; self.bin_node=None; self.target_bin_id=None; self.target_brick_id=None
+    def __init__(self,view=None, rng=None, modality_augmentation=False, wrist_color_mode="rgb"): self.wrist_color_mode=wrist_color_mode; self.modality_augmentation=modality_augmentation; self.rng=rng; self.view=view or CanonicalView(); self.target=None; self.bin_node=None; self.target_bin_id=None; self.target_brick_id=None
     def select(self,graph,target_brick_id=None,target_bin_id=None):
         self.target_brick_id=target_brick_id; self.target=None if target_brick_id is None else {**graph['nodes'][target_brick_id],'pos_3d':np.asarray(graph['nodes'][target_brick_id]['pos_3d']).copy()}; self.set_bin(graph,target_bin_id)
     def set_bin(self,graph,target_bin_id):
         self.target_bin_id=target_bin_id; self.bin_node=None if target_bin_id is None else {**graph['bins'][target_bin_id],'pos_3d':np.asarray(graph['bins'][target_bin_id]['pos_3d']).copy()}
+    def retrack(self, graph: dict, threshold: float=.02, carrying: bool=False) -> bool:
+        changed=False
+        for attr,key,group in (("target",self.target_brick_id,"nodes"),("bin_node",self.target_bin_id,"bins")):
+            if attr=="target" and carrying: continue
+            old=getattr(self,attr); new=graph.get(group,{}).get(key)
+            if old is None or new is None or new.get('missed',0): continue
+            if np.linalg.norm(np.asarray(new['pos_3d'])-old['pos_3d'])>threshold:
+                setattr(self,attr,{**new,'pos_3d':np.asarray(new['pos_3d']).copy()}); changed=True
+        return changed
     def prepare(self,obs):
         out={k:v for k,v in obs.items() if k.startswith('observation.')}; target=np.zeros(7,np.float32)
         if self.target is not None:
             yaw=float(self.target['yaw']); target[:4]=[*self.target['pos_3d'],(yaw+np.pi/2)%np.pi-np.pi/2]
         if self.bin_node is not None: target[4:]=self.bin_node['pos_3d']
+        if self.modality_augmentation and self.rng is not None:
+            from src.data.augmentation import jitter_coordinates,wrist_augment
+            target=jitter_coordinates(target,self.rng)
+            if 'observation.images.wrist' in out:out['observation.images.wrist']=wrist_augment(out['observation.images.wrist'],self.rng,1. if self.wrist_color_mode=='grayscale' else .3)
         out['observation.state']=np.concatenate([np.asarray(obs['observation.state'],np.float32),target])
         if 'observation.images.top' in out:
-            image=self.view.render(out['observation.images.top'],obs['top_depth'],obs['top_K'],obs['top_T']); out['observation.images.top']=self.view.annotate(image,self.target,self.bin_node,self.target_bin_id)
+            image=self.view.render(out['observation.images.top'],obs['top_depth'],obs['top_K'],obs['top_T']);
+            def noisy(node):
+                if node is None or self.rng is None: return node
+                if self.rng.random()<.10: return None
+                p=np.array(node['pos_3d'],copy=True); p[:2]+=self.rng.uniform(-.008,.008,2); return {**node,'pos_3d':p}
+            out['observation.images.top']=self.view.annotate(image,noisy(self.target),noisy(self.bin_node),self.target_bin_id)
         return out

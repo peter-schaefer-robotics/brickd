@@ -25,15 +25,13 @@ def target_prompt(task: int, target: str, candidates: dict[str, np.ndarray]) -> 
     """Use visible spatial ordering, not simulator instance IDs, in policy language.
 
     Top camera image x increases with world x; image y decreases with world y.
-    Break ties by choosing the axis with greatest separation from the other targets.
+    Quantize columns to 25 mm and break ties top-to-bottom.
     """
     base=TASKS[task]
     if task==0 or len(candidates)<=1: return base
     if target not in candidates: raise ValueError('target not among exposed bricks')
-    p=np.asarray(candidates[target]); others=[np.asarray(v) for k,v in candidates.items() if k!=target]
-    gaps=[min(abs(p[a]-q[a]) for q in others) for a in range(3)]
-    axis=int(np.argmax(gaps)); order=sorted(candidates,key=lambda k:(float(candidates[k][axis]),float(candidates[k][(axis+1)%3]),k),reverse=axis in (1,2)); rank=order.index(target)+1
-    direction=('left to right in the overhead image','top to bottom in the overhead image','highest to lowest above the table')[axis]
+    order=sorted(candidates,key=lambda k:(round(float(candidates[k][0])/.025),-float(candidates[k][1]),float(candidates[k][0]),k)); rank=order.index(target)+1
+    direction='left to right in the overhead image'
     return f'{base}; select brick {rank} of {len(order)} among exposed unsorted bricks, ordered {direction}'
 
 def task_index(prompt: str) -> int:

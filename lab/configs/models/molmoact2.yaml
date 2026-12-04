@@ -1,0 +1,17 @@
+policy:
+  type: molmoact2
+  checkpoint_path: allenai/MolmoAct2-SO100_101
+  action_mode: continuous
+  train_mode_vlm: lora
+  dtype: bfloat16
+  gradient_checkpointing: true
+  chunk_size: 10
+  n_action_steps: 10
+  enable_inference_cuda_graph: false
+  push_to_hub: false
+l4_24gb:
+  batch_size: 1
+  gradient_accumulation: 8
+a100_80gb:
+  batch_size: 4
+  gradient_accumulation: 1

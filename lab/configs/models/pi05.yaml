@@ -1,0 +1,15 @@
+policy:
+  type: pi05
+  pretrained_path: lerobot/pi05_base
+  dtype: bfloat16
+  gradient_checkpointing: true
+  compile_model: false
+  n_action_steps: 12
+  max_state_dim: 32
+  push_to_hub: false
+l4_24gb:
+  batch_size: 1
+  gradient_accumulation: 16
+a100_80gb:
+  batch_size: 4
+  gradient_accumulation: 1

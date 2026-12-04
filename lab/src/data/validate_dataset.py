@@ -47,4 +47,17 @@ def validate(root,local=False):
         if not local and len(skill_counts)==5 and max(skill_counts.values())-min(skill_counts.values())>1: raise ValueError('unbalanced skill episodes')
     return {'frames':n,'episodes':len(prev),'task_episode_counts':dict(tasks),'state_dim':dim,'skill_episode_counts':dict(skill_counts)}
 if __name__=='__main__':
-    p=argparse.ArgumentParser(); p.add_argument('root'); p.add_argument('--local',action='store_true'); a=p.parse_args(); print(json.dumps(validate(a.root,a.local),indent=2))
+    p=argparse.ArgumentParser(); p.add_argument('root'); p.add_argument('--local',action='store_true'); p.add_argument('--quantiles',action='store_true'); p.add_argument('--coverage',action='store_true'); p.add_argument('--heldout-report'); a=p.parse_args(); report=validate(a.root,a.local)
+    if a.quantiles:
+        from src.data.quantiles import update_quantiles
+        stats=update_quantiles(Path(a.root)); report['quantiles']={k:{q:stats[k][q] for q in ('q01','q99')} for k in ('observation.state','action')}
+    if a.coverage:
+        from src.data.coverage import coverage,read_manifest
+        held=None
+        if a.heldout_report:
+            rows=json.loads(Path(a.heldout_report).read_text())['rows']; held=np.array([r['target_xy'] for r in rows if r['target_xy'] is not None]);
+            if len(held)!=len(rows):raise ValueError('held-out target not observed')
+        report['coverage']=coverage(read_manifest(Path(a.root)),held)
+        stats=json.loads((Path(a.root)/'meta/stats.json').read_text());std=float(np.asarray(stats['observation.state']['std']).reshape(-1)[-1]);report['coverage']['target_bin_z_std']=std;report['coverage']['passed'] &= std>=.02-1e-8
+    print(json.dumps(report,indent=2))
+    if a.coverage and not report['coverage']['passed']: raise SystemExit(1)

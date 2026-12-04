@@ -5,7 +5,7 @@ physics_dt: 0.002
 workspace: [[0.10, -0.22, 0.004], [0.43, 0.22, 0.37]]
 robot:
   # Park the arm to one side so the overhead camera can see the center at reset.
-  home: [0.32, -0.75, 0.95, 0.45, 0.0, 0.85]
+  home: [0.60, -0.75, 0.95, 0.45, 0.0, 0.85]
   open: 0.85
   closed: -0.13
   max_relative_target: 0.055
@@ -21,6 +21,9 @@ robot:
   backlash_deg: [0.5, 1.5]
   latency_frames: [0, 2]
 brick:
+  scatter_x: [0.162, 0.225, 0.288]
+  scatter_y: [-0.042, 0.042]
+  scatter_jitter: 0.002
   sizes: [[0.0318, 0.0318, 0.0237], [0.0636, 0.0318, 0.0237]]
   masses: [0.008, 0.016]
   mass_ranges: [[0.005, 0.025], [0.010, 0.045]]
@@ -45,6 +48,8 @@ bins:
   good_center: [0.23, -0.165]
   reject_center: [0.23, 0.165]
   jitter: 0.012
+  perimeter_x: [0.205, 0.255]
+  swap_probability: 0.5
 canonical_view: {center: [0.24, 0.0], span: 0.40, pixels: 256}
 cameras:
   top: {pos: [0.24, 0, 0.68], xyaxes: [1,0,0,0,1,0], fovy: 52}

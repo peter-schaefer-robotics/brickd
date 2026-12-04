@@ -33,7 +33,7 @@ class OVDetector:
     """
     def __init__(self,model,device='NPU',labels=('brick','bin_good','bin_reject','bin_structural'),threshold=.4):
         import openvino as ov
-        self.compiled=ov.Core().compile_model(str(model),device); self.labels=labels; self.threshold=threshold
+        self.device=device; self.compiled=ov.Core().compile_model(str(model),device); self.labels=labels; self.threshold=threshold
         self.h,self.w=map(int,self.compiled.input().shape[-2:]); self.outputs={name:self.compiled.output(name) for name in ('masks','scores','labels')}
     def detect(self,rgb):
         x=cv2.resize(rgb,(self.w,self.h)).transpose(2,0,1)[None].astype(np.float32)/255; r=self.compiled([x]); masks=np.asarray(r[self.outputs['masks']]); scores=np.asarray(r[self.outputs['scores']]); labels=np.asarray(r[self.outputs['labels']]); out=[]
@@ -60,7 +60,7 @@ class RFDETRDetector:
     """
     def __init__(self,path,labels,device='NPU',threshold=.45,background_ids=(),max_instances=30):
         import openvino as ov
-        self.model=ov.Core().compile_model(str(path),device); self.h,self.w=map(int,self.model.input().shape[-2:]); self.labels=dict(labels); self.threshold=threshold; self.background_ids=set(background_ids); self.max_instances=max_instances
+        self.device=device; self.model=ov.Core().compile_model(str(path),device); self.h,self.w=map(int,self.model.input().shape[-2:]); self.labels=dict(labels); self.threshold=threshold; self.background_ids=set(background_ids); self.max_instances=max_instances
     def detect(self,rgb):
         from scipy.special import expit
         x=cv2.resize(rgb,(self.w,self.h)).astype(np.float32)/255; x=(x-np.array([.485,.456,.406],np.float32))/np.array([.229,.224,.225],np.float32); outputs=self.model([x.transpose(2,0,1)[None]])

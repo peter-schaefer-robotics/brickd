@@ -18,6 +18,8 @@ const message = document.querySelector("#message");
 const light = document.querySelector("#light");
 let state = { revision: -1, generation: -1, phase: "loading" };
 let pending = false;
+let enrolling = false;
+const enroll = document.querySelector("#enroll");
 
 const labels = {
   loading: "Loading", ready: "Ready", running: "Picking",
@@ -31,6 +33,9 @@ function updateControls() {
   count.disabled = busy;
   reset.disabled = busy;
   randomize.disabled = busy;
+  enroll.hidden = !state.enrollment_enabled;
+  enroll.disabled = !ready || (state.enrollment_count ?? 0) >= 10;
+  enroll.textContent = enrolling ? "Click a confirmed normal object" : `Enroll normal (${state.enrollment_count ?? 0}/10)`;
   area.classList.toggle("ready", ready);
   for (const button of targets.children) button.disabled = !ready;
 }
@@ -60,7 +65,7 @@ function display(next) {
   state = next;
   if (state.top) topImage.src = `data:image/jpeg;base64,${state.top}`;
   if (state.inspect) inspect.src = `data:image/jpeg;base64,${state.inspect}`;
-  const title = state.phase === "running" ? `Picking brick ${state.selected}` : labels[state.phase];
+  const title = state.phase === "running" ? `Picking brick ${state.selected} · Tick ${state.tick ?? 0} / 240 · ${state.fsm_phase ?? "SORT"} · ${state.inferring ? "Inferring…" : `${state.chunk_latency_ms ?? "–"} ms/chunk`}` : labels[state.phase];
   if (phase.textContent !== title) phase.textContent = title;
   if (message.textContent !== state.message) message.textContent = state.message;
   light.dataset.phase = state.phase;
@@ -126,9 +131,12 @@ async function submit(path, data) {
 }
 
 function pick(x, y) {
-  if (state.phase === "ready") submit("/api/pick", { x, y });
+  if (state.phase !== "ready") return;
+  if (enrolling) { enrolling = false; submit("/api/enroll_object", { x, y, confirm_normal: true }); }
+  else submit("/api/pick", { x, y });
 }
 
+enroll.addEventListener("click", () => { enrolling = !enrolling; updateControls(); });
 area.addEventListener("click", (event) => {
   if (!topImage.complete || !topImage.naturalWidth) return;
   const rect = topImage.getBoundingClientRect();

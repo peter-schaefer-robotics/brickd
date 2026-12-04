@@ -27,8 +27,8 @@ def xy_gap(a,b):
     return max(gaps)
 
 class SceneGraph:
-    def __init__(self,height_reject=.034,association=.065,max_missed=4):
-        self.nodes={}; self.edges=[]; self.bins={}; self.next_id=0; self.threshold=height_reject; self.association=association; self.max_missed=max_missed
+    def __init__(self,height_reject=.034,association=.065,max_missed=4,*,affordances: bool=False):
+        self.affordances=affordances; self.nodes={}; self.edges=[]; self.bins={}; self.next_id=0; self.threshold=height_reject; self.association=association; self.max_missed=max_missed
     def update(self,detections,depth,K,T,table_z=0.,view='top'):
         candidates=[]
         for d in detections:
@@ -41,7 +41,7 @@ class SceneGraph:
             candidates.append({'pos_3d':p,'size_3d':size,'yaw':yaw,'top_z':top,'visible_low_z':lowest,'mask':d.mask,'source_id':d.source_id,'missed':0})
         previous=list(self.nodes); matched={}; used=set()
         if candidates and previous:
-            cost=np.array([[np.linalg.norm(self.nodes[k]['pos_3d']-n['pos_3d']) for n in candidates] for k in previous]); rows,cols=linear_sum_assignment(cost)
+            cost=np.array([[0. if n.get('source_id') is not None and self.nodes[k].get('source_id')==n['source_id'] else (1e3 if n.get('source_id') is not None and self.nodes[k].get('source_id') is not None else np.linalg.norm(self.nodes[k]['pos_3d']-n['pos_3d'])) for n in candidates] for k in previous]); rows,cols=linear_sum_assignment(cost)
             for i,j in zip(rows,cols):
                 if cost[i,j]<self.association: matched[j]=previous[i]; used.add(previous[i])
         for key in previous:
@@ -67,5 +67,8 @@ class SceneGraph:
                 n['anomaly_status']='REJECT'; n['anomaly_reason']='height outlier / possible occluded stack'
         for node in active.values():
             node['in_bin']=any(np.all(abs(node['pos_3d'][:2]-b['pos_3d'][:2])<np.maximum(b['size_3d'][:2]/2-.006,.015)) for b in self.bins.values())
+        if self.affordances:
+            from src.perception.grasp_affordances import relations
+            self.edges.extend(relations(active))
         return self.as_dict()
     def as_dict(self): return {'nodes':self.nodes,'edges':self.edges,'bins':self.bins}

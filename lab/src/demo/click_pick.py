@@ -44,8 +44,9 @@ def jpeg(image):
 
 
 class Simulation:
-    def __init__(self, checkpoint):
+    def __init__(self, checkpoint, dino_ir=None, dino_device="GPU", wrist="grayscale"):
         self.checkpoint = checkpoint
+        self.dino_ir=dino_ir;self.dino_device=dino_device;self.wrist=wrist;self.reference_crops=[];self.enroll_seen=set();self.memory=None
         self.lock = Lock()
         self.commands = Queue()
         self.state = {
@@ -57,6 +58,8 @@ class Simulation:
             "targets": [],
             "trials": [],
             "selected": None,
+            "enrollment_enabled": bool(dino_ir),
+            "enrollment_count": 0,
             "message": "Loading SmolVLA and MuJoCo…",
         }
         self.hit_map = None
@@ -108,6 +111,12 @@ class Simulation:
             if index == 0:
                 return "Click directly on a visible brick."
             target = self.state["targets"][index - 1]
+            if path=="/api/enroll_object":
+                if not self.dino_ir:return "Start with --dino-ir to enable enrollment."
+                if request.get('confirm_normal') is not True:return "Confirm that this is a normal reference object."
+                if len(self.reference_crops)>=10:return "Reference bank already has 10 crops; restart to enroll a different object type."
+                self.state={**self.state,"phase":"loading","revision":self.state["revision"]+1,"message":"Capturing normal reference…"}
+                self.commands.put(("enroll",target));return None
             self.state = {
                 **self.state,
                 "phase": "running",
@@ -127,9 +136,10 @@ class Simulation:
             torch.set_num_threads(4)
             cv2.setNumThreads(1)
             self.runner = PolicyRunner(self.checkpoint, self_contained=True)
-            if self.runner.kind != "smolvla":
-                raise ValueError("Expected a SmolVLA checkpoint")
-            env = SO101Env(dr_profile="nominal")
+            if self.dino_ir:
+                from src.perception.inspection_planner import PatchMemory,DinoOVEncoder
+                self.memory=PatchMemory(DinoOVEncoder(self.dino_ir,self.dino_device))
+            env = SO101Env(dr_profile="nominal", held_out=True,wrist_color_mode=self.wrist)
             scene = (DEFAULT_SEED, DEFAULT_COUNT)
             while True:
                 try:
@@ -141,6 +151,10 @@ class Simulation:
                         message="Could not load the scene. Try resetting.",
                     )
                 command, value = self.commands.get()
+                while command=="enroll":
+                    try:self.enroll(env,value)
+                    except Exception as exc:self.publish(phase="ready",message=str(exc))
+                    command,value=self.commands.get()
                 if command == "stop":
                     return
                 if command == "reset":
@@ -202,6 +216,19 @@ class Simulation:
             inspect=jpeg(obs["observation.images.inspect"]),
         )
 
+    def enroll(self,env,target):
+        from src.perception.anomaly import crop_roi
+        from src.perception.preprocess import frame_quality
+        key=(env.seed_value,target['id'])
+        if key in self.enroll_seen:raise ValueError('Use another normal object or randomized scene; duplicate reference rejected.')
+        rgb,_,seg,_,_=env.camera('top',noise=False);mask=next((d.mask for d in GTDetector(env.model).detect(seg) if d.source_id==target['id']),None)
+        if mask is None:raise ValueError('reference not visible')
+        crop=crop_roi(rgb,mask);quality=frame_quality(crop)
+        if not quality['accepted']:raise ValueError('Reference rejected: '+quality['reason'])
+        candidate=self.reference_crops+[crop]
+        if len(candidate)>=5:self.memory.fit(candidate)
+        self.reference_crops=candidate;self.enroll_seen.add(key)
+        self.publish(phase='ready',enrollment_count=len(candidate),message=f'{len(candidate)}/5–10 normal crops captured. '+('Reference bank fitted.' if len(candidate)>=5 else 'Randomize or select another normal object.'))
     def pick(self, env, target):
         brick_id = target["id"]
         initial_z = env.brick_position(brick_id)[2]
@@ -222,8 +249,11 @@ class Simulation:
 
         self.runner.rng.manual_seed(env.seed_value)
         executor = SimExecutor(
-            env, "smolvla_multitask", self.runner, on_policy_tick=frame, sort_limit=240
+            env, "smolvla_multitask", self.runner, on_policy_tick=frame, sort_limit=240, on_chunk=lambda tick,phase,latency:self.publish(tick=tick, fsm_phase=phase, chunk_latency_ms=None if latency is None else round(latency*1000), inferring=latency is None)
         )
+        if self.memory is not None and self.memory.bank is not None:
+            from src.perception.anomaly import AnomalyFusion
+            executor.fusion=AnomalyFusion(self.memory,quality_guard=True)
         graph = executor.scan()
         node = next(
             (
@@ -237,12 +267,11 @@ class Simulation:
         if node is None or "bin_good" not in graph["bins"]:
             detail = "The selected brick or destination could not be located."
         else:
-            candidates = {
-                brick.name: env.brick_position(brick.name)
-                for brick in exposed(env, env.rnd.bricks)
-            }
-            candidates.setdefault(brick_id, env.brick_position(brick_id))
-            prompt = target_prompt(2, brick_id, candidates)
+            buried={b for a,relation,b in graph['edges'] if relation=='ON_TOP_OF'}
+            candidates={k:v['pos_3d'] for k,v in graph['nodes'].items() if not v['missed'] and not v.get('in_bin') and k not in buried}
+            if node not in candidates:
+                self.publish(phase='failed',message='Target is occluded or buried; re-observe before picking.');return
+            prompt = target_prompt(2, node, candidates)
             success = executor.execute(
                 Decision(Phase.SORT, prompt, node, "bin_good"), graph
             )
@@ -254,7 +283,7 @@ class Simulation:
         wrong = [
             brick.name
             for brick in env.rnd.bricks
-            if brick.name != brick_id and env.settled_in_bin(brick.name, "bin_good")
+            if brick.name != brick_id and any(env.settled_in_bin(brick.name, d) for d in env.rnd.bins)
         ]
         if wrong:
             success = False
@@ -333,7 +362,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.authenticated():
             return
-        if self.path not in {"/api/pick", "/api/reset", "/api/randomize"}:
+        if self.path not in {"/api/pick", "/api/reset", "/api/randomize", "/api/enroll_object"}:
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         try:
@@ -363,6 +392,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=18766)
     parser.add_argument("--checkpoint", required=True, type=Path)
+    parser.add_argument("--dino-ir",type=Path);parser.add_argument("--dino-device",default="GPU");parser.add_argument("--wrist-color-mode",choices=["rgb","grayscale"],default="grayscale")
     parser.add_argument(
         "--auth-file", type=Path, help="File containing one username:password line"
     )
@@ -374,9 +404,13 @@ def main():
         if not username or not separator or not password or b"\n" in credentials:
             parser.error("--auth-file must contain one nonempty username:password line")
         expected = b"Basic " + base64.b64encode(credentials)
+    import socket, os
+    with socket.socket() as sock:
+        if sock.connect_ex(('127.0.0.1',args.port))==0:
+            parser.error(f'Port {args.port} already in use; check ss -ltnp or stop previous click_pick server (this PID {os.getpid()})')
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
         server.authorization = expected
-        server.sim = Simulation(args.checkpoint.resolve())
+        server.sim = Simulation(args.checkpoint.resolve(),args.dino_ir,args.dino_device,args.wrist_color_mode)
         worker = Thread(target=server.sim.run, daemon=True)
         worker.start()
         print(
