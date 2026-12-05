@@ -425,8 +425,8 @@ def detect(top_rgb, view, hull, a, done, misses):
             why = 'outside the grasp area (x 21-36 cm, |y| < 9 cm)'
         elif any(np.linalg.norm(xy - d) < 0.03 for d in done):
             why = 'captured already in this run'
-        elif sum(np.linalg.norm(xy - m) < 0.02 for m in misses) >= 2:
-            why = 'missed twice here'
+        elif sum(np.linalg.norm(xy - m) < 0.03 for m in misses) >= a.tries:  # a miss can push the brick a little
+            why = f'missed {a.tries} times here'
         else:
             gaps = [np.linalg.norm(xy - o['xy']) - b['r'] - o['r'] for o in found if o is not b]
             if gaps and min(gaps) < a.min_gap_cm / 100:
@@ -847,7 +847,8 @@ def main():
     p.add_argument('--start-z', type=float, default=0.045, help='jaw tips at the start of the grasp, m')
     p.add_argument('--grip-open', type=float, default=28.0, help='opening for the grasp, m100 (operators 26.5)')
     p.add_argument('--max-temp', type=float, default=55.0, help='wait above this gripper servo temperature, deg C')
-    p.add_argument('--max-fails', type=int, default=3, help='failures in a row before it parks and stops')
+    p.add_argument('--max-fails', type=int, default=8, help='failures in a row before it parks and stops')
+    p.add_argument('--tries', type=int, default=3, help='grasps per brick before it is left on the table')
     p.add_argument('--torque-pct', type=int, default=60)
     p.add_argument('--body-torque-pct', type=int, default=0,
                    help='torque limit of the five arm joints if not --torque-pct (ik_teacher_collect.py: the elbow trails ~2.7 deg while moving)')
@@ -1067,9 +1068,10 @@ def run(a):
                     b = cand
                     break
                 say(f"  {cand['colour']} {cand['shape']} at {np.round(cand['xy'] * 100, 1)} cm: no plan ({why})")
-                misses += [cand['xy'], cand['xy']]  # do not try it again
+                misses += [cand['xy']] * a.tries  # do not try it again
             if plan is None:
-                say('No brick left to take.')
+                say('No brick left to take.' + ''.join(f"\n  {describe(c)}: {c['why']}" for c in found if c['why']))
+                cv2.imwrite(str(a.out / 'runs' / f'{run_id}_end_top.jpg'), annotate(top, view, found, plates, hull))
                 break
             spot = mv.spot_in(plates, a.plate, b['xy'], rng)
             if spot is None:
