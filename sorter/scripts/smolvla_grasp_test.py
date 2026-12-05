@@ -6,6 +6,8 @@
     ~/grasp blue 1x2 --go       # brick given at the start (Enter keeps it for the next trials)
     ~/grasp -c f6000 --go       # another checkpoint: f4000 (default), f6000, u6000 or a path
     ~/grasp --selftest          # loads the policy, times predictions; no camera, no arm
+    ~/grasp -c s4 --go          # the simulation-trained grasp_release_smolvla_v4: hand camera 256x192 only, radians,
+                                # prompt "grasp the brick below the gripper" (sim-to-real try)
 
 (~/grasp is a link to ~/smolvla_grasp_test.py.)
 
@@ -40,12 +42,35 @@ import station_shots as ss  # noqa: E402  (re-starts with ~/so101-vla-env's Pyth
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
-from so101_real_deploy import LEADER_SERIAL, map_leader_to_follower_ticks  # noqa: E402
+from so101_real_deploy import JOINTS, LEADER_SERIAL, map_leader_to_follower_ticks  # noqa: E402
 
 TOP_SERIAL = '349222060289'
 MODELS = Path.home() / 'so101-models'
 SHORT = {'f4000': 'peter_smolvla_pathA_filtered_step4000', 'f6000': 'peter_smolvla_pathA_filtered_step6000',
-         'u6000': 'peter_smolvla_pathA_unfiltered_step6000'}
+         'u6000': 'peter_smolvla_pathA_unfiltered_step6000', 's4': 'peter_smolvla_sim_grasp_release_v4'}
+SIM_PROMPT = 'grasp the brick below the gripper'
+SIM_GRIP = (-0.17, 1.745)  # the simulator's gripper joint range (rad), laid linearly onto the real 0..100:
+#                            the operators' open 32-35 -> 0.45-0.50 rad (the sim's grasp opening 0.45), closed 0-2 -> -0.13
+
+
+def m100_to_sim(m, cal):
+    """Real normalised units -> the simulator's radians: ticks from the calibration, zero at the middle of each
+    joint's calibrated range (LeRobot's convention); the gripper laid linearly onto its joint range."""
+    out = np.zeros(6, np.float32)
+    for i, j in enumerate(JOINTS[:5]):
+        lo, hi = float(cal[j]['range_min']), float(cal[j]['range_max'])
+        out[i] = ((m[i] + 100) / 200 * (hi - lo) + lo - (lo + hi) / 2) * 2 * np.pi / 4096
+    out[5] = SIM_GRIP[0] + m[5] / 100 * (SIM_GRIP[1] - SIM_GRIP[0])
+    return out
+
+
+def sim_to_m100(r, cal):
+    out = np.zeros(6, np.float32)
+    for i, j in enumerate(JOINTS[:5]):
+        lo, hi = float(cal[j]['range_min']), float(cal[j]['range_max'])
+        out[i] = ((r[i] * 4096 / (2 * np.pi) + (lo + hi) / 2) - lo) / (hi - lo) * 200 - 100
+    out[5] = (r[5] - SIM_GRIP[0]) / (SIM_GRIP[1] - SIM_GRIP[0]) * 100
+    return out
 
 
 def checkpoint_path(name):
@@ -68,7 +93,7 @@ def prompt_for(words):
 class Policy:
     """A LeRobot policy checkpoint (as lerobot-train writes it), loaded the way the lab's runner does."""
 
-    def __init__(self, path, device):
+    def __init__(self, path, device, cal):
         from lerobot.configs.policies import PreTrainedConfig
         from lerobot.policies.factory import get_policy_class, make_pre_post_processors
         if device == 'xpu' and not (hasattr(torch, 'xpu') and torch.xpu.is_available()):
@@ -82,12 +107,17 @@ class Policy:
         keys = list(self.cfg.image_features)  # trained with top -> camera1, hand -> camera2
         top = [k for k in keys if k.endswith(('camera1', '.top'))]
         hand = [k for k in keys if k.endswith(('camera2', '.hand', '.wrist'))]
-        if not top or not hand:
-            raise SystemExit(f'cannot tell the top and hand inputs apart in {keys}')
-        self.keys = [top[0], hand[0]]
+        if not hand:
+            raise SystemExit(f'no hand camera input in {keys}')
+        self.keys = [top[0] if top else None, hand[0]]
+        # trained in the simulator: hand camera only, 256x192, joints in radians
+        self.sim = not top and tuple(self.cfg.image_features[hand[0]].shape[1:]) == (192, 256)
+        self.cal = cal
 
     def chunk(self, top, hand, state, prompt):
-        imgs = {self.keys[0]: top, self.keys[1]: hand}
+        imgs = {k: im for k, im in zip(self.keys, (top, hand)) if k}
+        if self.sim:
+            state = m100_to_sim(state, self.cal)
         batch = {'observation.state': torch.as_tensor(state, dtype=torch.float32), 'task': prompt}
         for k, im in imgs.items():
             h, w = self.cfg.image_features[k].shape[1:]
@@ -103,7 +133,8 @@ class Policy:
                 out = self.policy.predict_action_chunk(batch)
         out = self.post(out)
         out = out.float().cpu().numpy() if hasattr(out, 'cpu') else np.asarray(out, np.float32)
-        return out.reshape(-1, out.shape[-1])[:, :6]
+        out = out.reshape(-1, out.shape[-1])[:, :6]
+        return np.array([sim_to_m100(x, self.cal) for x in out]) if self.sim else out
 
 
 class Cameras:
@@ -185,7 +216,10 @@ def main():
     a.checkpoint = checkpoint_path(a.checkpoint)
     prompt = prompt_for(a.brick) if a.brick else ''
     t0 = time.time()
-    pol = Policy(a.checkpoint, a.device)
+    pol = Policy(a.checkpoint, a.device, json.loads(a.calib.read_text()))
+    if pol.sim:
+        prompt = SIM_PROMPT
+        print(f'simulation-trained policy: hand camera only, radians, prompt "{prompt}"')
     print(f'policy {pol.cfg.type} on {pol.device} (bf16 {pol.bf16}), cameras {pol.keys}, loaded in {time.time() - t0:.1f} s')
     if a.selftest:
         top, hand = np.zeros((720, 1280, 3), np.uint8), np.zeros((480, 640, 3), np.uint8)
@@ -211,7 +245,7 @@ def main():
         while True:
             trial += 1
             arm.torque_on()  # holds the rest pose
-            words = input(f'\n[trial {trial}] Brick (colour shape, e.g. red 2x2){" [Enter = " + prompt + "]" if prompt else ""}: ').split()
+            words = [] if pol.sim else input(f'\n[trial {trial}] Brick (colour shape, e.g. red 2x2){" [Enter = " + prompt + "]" if prompt else ""}: ').split()
             if words:
                 prompt = prompt_for(words)
             if not prompt:
