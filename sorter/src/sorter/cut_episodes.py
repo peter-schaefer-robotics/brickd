@@ -212,9 +212,10 @@ class Dataset:
         if not lift:
             out['doubts'].append('no pause after the lift: 2 s after closing')
         marks['lifted'] = sec(lifted)
-        # 3 place starts: end of the longest pause of 1.2 s or more after the lift (the station); else straight
+        # 3 place starts: end of the longest pause of 1.2 s or more after the lift (the station); else straight.
+        # The station lies 2 s or more of travel before the opening; a shorter gap is a stop near the bowl.
         after = lift[1] if lift else lifted
-        middle = [p for p in pauses if p[0] >= after and p[1] <= opened - int(0.15 * fps)]
+        middle = [p for p in pauses if p[0] >= after and p[1] <= opened - int(2.0 * fps)]
         station = max(middle, key=lambda p: p[1] - p[0], default=None)
         if station and station[1] - station[0] >= 1.2 * fps:
             place = station[1]
