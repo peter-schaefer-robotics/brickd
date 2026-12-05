@@ -54,10 +54,11 @@ def min_jerk(n):
 # Servo driver and safety kinematics: copied from the lab runner (scripts/so101_real_deploy.py), unchanged
 # ---------------------------------------------------------------------------------------------------------------
 class SafeSTS3215:
-    def __init__(self, port, baud=1_000_000):
+    def __init__(self, port, baud=1_000_000, exclusive=False):
         import serial
         self.port = port
-        self.ser = serial.Serial(port, baudrate=baud, timeout=0.05)
+        # exclusive (an addition): a lock other programs that ask for one respect (pyserial's flock)
+        self.ser = serial.Serial(port, baudrate=baud, timeout=0.05, **({'exclusive': True} if exclusive else {}))
         self.lock = threading.Lock()
 
     @staticmethod

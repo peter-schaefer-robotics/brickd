@@ -800,6 +800,21 @@ class Teacher:
 
 
 # ---------------------------------------------------------------------------------------------------------------
+def devices_busy():
+    """Other processes holding the arm's serial ports or the cameras (fuser): [(device, pids)], empty if none. Linux lets
+    two programs open the same serial port, and two programs on one servo bus is the one thing that must not happen."""
+    import glob
+    import os
+    import subprocess
+    busy = []
+    for d in sorted(glob.glob('/dev/ttyACM*') + glob.glob('/dev/video*')):
+        r = subprocess.run(['fuser', d], capture_output=True, text=True)
+        pids = [x for x in r.stdout.split() if x.strip().isdigit() and int(x) != os.getpid()]
+        if pids:
+            busy.append((d, pids))
+    return busy
+
+
 def read_temp(bus, sid):
     """STS3215 Present_Temperature (address 63), deg C; None if not readable."""
     try:
@@ -890,7 +905,10 @@ def main():
         hand = cv2.imread(a.offline_hand) if a.offline_hand else None
         cams = StillCameras(cv2.imread(f'{a.offline}_color.png'), hand)
     else:
-        bus = L.SafeSTS3215(L.find_serial_port(L.FOLLOWER_SERIAL, '/dev/ttyACM1'))
+        busy = devices_busy()
+        if busy:
+            sys.exit(f'The arm or the cameras are in use ({busy}): nothing started. Wait until that program has ended.')
+        bus = L.SafeSTS3215(L.find_serial_port(L.FOLLOWER_SERIAL, '/dev/ttyACM1'), exclusive=True)
         cams = None
     arm = Arm(kin, bus, a)
     now = kin.ticks_to_m100(arm.present())
