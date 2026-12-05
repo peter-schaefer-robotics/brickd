@@ -40,6 +40,7 @@ import argparse
 import csv
 import json
 import os
+import signal
 import threading
 import sys
 import time
@@ -309,6 +310,11 @@ def main():
     now = arm.kin.ticks_to_m100(arm.present())
     if np.abs(now[:5] - ss.REST[:5]).max() > 15:
         sys.exit(f'Start from the rest pose (now {np.round(now, 1)}): park the arm first, e.g. with station_shots.py q.')
+
+    def hang_up(*_):  # run over ssh and the connection dropped: park as on Ctrl+C (nothing left to print to)
+        sys.stdout = sys.stderr = open(os.devnull, 'w')
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGHUP, hang_up)
     try:
         while True:
             trial += 1
