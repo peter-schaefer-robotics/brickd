@@ -42,6 +42,7 @@
         libxkbcommon
         libusb1
         libjpeg_turbo
+        zstd
         wayland
         udev
       ];
@@ -57,7 +58,11 @@
           export MUJOCO_GL="''${MUJOCO_GL:-egl}"
           export EGL_PLATFORM="''${EGL_PLATFORM:-surfaceless}"
           export __EGL_VENDOR_LIBRARY_FILENAMES="''${__EGL_VENDOR_LIBRARY_FILENAMES:-${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json}"
-          export LIBGL_ALWAYS_SOFTWARE="''${LIBGL_ALWAYS_SOFTWARE:-1}"
+          # Hardware GL by default (AMD radeonsi via the system driver); set SO101_SOFTWARE_GL=1 for llvmpipe.
+          if [ -n "''${SO101_SOFTWARE_GL:-}" ]; then export LIBGL_ALWAYS_SOFTWARE=1; else unset LIBGL_ALWAYS_SOFTWARE; fi
+          [ -d /run/opengl-driver/lib ] && export LD_LIBRARY_PATH="/run/opengl-driver/lib:$LD_LIBRARY_PATH"
+          # ROCm PyTorch (.venv-rocm) on the Radeon 860M (gfx1152) needs the gfx1151 kernels.
+          export HSA_OVERRIDE_GFX_VERSION="''${HSA_OVERRIDE_GFX_VERSION:-11.5.1}"
           export PYNPUT_BACKEND="''${PYNPUT_BACKEND:-dummy}"
         '';
       };
