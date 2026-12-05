@@ -10,6 +10,13 @@ from src.perception.canonical_view import PolicyConditioning, target_yaw
 from src.perception.scene_graph import canonical_yaw, obb, xy_gap, yaw_symmetry
 from src.sim.ik_teacher import blended_polyline, min_jerk
 
+
+@pytest.fixture(autouse=True)
+def _legacy_slot_layout(monkeypatch):
+    # Written for the legacy 6-slot / centre-box layout (deterministic scenes); uniform placement has its own tests.
+    monkeypatch.setenv('SO101_PLACEMENT', 'slots')
+
+
 SIZES = ((0.0318, 0.0318), (0.0636, 0.0318))
 
 
@@ -125,6 +132,7 @@ def teacher_runs():
     pytest.importorskip('mujoco')
     from src.sim.env import SO101Env
     from src.sim.ik_teacher import Teacher
+    mp = pytest.MonkeyPatch(); mp.setenv('SO101_PLACEMENT', 'slots')   # module scope runs before the autouse fixture
     e = SO101Env(dr_profile='nominal', render=False)
     out = []
     try:
@@ -133,7 +141,7 @@ def teacher_runs():
             brick = next(b for b in e.rnd.bricks if e.rnd.scatter_slots[b.name] == slot)
             out.append(Teacher(e).run(obs, record=True, task=2, brick=brick))
     finally:
-        e.close()
+        e.close(); mp.undo()
     return out
 
 
@@ -165,7 +173,7 @@ def test_training_command_recipe(tmp_path):
     cmd = command(tmp_path, tmp_path / 'out', 'local/test', device='cuda', steps=4000, lora_rank=16)
     args = dict(a[2:].split('=', 1) for a in cmd[1:])
     assert args['policy.scheduler_decay_steps'] == '4000' and args['steps'] == '4000'
-    assert args['policy.n_action_steps'] == '20'
+    assert args['policy.n_action_steps'] == '10'
     feats = json.loads(args['policy.input_features'])
     assert set(feats) == {'observation.state', 'observation.images.camera1', 'observation.images.camera2'}
     assert feats['observation.images.camera2']['shape'] == [3, 256, 256]

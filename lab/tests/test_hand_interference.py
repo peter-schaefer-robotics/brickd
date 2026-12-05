@@ -11,7 +11,8 @@ from src.common import config,ROOT
 def test_hand_xml_deterministic_and_does_not_change_layout(tmp_path):
     from src.sim.randomizer import Randomizer
     x=tmp_path/'source.xml';x.write_text('<mujoco><compiler meshdir="assets"/><option/><worldbody><body><camera name="wrist_cam" pos="0 0 0"/></body></worldbody><actuator/></mujoco>')
-    a=Randomizer(config(),42,'full_dr');b=Randomizer(config(),42,'full_dr')
+    c=config(); c['gripper']['model']='rigid'  # minimal XML has no gripper body (flex is the config default now)
+    a=Randomizer(c,42,'full_dr');b=Randomizer(c,42,'full_dr')
     xml0=ET.fromstring(a.build(x,2,brick_count=6));xml1=ET.fromstring(b.build(x,2,brick_count=6,include_hand=True));world=xml1.find('worldbody');hand=world.find(f'body[@name="{HAND_NAME}"]')
     assert hand is not None and hand.get('mocap')=='true';assert len(hand.findall('geom'))==9
     assert [g.get('name') for g in hand.findall('geom') if g.get('contype')=='1']==['human_contact_tip']

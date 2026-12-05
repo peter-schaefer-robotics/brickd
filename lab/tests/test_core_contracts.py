@@ -18,6 +18,13 @@ from src.control.calibrate_gravity import fit as fit_gravity,expected_load,basis
 from src.control.sysid_fit import simulate,fit as fit_sysid
 
 
+@pytest.fixture(autouse=True)
+def _legacy_slot_layout(monkeypatch):
+    # Written for the legacy 6-slot / centre-box layout (deterministic scenes); uniform placement has its own tests.
+    monkeypatch.setenv('SO101_PLACEMENT', 'slots')
+
+
+
 def test_scatter_and_novel_geometry(tmp_path):
     from src.sim.randomizer import Randomizer
     x=tmp_path/'source.xml';x.write_text('<mujoco><compiler meshdir="assets"/><option/><worldbody><body><camera name="wrist_cam" pos="0 0 0"/></body></worldbody><actuator/></mujoco>'); c=config(); seen=set()

@@ -57,7 +57,7 @@ def test_frame_codec_and_training_command(tmp_path):
     rgb,_,_,_,_=calibrated_fixture(); import cv2
     gray=np.repeat(cv2.cvtColor(rgb,cv2.COLOR_RGB2GRAY)[...,None],3,axis=-1); row={'observation.state':np.zeros(25,np.float32),'action':np.zeros(6,np.float32),'task':TASKS[0],'observation.images.top':cv2.resize(rgb,(256,256)),'observation.images.wrist':gray,'observation.images.inspect':rgb}
     compressed=encode_frame(row); decoded=decode_frame(compressed); assert np.array_equal(decoded['observation.images.top'],row['observation.images.top']); validate_frames([compressed],25,*rgb.shape[:2]); f=features(25,480,640); assert f['observation.images.top']['shape']==(3,256,256)
-    (tmp_path/'meta').mkdir(); (tmp_path/'meta/info.json').write_text(json.dumps({'features':f})); cmd=command(tmp_path,tmp_path/'out','local/test',tiny=True); inp=json.loads(next(a.split('=',1)[1] for a in cmd if a.startswith('--policy.input_features='))); assert inp['observation.state']['shape']==[25]; assert inp['observation.images.camera1']['shape']==[3,256,256]; assert '--policy.max_state_dim=32' in cmd and '--steps=1' in cmd and '--policy.chunk_size=50' in cmd and '--policy.n_action_steps=20' in cmd and '--policy.train_state_proj=true' in cmd
+    (tmp_path/'meta').mkdir(); (tmp_path/'meta/info.json').write_text(json.dumps({'features':f})); cmd=command(tmp_path,tmp_path/'out','local/test',tiny=True); inp=json.loads(next(a.split('=',1)[1] for a in cmd if a.startswith('--policy.input_features='))); assert inp['observation.state']['shape']==[25]; assert inp['observation.images.camera1']['shape']==[3,256,256]; assert '--policy.max_state_dim=32' in cmd and '--steps=1' in cmd and '--policy.chunk_size=50' in cmd and '--policy.n_action_steps=10' in cmd and '--policy.train_state_proj=true' in cmd
 
 def test_randomizer_generates_valid_scene_xml_without_physics(tmp_path):
     # Minimal XML solely for testing the scene-construction transformation, never used for rollout.
@@ -104,7 +104,8 @@ def test_multibrick_pool_physics_and_seed_consistency(tmp_path):
             for g in geoms:
                 if 'mark' not in g.get('name',''):
                     assert g.get('condim')=='4' and .20<=float(g.get('friction').split()[0])<=.40
-        for i in range(len(dr.bricks),MAX_BRICKS):
+        active={b.name for b in dr.bricks}   # bricks deleted for spawning under a bin leave index gaps
+        for i in [i for i in range(MAX_BRICKS) if f'brick_{i}' not in active]:
             body=root.find(f'.//body[@name="brick_{i}"]'); assert float(body.get('pos').split()[2])<-.5
             assert all(g.get('contype')=='0' and g.get('conaffinity')=='0' for g in body.findall('geom'))
     assert {'scattered','cluster','stack','single','edge','double'}<=seen and 8 in counts and fused
