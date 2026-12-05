@@ -85,6 +85,9 @@ SIM_ZERO = 2047.0
 SIM_CLOSE = 22.0       # the simulation counts a gripper command under grasp_open - 0.2 rad (21.9 here) as gripping,
 #                        then closes fully (pipeline.py); s4 commands only 14-22 at the bottom
 SIM_GRIP_START = 32.0  # the simulation's start opening, 0.45 rad
+SIM_CLOSE_Z = 2.0      # cm: close fully only this low (the simulation grips at 0.8-1.3 cm; higher up the closed
+#                        jaws would come down on the brick)
+SIM_HORIZON = 20       # actions per chunk in the simulation (its PolicyRunner: n_action_steps 20)
 
 
 def sim_zero(lo, hi):
@@ -198,6 +201,7 @@ class Cameras:
         cfg.enable_device(TOP_SERIAL)
         cfg.enable_stream(rs.stream.color, 1280, 720, rs.format.rgb8, 30)
         self.pipe.start(cfg)
+        self.cfg = cfg
         self.hand = cv2.VideoCapture(ss.find_hand_video(), cv2.CAP_V4L2)
         self.hand.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
         self.hand.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
@@ -221,10 +225,27 @@ class Cameras:
                 self.latest = (frame, time.monotonic(), stamp)
                 self.cond.notify_all()
 
+    def top_frame(self):
+        """The next top frame. The RealSense once stopped delivering (21:45, 'Frame didn't arrive within 3000'): wait
+        again, then restart its stream once, before giving up."""
+        for attempt in range(3):
+            try:
+                return np.asanyarray(self.pipe.wait_for_frames(3000).get_color_frame().get_data()).copy()
+            except RuntimeError as ex:
+                print(f'  (top camera: {ex}; {"restarting its stream" if attempt == 1 else "waiting again"})', flush=True)
+                if attempt == 1:
+                    try:
+                        self.pipe.stop()
+                    except RuntimeError:
+                        pass
+                    time.sleep(1.0)
+                    self.pipe.start(self.cfg)
+        raise RuntimeError('the top camera gives no picture (waited twice, restarted once): check its cable')
+
     def grab(self):
         t0 = time.monotonic()
         for _ in range(2):  # RealSense hands out its latest frame set; the second one is new
-            top = np.asanyarray(self.pipe.wait_for_frames(3000).get_color_frame().get_data()).copy()
+            top = self.top_frame()
         with self.cond:
             fresh = self.cond.wait_for(lambda: self.latest[1] > t0, timeout=1.0)
             hand, _, stamp = self.latest
@@ -280,7 +301,8 @@ def main():
     p.add_argument('--go', action='store_true', help='move the arm (default: dry run)')
     p.add_argument('--selftest', action='store_true', help='load the policy and time predictions only')
     p.add_argument('--device', default='xpu')
-    p.add_argument('--horizon', type=int, default=25, help='actions executed per prediction')
+    p.add_argument('--horizon', type=int, default=None,
+                   help='actions executed per prediction (default 25; 20 for a simulation-trained policy, as there)')
     p.add_argument('--max-seconds', type=float, default=10.0)
     p.add_argument('--after-close', type=float, default=2.0, help='keep going this long after the gripper closes')
     p.add_argument('--hz', type=float, default=30.0)
@@ -319,6 +341,7 @@ def main():
     prompt = prompt_for(a.brick) if a.brick else ''
     t0 = time.time()
     pol = Policy(a.checkpoint, a.device, json.loads(a.calib.read_text()))
+    a.horizon = a.horizon or (SIM_HORIZON if pol.sim else 25)
     if pol.sim:
         prompt = SIM_PROMPT
         print(f'simulation-trained policy: hand camera only, radians, prompt "{prompt}"')
@@ -542,7 +565,7 @@ def main():
                          *[f'sent_{j}' for j in JOINTS], *[f'measured_{j}' for j in JOINTS],
                          'floor_hold', 'z_sent_cm', 'z_measured_cm'])
             start, closed_at, chunks, lat = time.time(), None, 0, []
-            holds, n_steps, z_low, z_close, lag = 0, 0, 99.0, None, []
+            holds, n_steps, z_low, z_close, lag, z_first = 0, 0, 99.0, None, [], None
             while time.time() - start < a.max_seconds:
                 top, hand = cams.grab()
                 state = arm.kin.ticks_to_m100(arm.present())
@@ -574,7 +597,9 @@ def main():
                     sw.writerow([round(tick0 - start, 3), chunks, i, cams.hand_age_ms if i == 0 else '',
                                  *np.round(x, 2), *np.round(arm.kin.ticks_to_m100(safe), 2),
                                  *np.round(arm.kin.ticks_to_m100(meas), 2), int(bool(floor)), round(z_sent, 2), round(z_meas, 2)])
-                    if x[5] < close_thr and closed_at is None:
+                    if x[5] < close_thr and z_first is None:
+                        z_first = z_meas  # where the policy first asked to close
+                    if x[5] < close_thr and closed_at is None and (not pol.sim or z_meas <= SIM_CLOSE_Z):
                         closed_at, z_close = time.time(), z_meas
                     if vs and i % 6 == 0:
                         vs.update(gripper=arm.kin.fk_xyz(meas))
@@ -585,6 +610,8 @@ def main():
             steps.close()
             took = time.time() - start
             closing = '-' if z_close is None else f'{z_close:.1f} cm'
+            if pol.sim and z_first is not None:
+                closing += f' (first asked at {z_first:.1f} cm; closes fully only below {SIM_CLOSE_Z:.0f} cm)'
             print(f'  floor guard held the arm on {holds} of {n_steps} steps; lowest gripper height {z_low:.1f} cm '
                   f'(recorded grasps: median 0.3 cm); the gripper began closing at {closing}; joint lag mean '
                   f'{np.mean(lag or [0]):.1f} / max {np.max(lag or [0]):.1f} deg; hand image age {cams.hand_age_ms} ms\n'
