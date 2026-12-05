@@ -9,6 +9,7 @@ None without a mark).
 """
 import copy
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -80,6 +81,7 @@ class LabScene(Randomizer):
     offcentre = False  # marks shrunk and shifted anywhere on their face (evaluation and training option)
     near_boxes = 0     # evaluation: this many bricks lie against a receptacle's outer wall
     in_box = 0         # evaluation: this many bricks start inside a receptacle (fell in unnoticed)
+    charuco = None     # calibration test (src/sorter/calibrate.py): (x, y, yaw degrees) of a ChArUco board on the table
 
     def build(self, path, task, **kw):
         root = ET.fromstring(super().build(path, task, **kw))
@@ -127,9 +129,33 @@ class LabScene(Randomizer):
                 body.set('quat', _f(np.roll(rot.as_quat(), 1)))
         for b in self.bricks:
             b.placed = None
+        if self.charuco is not None:
+            self.add_charuco(root, world, *self.charuco)
         if self.near_boxes or self.in_box:
             self.place_by_boxes(world, np.random.default_rng([self.seed, 2028]), tilt)
+        self.solid_bin_floors(root, world)
         return ET.tostring(root, encoding='unicode')
+
+    @staticmethod
+    def solid_bin_floors(root, world):
+        """MuJoCo's own collision detection, with box and bowl floors 24 mm thick below their surface. The lab turned
+        it off for libccd, because curved bricks fell through the 4 mm floors (their hull meshes passed a thin box in
+        one step). With libccd, though, the studs of a 2x4 lying on its side sink 3 mm into the moving jaw when it
+        closes and stay hooked there after it opens: 0 of 3 released, against 3 of 3 with MuJoCo's detection. A thick
+        floor stops the falling through instead (the boxes are fixed bodies, so the floor may reach into the table)."""
+        flag = root.find('option').find('flag')
+        if flag is not None:
+            flag.set('nativeccd', 'enable')
+        for body in world.findall('body'):
+            if not body.get('name', '').startswith('bin_'):
+                continue
+            base = body.find(f"geom[@name='{body.get('name')}_base']")
+            if base is None:
+                continue
+            size = _vec(base, 'size')
+            size[-1] = .012
+            base.set('size', _f(size))
+            base.set('pos', _f([0, 0, .004 - .012]))
 
     def place_by_boxes(self, world, rng, tilt):
         """Evaluation scenes: `in_box` bricks start inside a receptacle (one that fell in unnoticed) and `near_boxes`
@@ -182,6 +208,29 @@ class LabScene(Randomizer):
                     body.set('pos', _f(b.pos))
                     body.set('quat', _f(np.roll((tilt * Rotation.from_euler('z', yaw) * local).as_quat(), 1)))
                     break
+
+    @staticmethod
+    def add_charuco(root, world, x, y, yaw):
+        """A printed ChArUco board lying flat on the table, visual only: its corner (the board frame's origin) at
+        (x, y), the rows of squares along yaw (see src/sorter/calibrate.py: base_from_board)."""
+        import tempfile
+        import cv2
+        from src.sorter.calibrate import SQUARE_M, SQUARES, board_image
+        margin = .005
+        path = Path(tempfile.gettempdir()) / 'charuco_board_sim.png'
+        cv2.imwrite(str(path), board_image(px_per_m=6000, margin_m=margin))
+        asset = root.find('asset')
+        ET.SubElement(asset, 'texture', {'name': 'charuco', 'type': '2d', 'file': str(path)})
+        ET.SubElement(asset, 'material', {'name': 'charuco', 'texture': 'charuco', 'texuniform': 'false', 'texrepeat': '1 1',
+                                          'specular': '0', 'shininess': '0', 'reflectance': '0'})
+        c, s = np.cos(np.radians(yaw)), np.sin(np.radians(yaw))
+        right, down = np.array([c, s, 0.]), np.array([s, -c, 0.])  # the image's right and down on the table
+        w, h = SQUARES[0] * SQUARE_M, SQUARES[1] * SQUARE_M
+        centre = np.array([x, y, .0006]) + right * w / 2 + down * h / 2
+        up = -down  # the geom's local y: the image's up, so the local frame is right-handed with z out of the table
+        ET.SubElement(world, 'geom', {'name': 'charuco_board', 'type': 'box', 'material': 'charuco',
+                                      'size': _f([w / 2 + margin, h / 2 + margin, .0005]), 'pos': _f(centre),
+                                      'xyaxes': _f(np.r_[right, up]), 'contype': '0', 'conaffinity': '0'})
 
     @staticmethod
     def jaw_friction(root):

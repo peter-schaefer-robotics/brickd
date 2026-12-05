@@ -52,7 +52,10 @@ def train_classifier(data, out, device, epochs):
     YOLO(out / 'classify/weights/best.pt').export(format='openvino', imgsz=CLS_IMGSZ)
 
 
-def train_patchcore(data, out):
+def train_patchcore(data, out, source=None):
+    """PatchCore (Anomalib) on good close-up crops only. source: only crops of one view type, by the collection's
+    file names (s = station camera, w = wrist camera): Anomalib learns exactly what its training camera sees, so the
+    station's model is fitted on station views of plain bricks alone."""
     from anomalib.data import Folder
     from anomalib.deploy import ExportType
     from anomalib.engine import Engine
@@ -60,10 +63,12 @@ def train_patchcore(data, out):
     from lightning.pytorch import seed_everything
     root = out / 'patchcore_data'  # bounded subset of good crops: coreset sampling grows with the patch count
     shutil.rmtree(root, ignore_errors=True)
-    goods = sorted((data / 'inspect/train/good').glob('*.jpg'))
+    import re
+    keep = (lambda p: re.search(rf'_{source}\d+\.jpg$', p.name) is not None) if source else (lambda p: True)
+    goods = sorted(p for p in (data / 'inspect/train/good').glob('*.jpg') if keep(p))
     picked = np.random.default_rng(SEED).choice(len(goods), size=min(PC_IMAGES, len(goods)), replace=False)
     for src, dst in [(goods[i], root / 'train/good') for i in picked] + \
-                    [(p, root / 'val' / p.parent.name) for c in ('good', *DEFECTS) for p in (data / 'inspect/val' / c).glob('*.jpg')]:
+                    [(p, root / 'val' / p.parent.name) for c in ('good', *DEFECTS) for p in (data / 'inspect/val' / c).glob('*.jpg') if keep(p)]:
         dst.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst / src.name)
     seed_everything(SEED)
@@ -101,6 +106,7 @@ class Inspector:
         self.names = [names[i] for i in sorted(names)]
         self.patchcore = core.compile_model(str(out / 'patchcore/weights/openvino/model.xml'), device)
         self.score_port = self.patchcore.output('pred_score')
+        self.mask_port = self.patchcore.output('pred_mask') if any(o.get_any_name() == 'pred_mask' for o in self.patchcore.outputs) else None
         self.ms = {'detect': [], 'classify': [], 'patchcore': []}
 
     def timed(self, stage, fn, *args):
@@ -121,17 +127,30 @@ class Inspector:
         return boxes[np.argmax(conf - centre_dist)], len(boxes)
 
     @staticmethod
-    def crop(rgb, box, margin=CROP_MARGIN):
+    def crop_box(rgb, box, margin=CROP_MARGIN):
+        """(x0, y0, side) of the square crop around a detected box."""
         h, w = rgb.shape[:2]
         side = int(min(max(box[2] - box[0], box[3] - box[1]) * margin, h, w))
         x0 = int(np.clip((box[0] + box[2]) / 2 - side / 2, 0, w - side))
         y0 = int(np.clip((box[1] + box[3]) / 2 - side / 2, 0, h - side))
+        return x0, y0, side
+
+    @staticmethod
+    def crop(rgb, box, margin=CROP_MARGIN):
+        x0, y0, side = Inspector.crop_box(rgb, box, margin)
         return cv2.resize(rgb[y0:y0 + side, x0:x0 + side], (PC_SIZE, PC_SIZE), interpolation=cv2.INTER_AREA)
 
     def judge(self, crop):
-        probs = np.asarray(self.timed('classify', lambda: self.classifier([to_input(crop, CLS_IMGSZ)])[0])).ravel()
-        score = float(np.asarray(self.timed('patchcore', lambda: self.patchcore([to_input(crop, PC_SIZE)])[self.score_port])).ravel()[0])
+        probs, score, _ = self.judge_full(crop)
         return probs, score
+
+    def judge_full(self, crop):
+        """Classifier probabilities, PatchCore score and PatchCore's anomaly mask (PC_SIZE x PC_SIZE, or None)."""
+        probs = np.asarray(self.timed('classify', lambda: self.classifier([to_input(crop, CLS_IMGSZ)])[0])).ravel()
+        out = self.timed('patchcore', lambda: self.patchcore([to_input(crop, PC_SIZE)]))
+        score = float(np.asarray(out[self.score_port]).ravel()[0])
+        mask = np.asarray(out[self.mask_port]).reshape(PC_SIZE, PC_SIZE) > 0 if self.mask_port is not None else None
+        return probs, score, mask
 
 
 def decide(cls, conf, anomalous):
@@ -238,6 +257,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--data', default='datasets/vision_sim')
     p.add_argument('--out', default='runs/vision')
+    p.add_argument('--pc-source', help="fit PatchCore on one view type only (collection file names: 's' station, 'w' wrist)")
     p.add_argument('--stages', nargs='+', default=['detect', 'classify', 'patchcore', 'evaluate'],
                    choices=['detect', 'classify', 'patchcore', 'evaluate'])
     p.add_argument('--train-device', default='0' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu',
@@ -254,7 +274,7 @@ def main():
     if 'classify' in a.stages:
         train_classifier(data, out, a.train_device, a.cls_epochs)
     if 'patchcore' in a.stages:
-        train_patchcore(data, out)
+        train_patchcore(data, out, a.pc_source)
     if 'evaluate' in a.stages:
         evaluate(data, out, a.device.upper(), a.real)
 

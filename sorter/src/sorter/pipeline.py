@@ -23,6 +23,7 @@ import mujoco as mj
 from src.perception.detector import Detection
 from src.perception.scene_graph import SceneGraph, unproject, xy_gap
 from src.sim.ik_teacher import Teacher, min_jerk
+from src.sorter import anomaly
 from src.sorter.scenes import STATION, STATION_CAMERA
 from src.vision.approach import project, remove_jaws, robot_mask
 from src.vision.train import Inspector
@@ -33,6 +34,12 @@ HOVER = 0.05                 # m between brick top and gripper frame while inspe
 SURVEY_POSE = (1.35, -0.95, 0.53, 0.01, 0.0)
 ROLLS = (0.0, np.pi / 2, -np.pi / 2, np.pi)   # wrist turns that orbit the wrist camera around the brick
 CONF, TRIAGE_CONF, STRONG = 0.8, 0.97, 0.9   # classifier confidence: a defect view, overhead triage, decisive alone
+# Who decides: 'anomalib' (PatchCore on every view, the classifier names the mark: src/sorter/anomaly.py) or
+# 'classifier' (the classifier's views alone, the earlier rule).
+DECIDER = 'anomalib'
+# Overhead triage: 'on' sorts a brick the overhead view already calls a defect after one confirming close view; 'shadow'
+# only logs that verdict and sends every brick to the station (until its thresholds are measured on the corner camera).
+TRIAGE = 'shadow'
 GOOD_MEAN, DEFECT_MAX = 0.7, 0.6   # good: mean 'good' over the views, and no single view leaning to a defect
 MIN_VIEW = 2500              # px: a station view whose detected brick box is smaller has not seen the brick
 RECHECK_TURN = np.radians(20)   # a doubtful station view is repeated with the brick turned this much further
@@ -213,6 +220,17 @@ class Sorter:
         self.ledger = []      # bricks released into a box or seen falling into one: dict(box, decision, xy, how)
         self.flags = []       # boxes a person should look into: dict(box, why)
         self.audited, self.picked_out = {}, 0
+        self.signal = None     # the last brick's defect signal {label, score, region, mark}
+        self.face_views = []   # station views with the faces they show (for a face UI): see anomaly.face_record
+        self.current = None    # the brick being sorted
+        self.last_crop = None  # (x0, y0, side) of the last judged crop
+        self.camera_poses = {}  # fixed camera -> base_from_optical the sorter believes (src/sorter/calibrate.py); else the true one
+
+    def cam(self, name):
+        """A fixed camera's image, depth, segmentation, intrinsics and the pose the sorter believes: the calibrated
+        one from configs/site_cameras.yaml when set (on the real arm there is no other), else the simulator's."""
+        rgb, depth, seg, K, T = self.e.camera(name, noise=False)
+        return rgb, depth, seg, K, self.camera_poses.get(name, T)
 
     def calibrate_gripper(self):
         """Close the empty gripper once: where it stalls is the 'holding nothing' reference."""
@@ -250,7 +268,7 @@ class Sorter:
         gripper (boxes only), the arm parks slowly."""
         park = np.r_[SURVEY_POSE, self.arm.command()[5]]  # a held brick stays held
         self.arm.move_joints(park, speed=.6 if boxes_only else 1.5)
-        rgb, depth, seg, K, T = self.e.camera('top', noise=False)
+        rgb, depth, seg, K, T = self.cam('top')
         # then back to the lab's home pose, where the IK starts from: from the raised pose it called bricks 16 cm out
         # unreachable
         home = np.r_[self.e.cfg['robot']['home'][:5], park[5]]
@@ -348,9 +366,12 @@ class Sorter:
         return out
 
     def judge(self, rgb, box):
-        """(class, confidence, PatchCore score, class probabilities) for a crop."""
-        probs, score = self.insp.judge(Inspector.crop(rgb, box))
-        return self.insp.names[int(np.argmax(probs))], float(np.max(probs)), score, np.asarray(probs, float)
+        """(class, confidence, PatchCore score, class probabilities, anomalous region) for a crop. The region is
+        the box (x0, y0, x1, y1) in image pixels of PatchCore's anomalous pixels, when the score is not clean."""
+        probs, score, mask = self.insp.judge_full(Inspector.crop(rgb, box))
+        x0, y0, side = self.last_crop = Inspector.crop_box(rgb, box)
+        region = anomaly.region_of(mask, x0, y0, side, mask.shape[0]) if mask is not None and score > anomaly.PC_LOW else None
+        return self.insp.names[int(np.argmax(probs))], float(np.max(probs)), score, np.asarray(probs, float), region
 
     def judge_at(self, camera, point, min_area=0):
         """Judge the brick at a world point in a camera image (the arm painted over), or None. min_area: the
@@ -363,14 +384,21 @@ class Sorter:
         if uv is not None and boxes:
             box = min(boxes, key=lambda b: np.hypot((b[0] + b[2]) / 2 - uv[0], (b[1] + b[3]) / 2 - uv[1]))
             seen = not min_area or ((box[2] - box[0]) * (box[3] - box[1]) >= min_area and box[0] <= uv[0] <= box[2] and box[1] <= uv[1] <= box[3])
-            view = self.judge(clean, box) if seen else None
+            view = self.judge(clean, box) + (camera,) if seen else None
         if self.on_view:
             self.on_view(camera, point, view)
         return view
 
     def vote(self, views):
-        """One view at >= 0.9, or two views at >= 0.8, make a defect. Good needs a mean good probability >= 0.7, no
-        defect view and no view leaning towards a defect. Anything else is 'unsure' (one more look, or rejected)."""
+        """The brick's verdict over its views. Anomalib decider: see src/sorter/anomaly.py (it also leaves the defect
+        signal in self.signal). Classifier decider: one view at >= 0.9, or two views at >= 0.8, make a defect. Good
+        needs a mean good probability >= 0.7, no defect view and no view leaning towards a defect. Anything else is
+        'unsure' (one more look, or rejected)."""
+        if DECIDER == 'anomalib':
+            decision, signal = anomaly.vote(views, self.insp.names)
+            if decision is not None:  # without station views (plates, the views from above) the classifier rule
+                self.signal = signal
+                return decision
         views = [v for v in views if v is not None]
         if not views:
             return 'unsure'
@@ -389,10 +417,20 @@ class Sorter:
 
     def suspect(self, views):
         """Index of the view that leans most towards a defect."""
+        if DECIDER == 'anomalib':
+            return anomaly.most_anomalous(views, self.insp.names)
         good = self.insp.names.index('good')
         return int(np.argmin([v[3][good] if v is not None else 1. for v in views]))
 
     # ------------------------------------------------------------------ skills
+    def doubtful(self, view):
+        """A view worth a second look from a slightly different angle."""
+        return anomaly.doubtful(view) if DECIDER == 'anomalib' else view is not None and view[0] != 'good'
+
+    def cleared(self, view):
+        """A second look showing that the first was a false alarm of that viewpoint (a glint, a stud edge)."""
+        return anomaly.cleared(view) if DECIDER == 'anomalib' else view is not None and view[0] == 'good' and view[1] >= CONF
+
     def approach(self, node, height, grip, vertical=.1):
         """Above the brick at `height` over its top: first high (clear of the neighbours) when the arm reaches that
         high, then straight down; a direct joint move from the parked pose can sweep the jaws through bricks. At the
@@ -430,7 +468,7 @@ class Sorter:
             q[4] = np.clip(q[4] + ROLLS[min(i, len(ROLLS) - 1)], *self.e.limits[4])
             self.arm.hold(q, 14)
             again = self.judge_at('wrist', centre)
-            if again is not None and again[0] == 'good' and again[1] >= CONF:
+            if self.cleared(again):
                 views[i] = again  # a false alarm of that viewpoint (studs seen at an angle look like rings)
             else:
                 views.append(again)
@@ -468,11 +506,11 @@ class Sorter:
         for k in range(4):
             roll = min((q0[4] + k * np.pi / 2 + j * 2 * np.pi for j in (-1, 0, 1)), key=lambda r: max(lo - r, r - hi, 0))
             rolls.append(float(np.clip(roll, lo, hi)))
-        out = [(self.station_view(q0, roll), f'turn {k * 90}') for k, roll in enumerate(rolls)]
+        out = [(self.station_view(q0, roll, f'turn {k * 90}'), f'turn {k * 90}') for k, roll in enumerate(rolls)]
         i = self.suspect([v for v, _ in out])
-        if out[i][0] is not None and out[i][0][0] != 'good':  # a doubtful side: once more, turned a little further
-            again = self.station_view(q0, float(np.clip(rolls[i] + RECHECK_TURN, lo, hi)))
-            if again is not None and again[0] == 'good' and again[1] >= CONF:
+        if self.doubtful(out[i][0]):  # a doubtful side: once more, turned a little further
+            again = self.station_view(q0, float(np.clip(rolls[i] + RECHECK_TURN, lo, hi)), out[i][1] + ' again')
+            if self.cleared(again):
                 out[i] = (again, out[i][1] + ' again')  # that angle's false alarm (a glint, a stud edge)
             else:
                 out.append((again, out[i][1] + ' again'))
@@ -482,19 +520,35 @@ class Sorter:
                 q[-1] = self.closed
                 self.arm.move_joints(q, speed=STATION_SPEED)
                 self.arm.hold(q, 20)
-                out.append((self.judge_at('inspect', self.e.xyz, min_area=MIN_VIEW), f'tilted {k * 90}'))
+                out.append((self.look(f'tilted {k * 90}'), f'tilted {k * 90}'))
             else:
                 out.append((None, f'tilted {k * 90}'))
         self.arm.move_joints(q0, speed=STATION_SPEED)
         self.arm.follow_line(np.r_[STATION[:2], CARRY_HEIGHT], None, self.closed, vertical_weight=.1, speed=.2)
         return out
 
-    def station_view(self, q0, roll):
+    def station_view(self, q0, roll, name=''):
         q = q0.copy()
         q[4] = roll
         self.arm.move_joints(q, speed=STATION_SPEED)
         self.arm.hold(q, 20)  # let the brick stop swinging before the picture
-        return self.judge_at('inspect', self.e.xyz, min_area=MIN_VIEW)
+        return self.look(name)
+
+    def look(self, name):
+        """Judge the held brick in the station camera and keep a face record of the view (src/sorter/anomaly.py):
+        which faces it shows and where, from the arm's pose and the grasp, for a later face UI."""
+        self.last_crop = None
+        view = self.judge_at('inspect', self.e.xyz, min_area=MIN_VIEW)
+        if self.current is not None:
+            _, _, _, K, T = self.e.camera('inspect', noise=False)
+            site = self.e.site
+            faces = anomaly.held_faces(self.e.data.site_xpos[site].copy(), self.e.data.site_xmat[site].reshape(3, 3).copy(),
+                                       self.current['size_3d'], self.held)
+            cam = self.e.data.cam_xpos[self.e.model.camera('inspect').id].copy()
+            record = anomaly.face_record(view, name, faces, cam, K, T, project, self.last_crop if view is not None else None)
+            record['brick'] = [round(float(x), 3) for x in self.current['pos_3d'][:2]]
+            self.face_views.append(record)
+        return view
 
     def grasp(self, node, offset=0., approach=True):
         """Scripted top grasp from the hover pose (the slot a learned grasp policy takes over). approach=False starts
@@ -659,7 +713,7 @@ class Sorter:
         the box's measured outline; of its pixels that neither the arm (its pose and the camera are known) nor the
         held brick (a disc around the projected gripper) cover, enough must still have the box's colour. The
         detector is no help here: the arm hides most of the box."""
-        rgb, _, seg, K, T = self.e.camera('top', noise=False)
+        rgb, _, seg, K, T = self.cam('top')
         b = self.bins[role]
         c, s_ = np.cos(b['yaw']), np.sin(b['yaw'])
         hx, hy = b['size_3d'][:2] / 2 - .008  # just inside the rim
@@ -927,8 +981,9 @@ class Sorter:
         """Bricks left on the table, with an overhead verdict for the obvious defects."""
         nodes = [n for n in nodes if not n['in_bin']]
         for n in nodes:
-            cls, conf, _, _ = self.judge(n['top_rgb'], n['top_box'])
-            n['triage'] = cls if cls != 'good' and conf >= TRIAGE_CONF else None
+            cls, conf = self.judge(n['top_rgb'], n['top_box'])[:2]
+            n['triage_seen'] = cls if cls != 'good' and conf >= TRIAGE_CONF else None  # logged in every mode
+            n['triage'] = n['triage_seen'] if TRIAGE == 'on' else None
         return nodes
 
     def run(self, gt_bricks, max_cycles=20):
@@ -955,6 +1010,7 @@ class Sorter:
                 continue
             t0, first_event = self.e.data.time, len(self.events)
             who = self.identify(node['pos_3d']) if self.identify else None
+            self.current, self.signal, faces_before = node, None, len(self.face_views)
             if node.get('triage'):  # one close view confirms an overhead verdict, or the full inspection follows
                 decision, views = self.confirm(node)
             else:
@@ -965,6 +1021,7 @@ class Sorter:
             elif role is None:
                 failures[key] = failures.get(key, 0) + 1
             log.append(dict(pos=np.round(node['pos_3d'], 3).tolist(), brick=who, triage=node.get('triage'),
+                            triage_seen=node.get('triage_seen'), signal=self.signal, faces=self.face_views[faces_before:],
                             views=[v[:2] if v else None for v in views], decision=final, box=role,
                             slips=sum(e[0] == 'lost' for e in self.events[first_event:]), seconds=round(float(self.e.data.time - t0), 1)))
             self.log(f"  brick at {np.round(node['pos_3d'][:2], 3)}: {final} -> {role} ({log[-1]['seconds']} s)")
