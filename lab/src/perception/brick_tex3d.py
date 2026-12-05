@@ -47,13 +47,16 @@ class PlaneCamera:
 
     @classmethod
     def from_homography(cls, G_raw_to_world: np.ndarray, size=(640, 480), f0: float = 610.0,
-                        x_range=(0.0, 0.45), y_range=(-0.25, 0.22), fix_f: bool = False) -> "PlaneCamera":
-        """G maps raw pixels (u, v, 1) to table-plane metres (x, y, 1). fix_f: keep focal f0, solve the pose only
-        (use when the intrinsics are known from a cleaner calibration and only the camera moved)."""
+                        x_range=(0.0, 0.45), y_range=(-0.25, 0.22), fix_f: bool = False,
+                        plane_z: float = 0.0) -> "PlaneCamera":
+        """G maps raw pixels (u, v, 1) to metres (x, y, 1) on the plane z=plane_z. fix_f: keep focal f0, solve the pose
+        only (use when the intrinsics are known from a cleaner calibration and only the camera moved).
+        plane_z: height of the plane the homography was fitted on. A homography fitted between brick-blob centroids
+        and FK grasp points describes a plane ~half a brick above the table, not the table (docs/TOPDOWN_CONVENTION.md)."""
         w, h = size
         Ginv = np.linalg.inv(G_raw_to_world)
         xs, ys = np.meshgrid(np.linspace(*x_range, 12), np.linspace(*y_range, 12))
-        obj = np.stack([xs.ravel(), ys.ravel(), np.zeros(xs.size)], 1)
+        obj = np.stack([xs.ravel(), ys.ravel(), np.full(xs.size, float(plane_z))], 1)
         uvw = (Ginv @ np.stack([obj[:, 0], obj[:, 1], np.ones(len(obj))])).T
         img = uvw[:, :2] / uvw[:, 2:3]
         ok = (img[:, 0] > -50) & (img[:, 0] < w + 50) & (img[:, 1] > -50) & (img[:, 1] < h + 50) & (uvw[:, 2] > 0)
@@ -70,6 +73,15 @@ class PlaneCamera:
         rms, K, _, rv, tv = cv2.calibrateCamera([obj], [img], size, K0, np.zeros(5), flags=flags)
         R, _ = cv2.Rodrigues(rv[0])
         return cls(K=K, R=R, t=tv[0].ravel(), size=size, rms_px=float(rms))
+
+    @classmethod
+    def from_json(cls, path) -> "PlaneCamera":
+        import json
+        from pathlib import Path
+        c = json.loads(Path(path).read_text())
+        R = c.get("R_world_to_cam", c.get("R"))
+        t = c.get("t_world_to_cam", c.get("t"))
+        return cls(np.array(c["K"], float), np.array(R, float), np.array(t, float), tuple(c["size"]), float(c.get("rms_px", 0.0)))
 
     def project(self, X: np.ndarray) -> np.ndarray:
         """(N, 3) world -> (N, 2) pixels."""
