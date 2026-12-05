@@ -81,6 +81,13 @@ class LabScene(Randomizer):
     offcentre = False  # marks shrunk and shifted anywhere on their face (evaluation and training option)
     near_boxes = 0     # evaluation: this many bricks lie against a receptacle's outer wall
     in_box = 0         # evaluation: this many bricks start inside a receptacle (fell in unnoticed)
+    layout = 'ring'    # ring: no box next to the station; lab: the lab's layout, where in half the scenes a box
+                       # stood 7 cm from the station point and bricks dropped there fell in
+    # Box centres around the reach: one on the far side of the bricks, one out on the station's side, its near edge
+    # 13 cm from the station point (the lab's: 6-11 cm). Both +y would have been the cleanest ring, but the corner
+    # camera cuts a box at (0.27, 0.185) at the image edge and measured it 4 cm off; at (0.31, -0.17) the carry path
+    # fell 5-8 cm short of the box in 4 of 4 scenes, at (0.27, -0.165) it reached it in all.
+    RING_SLOTS = ((0.230, 0.165), (0.270, -0.165))
     charuco = None     # calibration test (src/sorter/calibrate.py): (x, y, yaw degrees) of a ChArUco board on the table
 
     def build(self, path, task, **kw):
@@ -90,6 +97,8 @@ class LabScene(Randomizer):
         rng = np.random.default_rng([self.seed, 2027])  # own stream: the lab's scene draws stay as they were
         tilt = Rotation.from_matrix(self.table_rotation)
         self.add_station(world)
+        if self.layout == 'ring':
+            self.ring_layout(world, np.random.default_rng([self.seed, 2029]), tilt)
         for b in self.bricks:
             body = world.find(f"body[@name='{b.name}']")
             b.pose, b.mark_face = 'upright', None
@@ -238,6 +247,21 @@ class LabScene(Randomizer):
         if g is None:
             g = root.find(".//geom[@class='collision_gripper_mesh']")
         return float(g.get('friction').split()[0]) if g is not None and g.get('friction') else .8
+
+    def ring_layout(self, world, rng, tilt):
+        """The good and reject boxes around the reach and away from the station (RING_SLOTS): a brick that slips at
+        the station, or while it is carried there, lands on free table where it can be picked up again. Which box
+        takes which slot is drawn per scene; the blue bowl stays in front."""
+        slots = list(self.RING_SLOTS)
+        if rng.random() < .5:
+            slots.reverse()
+        for name, (x, y) in zip(('bin_good', 'bin_reject'), slots):
+            body = world.find(f"body[@name='{name}']")
+            if body is None:
+                continue
+            xy = np.array([x, y]) + rng.uniform(-.008, .008, 2)
+            self.bins[name] = xy
+            body.set('pos', _f(tilt.apply([*xy, 0])))
 
     def add_station(self, world):
         """A small light next to the station camera (an upward-looking camera otherwise sees the brick's dark
