@@ -104,7 +104,10 @@ SIDE_CENTRE = (680.0, 400.0)      # where the held brick's centre showed in the 
 SIDE_HUES = {'red': [(0, 10), (163, 179)], 'orange': [(4, 22)], 'yellow': [(18, 35)], 'green': [(35, 90)],
              'blue': [(88, 130)], 'purple': [(125, 163)]}
 DROP_MAX_R, DROP_MAX_TILT = 0.40, 60.0   # m from the base, deg off vertical: no drop with the arm stretched flat
-CROP_MARGIN, CROP_SIZE = 1.3, 256   # as Inspector.crop (src/vision/train.py): square, background kept, PatchCore 256
+CROP_MARGIN, CROP_SIZE = 1.8, 256   # square, background kept, PatchCore 256. The margin is wider than Inspector.crop's
+#                                     1.3: a jaw can hide part of the brick and dark faces miss the colour mask, so the blob is
+#                                     smaller than the brick and 1.3 cut bricks off (we, 23:50: never cut off)
+CROP_MIN_SIDE = 400                 # px in the 1280x720 side picture: a whole brick fits even if its blob is small
 
 
 def stem_of(run, idx, colour, shape, tilt, roll):
@@ -142,8 +145,8 @@ def brick_mask(bgr, colour=None, roi=SIDE_ROI, min_area=2500, centre=SIDE_CENTRE
         i = max(cands, key=lambda j: st[j, cv2.CC_STAT_AREA] / (1.0 + (d(j) / 250.0) ** 2))
         box = np.array([st[i, 0], st[i, 1], st[i, 0] + st[i, 2], st[i, 1] + st[i, 3]], float)
         keep = [i]
-        for j in range(1, n):  # pieces cut off by a jaw: same mask, at least 800 px, within 60 px of the blob's box
-            if j != i and st[j, cv2.CC_STAT_AREA] >= 800:
+        for j in range(1, n):  # pieces cut off by a jaw: same mask, at least a fifth of the blob (the gripper's thin red
+            if j != i and st[j, cv2.CC_STAT_AREA] >= 0.2 * st[i, cv2.CC_STAT_AREA]:  # cables are less), within 60 px
                 bj = np.array([st[j, 0], st[j, 1], st[j, 0] + st[j, 2], st[j, 1] + st[j, 3]], float)
                 if bj[0] < box[2] + 60 and bj[2] > box[0] - 60 and bj[1] < box[3] + 60 and bj[3] > box[1] - 60:
                     keep.append(j)
@@ -171,7 +174,7 @@ def side_crop(bgr, colour=None, roi=SIDE_ROI, margin=CROP_MARGIN, size=CROP_SIZE
     _, box, how = brick_mask(bgr, colour, roi, min_area)
     if box is None:
         how, box = 'roi', (x0, y0, x1, y1)
-    side = int(min(max(box[2] - box[0], box[3] - box[1]) * (margin if how != 'roi' else 1.0), H, W))
+    side = int(min(max(max(box[2] - box[0], box[3] - box[1]) * (margin if how != 'roi' else 1.0), CROP_MIN_SIDE), H, W))
     cx0 = int(np.clip((box[0] + box[2]) / 2 - side / 2, 0, W - side))
     cy0 = int(np.clip((box[1] + box[3]) / 2 - side / 2, 0, H - side))
     crop = cv2.resize(bgr[cy0:cy0 + side, cx0:cx0 + side], (size, size), interpolation=cv2.INTER_AREA)
@@ -862,10 +865,13 @@ def main():
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--review', default='', metavar='LABEL', help='web page to sort out the crops in which the mark is hidden')
     p.add_argument('--port', type=int, default=8791, help='--review: port on the laptop (localhost)')
+    p.add_argument('--recrop', default='', metavar='LABEL', help='cut the crops of a class again from its raw side pictures')
     a = p.parse_args()
     a.side_roi = tuple(int(v) for v in a.side_roi.split(','))
     if a.review:
         return review(a.out, a.review, a.port)
+    if a.recrop:
+        return recrop(a.out, a.recrop, a.side_roi)
     if not a.label:
         p.error('--label is needed (the class of the bricks on the table)')
     a.offline = bool(a.offline) and a.offline
@@ -1273,6 +1279,32 @@ def finish_brick(a, run_id, idx, b, shots, slipped, g0, g1, turned, say):
     if hows.count('colour') < len(hows):
         say(f"  {len(hows) - hows.count('colour')} of {len(hows)} pictures without a blob of the brick's colour "
             f"(saturated: {hows.count('saturated')}, fixed region: {hows.count('roi')}): no crops for them, look at the sheet")
+
+
+def recrop(out, label, roi=SIDE_ROI):
+    """Cut every crop of a class again from its raw side pictures (after a change of side_crop); the sheets too. Crops
+    moved aside by --review stay aside."""
+    out = Path(out)
+    raw, crops, hidden, sheets = out / 'raw' / label, out / 'crops' / label, out / 'crops_hidden' / label, out / 'sheets' / label
+    crops.mkdir(parents=True, exist_ok=True)
+    sheets.mkdir(parents=True, exist_ok=True)
+    groups, n = {}, 0
+    for f in sorted(raw.glob('*.json')):
+        m = json.loads(f.read_text())
+        side = cv2.imread(str(raw / m['files']['side']))
+        if side is None:
+            continue
+        crop, box, how = side_crop(side, m.get('colour'), roi)
+        dst = (hidden if (hidden / f'{f.stem}.jpg').exists() else crops) / f'{f.stem}.jpg'
+        cv2.imwrite(str(dst), crop, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        m.update(crop_box_xys=list(box), crop_how=how, crop_margin=CROP_MARGIN, crop_min_side=CROP_MIN_SIDE)
+        f.write_text(json.dumps(m, indent=1))
+        groups.setdefault((m['run'], m['brick']), []).append((crop, f"t{int(m['tilt_deg'])} r{int(m['roll_deg'])}", m['roll_deg']))
+        n += 1
+    for (run_id, idx), tiles in groups.items():
+        sheet = contact_sheet([(c, t) for c, t, _ in tiles], cols=len({r for *_, r in tiles}) or 9)
+        cv2.imwrite(str(sheets / f'{run_id}_b{idx:02d}.jpg'), sheet, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    print(f'{n} crops of "{label}" cut again ({len(groups)} bricks); sheets in {sheets}', flush=True)
 
 
 def annotate(top_rgb, view, found, plates, hull):
