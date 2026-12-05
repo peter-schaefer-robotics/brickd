@@ -144,11 +144,13 @@ class Camera(threading.Thread):
         super().__init__(daemon=True)
         self.name, self.studio, self.fps, self.quality, self.direct, self.monitor = name, studio, fps, quality, direct, monitor
         self.frame, self.seq, self.cache, self.viewers, self.paths = None, 0, (-1, None), 0, set()
-        self.state, self.last_viewer = 'idle', 0.
+        self.state, self.last_viewer, self.error = 'idle', 0., None
         self.new_frame, self.encoding, self.counting = threading.Condition(), threading.Lock(), threading.Lock()
 
     def watch(self, step):
         with self.counting:
+            if step > 0 and self.viewers == 0:
+                self.error = None  # a new viewer gets a fresh attempt
             self.viewers += step
             self.last_viewer = time.time()
 
@@ -170,10 +172,10 @@ class Camera(threading.Thread):
             if code in (3, 4) and self.direct and not self.blocked():
                 self.stream()
             elif code is not None:
-                self.state = {2: f'no Studio camera named {self.studio!r}', 3: 'Studio is not streaming it',
-                              4: 'Studio stopped streaming it'}.get(code, f'reader failed ({code})')
+                self.state = self.error = {2: f'no Studio camera named {self.studio!r}', 3: 'Studio is not streaming it',
+                                           4: 'Studio stopped streaming it'}.get(code, f'reader failed ({code})')
                 self.publish(None)
-                time.sleep(3)
+                time.sleep(5)
 
     def tap(self):
         """Read Studio's frames through a passive reader in its container; its exit code, or None if nobody watches."""
@@ -194,7 +196,7 @@ class Camera(threading.Thread):
                 if len(head) < 4:
                     break
                 data = proc.stdout.read(struct.unpack('>I', head)[0])
-                self.state = 'from Studio'
+                self.state, self.error = 'from Studio', None
                 self.publish(np.frombuffer(data, np.uint8))
             else:
                 return None
@@ -240,7 +242,8 @@ class Camera(threading.Thread):
     def jpeg(self, after=-1, timeout=2.):
         """The newest frame as JPEG once it is newer than `after`, encoded at most once per frame; None if off."""
         with self.new_frame:  # a first call waits for a frame; later ones also wake when the source goes away
-            self.new_frame.wait_for(lambda: self.seq != after and (self.frame is not None or after >= 0), timeout)
+            self.new_frame.wait_for(lambda: self.seq != after and (self.frame is not None or after >= 0
+                                                                   or self.error is not None), timeout)
             seq, frame = self.seq, self.frame
         if frame is None:
             return seq, None
