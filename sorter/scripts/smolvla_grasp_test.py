@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
 """Grasp test of a path A SmolVLA checkpoint on the real arm: the policy takes over above a brick, as in training.
 
-    ~/grasp                     # dry run; asks for the brick before each trial (e.g. "red 2x2")
-    ~/grasp --go                # moves the arm
-    ~/grasp blue 1x2 --go       # brick given at the start (Enter keeps it for the next trials)
-    ~/grasp -c f6000 --go       # another checkpoint: f4000 (default), f6000, u6000 or a path
-    ~/grasp --selftest          # loads the policy, times predictions; no camera, no arm
+    ~/grasp                     # dry run: finds the brick, moves above it, predicts once, parks
+    ~/grasp --go                # the policy grasps
     ~/grasp -c s4 --go          # the simulation-trained grasp_release_smolvla_v4: hand camera 256x192 only, radians,
                                 # prompt "grasp the brick below the gripper" (sim-to-real try)
+    ~/grasp -c f6000 --go       # another checkpoint: f4000 (default), f6000, u6000 or a path
+    ~/grasp --go --offset-cm 2  # start 2 cm off the brick in a random direction: how far does the policy correct?
+    ~/grasp --go --shift-cm 0.5 -1   # take out a constant start error once seen (cm; x away from the base, y left)
+    ~/grasp --teleop --go       # position the follower with the leader arm instead, as when recording
+    ~/grasp --selftest          # loads the policy, times predictions; no camera, no arm
 
-(~/grasp is a link to ~/smolvla_grasp_test.py.)
+(~/grasp is a link to ~/smolvla_grasp_test.py; ~/ik_start.py alone shows what the top camera finds.)
 
 --selftest loads the policy and times a few predictions on blank images; no camera, no arm.
-Per trial, from the rest pose: name the brick, then move the LEADER arm as when recording: the follower follows
-(slowly until it has caught up) until its open jaws are right above the brick, square to it, at the height where the
-grasp pieces start in training (shown live: about 4 cm for the recorded data, 7.5 cm for the simulation model); open
-the gripper with the leader's trigger. Enter: the follower holds there, the leader
-can be let go. The policy then sees the raw top (1280x720) and hand (640x480) images, the joint state and the
+Per trial, from the rest pose: lay ONE brick 20-35 cm in front of the base (nothing else colourful there), Enter. The
+top camera finds it (ik_start.py: the colleague's top homography, colour and size; picture in the trial's folder),
+the prompt comes from what it sees (or from a brick named on the command line, e.g. ~/grasp orange 2x2 --go), and
+after a second Enter the arm moves up in front (the loading pose), above the brick and down to where the training's
+grasp pieces start: 4.3 cm high for the policies trained on the recordings, 5.5 cm over the brick's top for the
+simulation's; tool down, jaws across the brick. With --teleop the LEADER positions the follower instead: it follows
+(slowly until it has caught up) until its open jaws are right above the brick, at the start height (shown live), and
+Enter holds it there. The policy then sees the raw top (1280x720) and hand (640x480) images, the joint state and the
 prompt, predicts 50 actions and the arm follows the first --horizon of them at 30 Hz, then it predicts again. It
 stops when the gripper has been closing for --after-close s (the lift), or after --max-seconds. You answer whether
 it got the brick; the arm goes up to the loading pose, Enter opens the gripper, and it parks in the rest pose (the
@@ -43,6 +48,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import station_shots as ss  # noqa: E402  (re-starts with ~/so101-vla-env's Python if needed)
+import ik_start as iks  # noqa: E402
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
@@ -58,6 +64,7 @@ SIM_PROMPT = 'grasp the brick below the gripper'
 # calibration): the 103 recorded grasps 3.0-5.3 cm (middle half), median 4.3; the lowest point of a grasp median 0.3.
 START_REAL = 'recorded starts: 3-5.5 cm, typically 4.3'
 START_SIM = 'simulation starts 5.5 cm over the brick top: about 7.5 cm for a Duplo brick'
+GRIP_START = 28.0  # gripper opening at the start (m100): the recorded grasps start at 26 (median), the leader's open ~32
 SIM_GRIP = (-0.17, 1.745)  # the simulator's gripper joint range (rad), laid linearly onto the real 0..100:
 #                            the operators' open 32-35 -> 0.45-0.50 rad (the sim's grasp opening 0.45), closed 0-2 -> -0.13
 
@@ -253,7 +260,14 @@ def main():
                         'kinematics). Its 0.5 cm stopped the descent: the recorded grasps go down to -0.6, median 0.3')
     p.add_argument('--calib', type=Path, default=Path.home() / 'so101-lab/calibration/latest_follower_arm.json')
     p.add_argument('--leader-calib', type=Path, default=Path.home() / 'so101-lab/calibration/latest_leader_arm.json')
+    p.add_argument('--teleop', action='store_true', help='position the follower with the leader arm instead of by IK')
     p.add_argument('--teleop-step-deg', type=float, default=3.0, help='follower speed limit while following the leader')
+    p.add_argument('--shift-cm', type=float, nargs=2, default=[0.0, 0.0], metavar=('X', 'Y'),
+                   help='IK start: move the start by this much (cm; x away from the base, y to its left) to take out a '
+                        'constant error once seen')
+    p.add_argument('--offset-cm', type=float, default=0.0,
+                   help='IK start: this far off the brick in a random direction (to measure how far the policy corrects)')
+    p.add_argument('--brick-height-mm', type=float, default=19.2, help='Duplo brick 19.2, plate 9.6')
     p.add_argument('--xml', type=Path, default=Path.home() / 'so101-lab/assets/so101/menagerie/so101.xml')
     p.add_argument('--log', type=Path, default=Path.home() / f'so101-data/grasp_tests/{datetime.now():%Y-%m-%d}.csv')
     a = p.parse_args()
@@ -280,11 +294,18 @@ def main():
     arm = ss.Arm(a)
     arm.kin.floor_z_m = a.floor_cm / 100
     hint = START_SIM if pol.sim else START_REAL
-    leader = Leader(a.leader_calib)
+    leader = Leader(a.leader_calib) if a.teleop else None
     cams = Cameras()
+    if not a.teleop:
+        view, solver = iks.top_view_for(cams.pipe), iks.IK(arm.kin)
+        print(f'IK start: top camera centre {np.round(view.C, 2) if view.C is not None else "unknown"} m; '
+              f'start {"5.5 cm over the brick top" if pol.sim else "4.3 cm high (recorded starts)"}'
+              + (f', shifted {a.shift_cm} cm' if any(a.shift_cm) else '')
+              + (f', {a.offset_cm} cm off in a random direction' if a.offset_cm else ''), flush=True)
+    rng = np.random.default_rng()
     a.log.parent.mkdir(parents=True, exist_ok=True)
     new = not a.log.exists()
-    trial = 0
+    trial, placed = 0, False
     now = arm.kin.ticks_to_m100(arm.present())
     if np.abs(now[:5] - ss.REST[:5]).max() > 15:
         sys.exit(f'Start from the rest pose (now {np.round(now, 1)}): park the arm first, e.g. with station_shots.py q.')
@@ -292,17 +313,67 @@ def main():
         while True:
             trial += 1
             arm.torque_on()  # holds the rest pose
-            words = [] if pol.sim else input(f'\n[trial {trial}] Brick (colour shape, e.g. red 2x2){" [Enter = " + prompt + "]" if prompt else ""}: ').split()
-            if words:
-                prompt = prompt_for(words)
-            if not prompt:
-                print('  name the brick, e.g. red 2x2')
-                trial -= 1
-                continue
-            print(f'  prompt: "{prompt}"')
-            print(f'[trial {trial}] Move the LEADER: follower right above the brick, square to it, gripper open '
-                  f'(leader trigger), at the start height of its training ({hint}). Enter when it is there:', flush=True)
-            teleop_until_enter(arm, leader, a.hz, a.teleop_step_deg, hint)  # the follower now holds this pose
+            stamp = f'{datetime.now():%H%M%S}'
+            tdir = a.log.parent / a.log.stem / f'{stamp}_t{trial}'  # this trial's pictures and logs
+            tdir.mkdir(parents=True, exist_ok=True)
+            if a.teleop:
+                words = [] if pol.sim else input(f'\n[trial {trial}] Brick (colour shape, e.g. red 2x2){" [Enter = " + prompt + "]" if prompt else ""}: ').split()
+                if words:
+                    prompt = prompt_for(words)
+                if not prompt:
+                    print('  name the brick, e.g. red 2x2')
+                    trial -= 1
+                    continue
+                print(f'  prompt: "{prompt}"')
+                print(f'[trial {trial}] Move the LEADER: follower right above the brick, square to it, gripper open '
+                      f'(leader trigger), at the start height of its training ({hint}). Enter when it is there:', flush=True)
+                teleop_until_enter(arm, leader, a.hz, a.teleop_step_deg, hint)  # the follower now holds this pose
+            else:
+                if not placed:
+                    if input(f'\n[trial {trial}] Lay ONE brick 20-35 cm in front of the base (nothing else there), '
+                             'hands out of the picture, then Enter (q = quit): ').strip() == 'q':
+                        break
+                placed = False
+                top, _ = cams.grab()  # the arm is parked: it hides nothing
+                bricks, td, _ = iks.find_bricks(top, view, a.brick_height_mm / 1000)
+                offset = np.zeros(2)
+                if a.offset_cm:
+                    ang = rng.uniform(0, 2 * np.pi)
+                    offset = a.offset_cm / 100 * np.array([np.cos(ang), np.sin(ang)])
+                plan = iks.plan_start(solver, bricks[0], pol.sim, arm.ticks(ss.LOAD, GRIP_START), offset,
+                                      np.array(a.shift_cm) / 100, a.brick_height_mm / 1000) if bricks else None
+                cv2.imwrite(str(tdir / 'detect.jpg'), iks.draw(top, view, bricks, td, plan))
+                if not bricks:
+                    print(f'  no brick found (picture: {tdir / "detect.jpg"}): one brick, 20-35 cm in front of the base, '
+                          'nothing else colourful there.')
+                    trial -= 1
+                    continue
+                b = bricks[0]
+                if len(bricks) > 1:
+                    print(f'  {len(bricks)} bricks seen, taking the one nearest the middle: ' + '; '.join(iks.describe(x) for x in bricks))
+                if not pol.sim and not a.brick:
+                    prompt = prompt_for([b['colour'], b['shape']])
+                print(f'  {iks.describe(b)}\n  start: gripper frame at {np.round(plan["target"] * 100, 1)} cm, IK error '
+                      f'{plan["err_mm"]:.1f} mm, tool {plan["tilt_deg"]:.0f} deg off vertical; prompt "{prompt}"', flush=True)
+                if plan['err_mm'] > 10:
+                    print('  the start is out of the arm\'s reach with the tool down: lay the brick nearer the middle '
+                          '(20-35 cm out, at most 10 cm to the side).')
+                    trial -= 1
+                    continue
+                if input('  Enter = move above it, s = skip (Ctrl+C stops the arm): ').strip() == 's':
+                    trial -= 1
+                    continue
+                arm.move(arm.ticks(ss.LOAD, GRIP_START), 3.0)  # up in front first, as when parking
+                arm.move(plan['high'], 2.0)
+                arm.move(plan['start'], 1.5)
+                arm.hold_at(plan['start'])  # take out the sag
+                at = arm.kin.fk_xyz(arm.present()) * 100
+                print(f'  at the start: gripper frame {np.round(at, 1)} cm (target {np.round(plan["target"] * 100, 1)})', flush=True)
+                (tdir / 'start.json').write_text(json.dumps({
+                    'brick': {k: (np.round(v, 4).tolist() if isinstance(v, np.ndarray) else v) for k, v in b.items() if k != 'box'},
+                    'target_cm': np.round(plan['target'] * 100, 2).tolist(), 'reached_cm': np.round(at, 2).tolist(),
+                    'ik_error_mm': round(plan['err_mm'], 1), 'offset_cm': np.round(offset * 100, 2).tolist(),
+                    'shift_cm': list(a.shift_cm), 'prompt': prompt}, indent=1))
             top, hand = cams.grab()
             state = arm.kin.ticks_to_m100(arm.present())
             if not a.go:
@@ -318,11 +389,8 @@ def main():
                 if not again:
                     break
                 continue
-            stamp = f'{datetime.now():%H%M%S}'
             cv2.imwrite(str(a.log.parent / f'{stamp}_t{trial}_top.jpg'), cv2.cvtColor(top, cv2.COLOR_RGB2BGR))
-            tdir = a.log.parent / a.log.stem / f'{stamp}_t{trial}'  # per step: what the policy asked, what was sent, where the arm was
-            tdir.mkdir(parents=True, exist_ok=True)
-            steps = open(tdir / 'steps.csv', 'w', newline='')
+            steps = open(tdir / 'steps.csv', 'w', newline='')  # per step: what the policy asked, what was sent, where the arm was
             sw = csv.writer(steps)
             sw.writerow(['t', 'prediction', 'step', 'hand_age_ms', *[f'policy_{j}' for j in JOINTS],
                          *[f'sent_{j}' for j in JOINTS], *[f'measured_{j}' for j in JOINTS],
@@ -376,15 +444,19 @@ def main():
             input('  At the loading pose. Hold the brick, Enter opens the gripper: ')
             arm.move(arm.ticks(ss.LOAD, ss.GRIP_OPEN), 1.0)
             arm.park_and_release()  # rest pose, torque off: ready to be guided again
-            if input('  Parked. Enter = next trial, q = quit: ').strip() == 'q':
+            ask = ('  Parked. Lay the next brick (only that one), hands out of the picture, then Enter; q = quit: '
+                   if not a.teleop else '  Parked. Enter = next trial, q = quit: ')
+            if input(ask).strip() == 'q':
                 break
+            placed = not a.teleop
     except KeyboardInterrupt:
         print('\nStopped.')
     finally:
         arm.park_and_release()
         cams.close()
         arm.bus.ser.close()
-        leader.bus.ser.close()
+        if leader:
+            leader.bus.ser.close()
 
 
 if __name__ == '__main__':
