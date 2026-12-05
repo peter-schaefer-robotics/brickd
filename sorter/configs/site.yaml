@@ -5,9 +5,9 @@ cameras:            # device: OpenCV index, or realsense:<serial> for a D415 (py
   top:     {device: 'realsense:', width: 640, height: 480, fps: 30}   # D415 at the corner of the table (real kit pose)
   wrist:   {device: 2, width: 640, height: 480, fps: 30}              # on the gripper
   inspect: {device: 1, width: 1280, height: 720, fps: 30}             # 2K webcam under the station, 45 degrees up
-# poses (and intrinsics of cameras without factory ones) come from the ChArUco calibration: configs/site_cameras.yaml
-
-station_roi: null   # [x0, y0, x1, y1] in the inspect image where the held brick shows; null: the whole image
+# Used today by `refit capture` (the inspect camera) and meant for the runner that connects the sorter to the real
+# arm (not built yet). Calibrate, refit and run at the same resolution. Poses (and intrinsics of cameras without
+# factory ones) come from the ChArUco calibration: configs/site_cameras.yaml
 
 receptacles:        # role -> the colour the sorter looks for (hue in degrees, 0-360) and the classes that go in
   bin_good:       {hue: 55,  classes: [good]}            # yellow bowl, plain bricks
@@ -15,12 +15,17 @@ receptacles:        # role -> the colour the sorter looks for (hue in degrees, 0
   bin_reject:     {hue: 275, classes: [cross, mark]}     # purple bowl, crosses; anything else (unsure) goes here too
 hue_tolerance: 12   # degrees: yellow and orange lie only 30 degrees apart (the simulation's boxes use 30)
 
-decider: anomalib   # anomalib: PatchCore decides, the classifier names the mark | classifier: the classifier rule
+decider: auto       # auto: anomalib once PatchCore is refitted on this station (models/.../refit.json), else classifier
+                    # anomalib: PatchCore decides, the classifier names the mark and settles PatchCore's lower band
+                    # classifier: the classifier rule; Anomalib's signal is only logged (gives up the Anomalib story)
 triage: shadow      # shadow: the overhead pre-sort is only logged | on: clear defects from above skip the station
 models: runs/site_v1          # after the refit on the real setup (src/sorter/refit.py); before it: runs/vision_v6
 
 thresholds:
   patchcore: {sure: auto, high: 0.6, low: 0.4}          # normalized scores, threshold 0.5; sure: auto = refit.json's
                                                        # suggested_sure (just above every plain brick), else 0.8
-  classifier: {sure: 0.9, strong: 0.9, good_mean: 0.85, circle_min: 0.65}
+  classifier: {sure: 0.9, strong: 0.9, good_mean: 0.85, circle_min: 0.65, clears_up_to: high}
+  # clears_up_to: high = a station view above 0.6 is never cleared by the classifier (safer for defects; in the
+  # simulation 4 of 29 good bricks rejected); sure = it may clear up to 'sure' (1 of 29). Switch to sure only if
+  # the dry run rejects plain bricks whose PatchCore views sit between 0.6 and 'sure' while the classifier says good
   detector_conf: 0.25

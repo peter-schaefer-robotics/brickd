@@ -17,19 +17,22 @@ def view(cls, conf, score, camera='inspect'):
     return cls, conf, score, probs, None, camera
 
 
-@pytest.mark.parametrize('views, expected', [
-    ([view('good', .99, .55), view('good', 1., .52), view('good', .95, .45)], 'good'),     # PatchCore unsure, classifier sure
-    ([view('good', .99, .3), view('good', .9, .2)], 'good'),                                # PatchCore clean
-    ([view('cross', .99, .7), view('good', .9, .4)], 'cross'),                              # classifier sure of a defect
-    ([view('good', .97, .85), view('good', .99, .5)], 'unsure'),                            # the two disagree
-    ([view('mark', .7, .65), view('good', .99, .5)], 'mark'),                               # both lean to a defect
-    ([view('good', .99, .3, 'wrist')], None),                                               # no station view: classifier rule
+@pytest.mark.parametrize('views, expected, by', [
+    ([view('good', .99, .55), view('good', 1., .52), view('good', .95, .45)], 'good', 'both'),  # band, classifier sure
+    ([view('good', .99, .3), view('good', .9, .2)], 'good', 'patchcore'),                       # PatchCore clean
+    ([view('cross', .99, .7), view('good', .9, .4)], 'cross', 'classifier'),                    # classifier sure of a defect
+    ([view('good', .97, .85), view('good', .99, .5)], 'unsure', 'patchcore'),                   # the two disagree
+    ([view('mark', .7, .65), view('good', .99, .5)], 'mark', 'both'),                           # both lean to a defect
+    ([view('good', .99, .7), view('good', .99, .3)], 'unsure', 'both'),                         # above high: no clearing
+    ([view('good', .6, .9), view('good', .99, .3)], 'cross', 'both'),                           # PatchCore sure, classifier unsure
+    ([view('good', .99, .3, 'wrist')], None, None),                                             # no station view
 ])
-def test_vote(views, expected):
+def test_vote(views, expected, by):
     decision, signal = anomaly.vote(views, NAMES)
     assert decision == expected
     if decision is not None:
-        assert set(signal) == {'label', 'score', 'region', 'mark'} and signal['label'] == decision
+        assert set(signal) == {'label', 'score', 'region', 'mark', 'decided_by'} and signal['label'] == decision
+        assert signal['decided_by'] == by
 
 
 def test_vote_unsure_names_no_mark():
@@ -107,3 +110,32 @@ def test_site_sure_auto_reads_refit(tmp_path):
         assert anomaly.PC_SURE == 0.7
     finally:
         anomaly.PC_SURE, anomaly.PC_HIGH, anomaly.PC_LOW = saved
+
+
+def test_site_decider_auto(tmp_path):
+    import json
+    from src.sorter import pipeline, site
+    saved = pipeline.DECIDER
+    try:
+        cfg = tmp_path / 'site.yaml'
+        cfg.write_text(f"models: {tmp_path / 'm'}\ndecider: auto\n")
+        site.apply(cfg)
+        assert pipeline.DECIDER == 'classifier'          # no refit yet: the classifier decides, Anomalib logs
+        (tmp_path / 'm/patchcore').mkdir(parents=True)
+        (tmp_path / 'm/patchcore/refit.json').write_text(json.dumps({'suggested_sure': 0.75}))
+        site.apply(cfg)
+        assert pipeline.DECIDER == 'anomalib'
+    finally:
+        pipeline.DECIDER = saved
+
+
+def test_classifier_clears_up_to_sure_when_set():
+    saved = anomaly.CLS_CLEARS
+    try:
+        views = [view('good', .99, .7), view('good', .99, .3)]
+        anomaly.CLS_CLEARS = 'high'
+        assert anomaly.vote(views, NAMES)[0] == 'unsure'
+        anomaly.CLS_CLEARS = 'sure'
+        assert anomaly.vote(views, NAMES)[0] == 'good'
+    finally:
+        anomaly.CLS_CLEARS = saved

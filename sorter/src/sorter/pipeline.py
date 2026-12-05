@@ -46,6 +46,7 @@ RECHECK_TURN = np.radians(20)   # a doubtful station view is repeated with the b
 STATION_SPEED = 0.6          # rad/s for the turns at the station
 TILT = np.radians(15)        # the last station view tilts the tool this much towards the camera (the underside)
 THIN = 0.018                 # m: parts lower than this (plates) skip the station (they slip out of the jaws there)
+BASE_CLEAR = 0.08            # m around the robot base axis where no brick can lie (the base housing)
 LOSSES = 2                   # losses of one brick before the sorter gives it up for this round
 CHECK_EVERY = 8              # control ticks at 30 Hz between grasp checks (about 250 ms)
 CARRY_HEIGHT = 0.14          # m, above bowl rims with a hanging brick
@@ -286,8 +287,11 @@ class Sorter:
                 dets.append(Detection(role, mask, conf))
         graph = SceneGraph(self.e.cfg['brick']['height_reject'])
         graph.update(dets, depth, K, T)
-        # the station camera's housing stands on the table: never a brick to sort
-        graph.nodes = {k: n for k, n in graph.nodes.items() if np.linalg.norm(n['pos_3d'][:2] - STATION_CAMERA[:2]) > .05}
+        # the station camera's housing stands on the table: never a brick to sort; nor is anything within the robot's
+        # own base (from the corner camera, round 4 'found' a brick at about (0.05, 0) in nearly every scene, a quarter
+        # of all attempts)
+        graph.nodes = {k: n for k, n in graph.nodes.items() if np.linalg.norm(n['pos_3d'][:2] - STATION_CAMERA[:2]) > .05
+                       and np.linalg.norm(n['pos_3d'][:2]) > BASE_CLEAR}
         for d in dets:
             # The rim is the receptacle's highest ring: the scene graph's top lies 1-2.5 cm lower for bowls, and its
             # centre leans towards the inner walls the camera sees at an angle (up to 14 mm). The rim ring alone
@@ -399,11 +403,11 @@ class Sorter:
         signal in self.signal). Classifier decider: one view at >= 0.9, or two views at >= 0.8, make a defect. Good
         needs a mean good probability >= 0.7, no defect view and no view leaning towards a defect. Anything else is
         'unsure' (one more look, or rejected)."""
-        if DECIDER == 'anomalib':
-            decision, signal = anomaly.vote(views, self.insp.names)
-            if decision is not None:  # without station views (plates, the views from above) the classifier rule
-                self.signal = signal
-                return decision
+        decision, signal = anomaly.vote(views, self.insp.names)
+        if signal is not None:  # with the classifier deciding (no refit on the real setup) Anomalib's signal is still logged
+            self.signal = dict(signal, shadow=DECIDER != 'anomalib')
+        if DECIDER == 'anomalib' and decision is not None:  # without station views: the classifier rule
+            return decision
         views = [v for v in views if v is not None]
         if not views:
             return 'unsure'
@@ -515,9 +519,9 @@ class Sorter:
         i = self.suspect([v for v, _ in out])
         if self.doubtful(out[i][0]):  # a doubtful side: once more, turned a little further
             again = self.station_view(q0, float(np.clip(rolls[i] + RECHECK_TURN, lo, hi)), out[i][1] + ' again')
-            if self.cleared(again):
+            if self.cleared(again) and out[i][0][0] == 'good':
                 out[i] = (again, out[i][1] + ' again')  # that angle's false alarm (a glint, a stud edge)
-            else:
+            else:  # a view the classifier called a defect stays: a small mark may show from one angle only
                 out.append((again, out[i][1] + ' again'))
         for k in (0, 2):  # tilted towards the camera, from two sides: each wall shades the other half of the cavity
             q, err = self.arm.solve_tool(STATION, np.r_[np.sin(TILT) * toward, -np.cos(TILT)], rolls[k], q0, iters=400)

@@ -5,10 +5,10 @@ another station, other light) it scores plain bricks too high. In the simulation
 reject box (runs/sorter_r5_smoke). The refit takes the crops exactly as the sorter cuts them at runtime
 (Inspector.crop around the detector's box) and fits PatchCore on the plain ones.
 
-    # on the real setup, 1: plain bricks held in front of the station camera (by the arm, or by hand); a crop every 0.5 s
-    python -m src.sorter.refit capture --camera 1 --models runs/vision_v6 --out datasets/refit/station/good
-    #          2: a few marked bricks the same way (they only validate the threshold; optional)
-    python -m src.sorter.refit capture --camera 1 --models runs/vision_v6 --out datasets/refit/station/mark
+    # on the real setup, 1: plain bricks held by the arm at the station pose; a crop every 0.5 s (camera from site.yaml)
+    python -m src.sorter.refit capture --models runs/vision_v6 --out datasets/refit/station/good --lock --show
+    #          2: 20+ crops of marked bricks the same way (they set the threshold; required)
+    python -m src.sorter.refit capture --models runs/vision_v6 --out datasets/refit/station/mark --lock --show
     #          3: fit, check, export; the result is a full model folder for the sorter (--models runs/site_v1)
     python -m src.sorter.refit fit --crops datasets/refit/station --base runs/vision_v6 --out runs/site_v1
 
@@ -60,9 +60,10 @@ def split(crops):
     return fit, val_good, marked
 
 
-def fit(crops, out, base=None):
+def fit(crops, out, base=None, allow_plain_only=False):
     """Fit PatchCore on the plain crops, export it to OpenVINO in <out>/patchcore and copy the base run's detector
-    and classifier next to it. Returns the validation report."""
+    and classifier next to it. Returns the validation report. Marked crops are required: with plain crops alone the
+    threshold is just the highest plain score, and the score scale above it is arbitrary."""
     import cv2
     import torch
     from anomalib.data import Folder
@@ -74,6 +75,8 @@ def fit(crops, out, base=None):
     fit_crops, val_good, marked = split(crops)
     if len(fit_crops) < 20 or not val_good:
         raise SystemExit(f'{len(fit_crops)} plain crops to fit on and {len(val_good)} to validate: capture more (50+ is good)')
+    if len(marked) < 10 and not allow_plain_only:
+        raise SystemExit(f'{len(marked)} crops of marked bricks: capture 20 or more (crops/mark), or pass --allow-plain-only')
     root = Path(tempfile.mkdtemp(prefix='refit_'))
     for files, folder in ((fit_crops, 'train/good'), (val_good, 'val/good'), (marked, 'val/marked')):
         (root / folder).mkdir(parents=True, exist_ok=True)
@@ -127,13 +130,39 @@ def fit(crops, out, base=None):
     return report
 
 
-def capture(camera, models, out, every=0.5, count=200, show=False):
+def open_camera(camera=None, lock=False):
+    """The station camera as configs/site.yaml describes it (device, resolution), unless `camera` names another
+    device. lock: after the automatic exposure and focus have settled (2 s), switch both to manual so they stay
+    fixed (backend-dependent; check the printed values)."""
+    import cv2
+    from src.sorter.site import SITE, load
+    cfg = (load(SITE).get('cameras') or {}).get('inspect', {}) if SITE.exists() else {}
+    device = camera if camera is not None else cfg.get('device', 0)
+    cap = cv2.VideoCapture(int(device) if str(device).isdigit() else device)
+    if cfg.get('width'):
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, cfg['width'])
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, cfg['height'])
+    if lock:
+        t0 = time.time()
+        while time.time() - t0 < 2:
+            cap.read()
+        cap.set(cv2.CAP_PROP_AUTOFOCUS, 0)
+        cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)  # V4L2's "manual"; other backends may differ
+    print(f'camera {device}: {int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))}, '
+          f'autofocus {cap.get(cv2.CAP_PROP_AUTOFOCUS)}, auto exposure {cap.get(cv2.CAP_PROP_AUTO_EXPOSURE)}, '
+          f'exposure {cap.get(cv2.CAP_PROP_EXPOSURE)}, focus {cap.get(cv2.CAP_PROP_FOCUS)}')
+    return cap
+
+
+def capture(camera, models, out, every=0.5, count=200, show=False, lock=False):
     """Crops of the brick in front of a camera, as the sorter cuts them: the detector's brick box nearest the image
-    centre, squared with the runtime margin. One every `every` seconds until `count`."""
+    centre, squared with the runtime margin. One every `every` seconds until `count`. Hold the brick with the arm at
+    the station pose (teleoperated, or the sorter's station routine): fingers in place of the jaws are the kind of
+    difference that broke Anomalib on earlier real images."""
     import cv2
     from src.vision.train import Inspector
     insp = Inspector(Path(models), 'CPU')
-    cap = cv2.VideoCapture(int(camera) if str(camera).isdigit() else camera)
+    cap = open_camera(camera, lock)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     session = time.strftime('%H%M%S')
@@ -171,7 +200,7 @@ if modal is not None:
     @app.function(image=image, gpu='A10G', cpu=4.0, memory=16384, volumes={'/vol': volume}, timeout=3600)
     def refit_remote(tag: str, base: str, out: str):
         volume.reload()
-        report = fit(f'/vol/evals/{tag}/crops', f'/vol/runs/{out}', f'/vol/runs/{base}')
+        report = fit(f'/vol/evals/{tag}/crops', f'/vol/runs/{out}', f'/vol/runs/{base}', allow_plain_only=True)
         volume.commit()
         return report
 
@@ -183,7 +212,9 @@ if modal is not None:
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('what', choices=['capture', 'fit'])
-    p.add_argument('--camera', default='0', help='capture: OpenCV camera index or video file')
+    p.add_argument('--camera', help='capture: OpenCV camera index or video file (default: the inspect camera in configs/site.yaml)')
+    p.add_argument('--lock', action='store_true', help='capture: fix exposure and focus after they settled')
+    p.add_argument('--allow-plain-only', action='store_true', help='fit: without crops of marked bricks (not advised)')
     p.add_argument('--models', default='runs/vision_v6', help='capture: the detector that finds the brick')
     p.add_argument('--every', type=float, default=0.5)
     p.add_argument('--count', type=int, default=200)
@@ -193,9 +224,9 @@ def main():
     p.add_argument('--out', required=True)
     a = p.parse_args()
     if a.what == 'capture':
-        capture(a.camera, a.models, a.out, a.every, a.count, a.show)
+        capture(a.camera, a.models, a.out, a.every, a.count, a.show, a.lock)
     else:
-        print(json.dumps(fit(a.crops, a.out, a.base), indent=1))
+        print(json.dumps(fit(a.crops, a.out, a.base, a.allow_plain_only), indent=1))
 
 
 if __name__ == '__main__':

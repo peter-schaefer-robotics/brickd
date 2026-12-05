@@ -88,6 +88,24 @@ def main(models: str = 'vision_v5', out: str = 'runs/sorter', scenes: int = 10, 
     print(json.dumps(summarize(sorted(results, key=lambda r: r['seed']), ms, out_dir), indent=1))
 
 
+@app.function(image=image, cpu=4.0, memory=6144, volumes={'/vol': volume}, timeout=3 * 3600, retries=1)
+def real_scene(seed: int, models: str, extra_marks: float = 0., offcentre: bool = False):
+    """One scene through the real-arm runner (src/sorter/real.py), with a simulated scene playing arm and cameras."""
+    import os
+    os.chdir('/root/lab')
+    sys.path.insert(0, '/root/lab')
+    from src.sorter.real import sim_test
+    return sim_test(seed, f'/vol/runs/{models}', extra_marks=extra_marks, offcentre=offcentre)
+
+
+@app.local_entrypoint()
+def real_main(models: str = 'vision_v6r', first_seed: int = 98002, scenes: int = 2, extra_marks: float = 0.,
+              offcentre: bool = False):
+    jobs = [(s, models, extra_marks, offcentre) for s in range(first_seed, first_seed + scenes)]
+    for got in real_scene.starmap(jobs, order_outputs=False, return_exceptions=True):
+        print(repr(got) if isinstance(got, BaseException) else json.dumps(got, default=str), flush=True)
+
+
 @app.function(image=image, cpu=2.0, memory=4096, volumes={'/vol': volume}, timeout=3600)
 def collect(name: str, start: int, count: int):
     """Render training images of the sorter's scenes (src/sorter/collect.py) into one tar on the volume."""

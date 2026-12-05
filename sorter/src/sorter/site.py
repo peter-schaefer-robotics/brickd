@@ -33,7 +33,11 @@ def apply(path=SITE):
         pipeline.BIN_FOR.clear()  # everything not listed (unsure included) goes to bin_reject
         pipeline.BIN_FOR.update({c: role for role, r in rec.items() if role != 'bin_reject' for c in r.get('classes', [])})
     pipeline.HUE_TOL = float(cfg.get('hue_tolerance', pipeline.HUE_TOL))
-    pipeline.DECIDER = cfg.get('decider', pipeline.DECIDER)
+    refitted = (Path(cfg.get('models', '')) / 'patchcore/refit.json').exists()
+    decider = cfg.get('decider', pipeline.DECIDER)
+    if decider == 'auto':  # PatchCore decides only once it is refitted on this station's views
+        decider = 'anomalib' if refitted else 'classifier'
+    pipeline.DECIDER = decider
     pipeline.TRIAGE = cfg.get('triage', pipeline.TRIAGE)
     th = cfg.get('thresholds') or {}
     pc, cl = dict(th.get('patchcore') or {}), th.get('classifier') or {}
@@ -46,6 +50,9 @@ def apply(path=SITE):
     anomaly.STRONG = float(cl.get('strong', anomaly.STRONG))
     anomaly.CLS_GOOD = float(cl.get('good_mean', anomaly.CLS_GOOD))
     anomaly.CIRCLE_MIN = float(cl.get('circle_min', anomaly.CIRCLE_MIN))
+    anomaly.CLS_CLEARS = cl.get('clears_up_to', anomaly.CLS_CLEARS)
+    if anomaly.CLS_CLEARS not in ('high', 'sure'):
+        raise ValueError(f"thresholds.classifier.clears_up_to must be 'high' or 'sure', got {anomaly.CLS_CLEARS!r}")
     train.DET_CONF = float(th.get('detector_conf', train.DET_CONF))
     if not anomaly.PC_LOW < 0.5 < anomaly.PC_HIGH <= anomaly.PC_SURE:
         raise ValueError(f'PatchCore thresholds must keep low < 0.5 < high <= sure, got {anomaly.PC_LOW}, {anomaly.PC_HIGH}, {anomaly.PC_SURE}')
@@ -63,9 +70,16 @@ def check(path=SITE):
     gaps = [min(abs(a - b), 360 - abs(a - b)) for i, a in enumerate(hues) for b in hues[i + 1:]]
     if gaps and min(gaps) < 2 * pipeline.HUE_TOL:
         print(f'  WARNING: two receptacle hues lie {min(gaps):.0f} deg apart, closer than twice the tolerance')
+    refitted = (Path(cfg.get('models', '')) / 'patchcore/refit.json').exists()
+    if pipeline.DECIDER == 'anomalib' and not refitted:
+        print('  WARNING: Anomalib decides with a PatchCore that was not refitted on this station: expect plain bricks '
+              'in the reject box (refit first: src/sorter/refit.py)')
+    elif pipeline.DECIDER == 'classifier':
+        print('  WARNING: the classifier decides; Anomalib only logs its signal (shadow). Refit PatchCore (src/sorter/refit.py)'
+              ' so that Anomalib decides, as the challenge asks')
     print(f'decider {pipeline.DECIDER}, overhead pre-sort {pipeline.TRIAGE}; PatchCore sure/high/low '
           f'{anomaly.PC_SURE}/{anomaly.PC_HIGH}/{anomaly.PC_LOW}; classifier sure {anomaly.CLS_SURE}, strong {anomaly.STRONG}, '
-          f'good mean {anomaly.CLS_GOOD}')
+          f'good mean {anomaly.CLS_GOOD}, clears PatchCore up to {anomaly.CLS_CLEARS}')
     models = Path(cfg.get('models', 'runs/vision_v6'))
     needed = ['detect/weights/best_openvino_model/best.xml', 'classify/weights/best_openvino_model/best.xml',
               'patchcore/weights/openvino/model.xml']

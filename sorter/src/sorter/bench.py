@@ -48,12 +48,23 @@ def fixed_input(compiled):
     return feed
 
 
+def static_shapes(path):
+    """Input shapes for an IR exported with dynamic ones: from the export report next to it (export.json, written by
+    src/sorter/modal_export.py), else None."""
+    report = Path(path).parent / 'export.json'
+    return json.loads(report.read_text()).get('inputs') if report.exists() else None
+
+
 def time_model(core, path, device, hint, runs, warmup=5):
     row = {'device': device, 'precision': hint}
     try:
         t = time.perf_counter()
         config = {'PERFORMANCE_HINT': 'LATENCY'} | ({} if hint == 'default' else {'INFERENCE_PRECISION_HINT': hint})
-        compiled = core.compile_model(str(path), device, config)
+        model = core.read_model(str(path))
+        shapes = static_shapes(path)
+        if shapes:  # a dynamic IR (the policy): fix its shapes, as the NPU needs anyway
+            model.reshape({port.get_any_name(): shapes[port.get_any_name()] for port in model.inputs if port.get_any_name() in shapes})
+        compiled = core.compile_model(model, device, config)
         row['compile_s'] = round(time.perf_counter() - t, 2)
         try:  # the precision the device actually runs (CPU: f32 on x86, f16 on ARM; GPU: f16)
             used = compiled.get_property('INFERENCE_PRECISION_HINT')
