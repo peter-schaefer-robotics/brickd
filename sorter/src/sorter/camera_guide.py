@@ -5,13 +5,14 @@ the board's pose, with the simulation's bowls, brick area, station and the targe
 what to move; the simulation's own view beside it. It replaces cam_stream.py while it runs (both need the cameras).
 The final calibration (src/sorter/calibrate.py) follows once the camera is fixed.
 
-    python camera_guide.py [--board-x 0.3175 --board-y 0.1225 --board-yaw -90] [--height 0.55]
+    python camera_guide.py [--centre-x 0.23 --centre-y 0 --yaw -90] [--grid 2,3,40,20,20] [--height 0.55]
 
 Board: 7x5 squares of 35 mm, DICT_4X4_50 (assets/calib/charuco_7x5_35mm_A4.pdf), flat on the table. Its origin is
-the top-left corner of the printed squares as the page reads; --board-x/--board-y put that corner in metres from the
-robot base centre (x forward, y left), and --board-yaw turns the board's x axis (along the top edge) from the robot's
-x. The defaults centre it in the brick area, readable from behind the robot: top edge away from the robot, top-left
-corner 31.75 cm forward and 12.25 cm left.
+the top-left corner of the printed squares as the page reads; --centre-x/--centre-y put the pattern's centre in
+metres from the robot base centre (x forward, y left), and --yaw turns the board's x axis (along the top edge) from the
+robot's x. The defaults: centred in the brick area 23 cm forward, readable from behind the robot (top edge away from
+it). --grid takes a sheet of plain DICT_4X4_50 markers instead (ids 0.. row by row): columns, rows, marker side and
+the gaps between markers across and down, in mm.
 
 --height: if the tripod cannot reach the simulation's 61.6 cm, the target slides down its own line of sight to that
 height, so the camera looks at the same point from the same angle, only closer (the page can set it too).
@@ -159,24 +160,50 @@ def draw(img, T, K, goal):
 
 
 class Board:
-    def __init__(self, x, y, yaw):
-        self.board = cv2.aruco.CharucoBoard(SQUARES, SQUARE_M, MARKER_M,
-                                            cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50))
-        self.detector = cv2.aruco.CharucoDetector(self.board)
+    """The ChArUco board, or with grid=(cols, rows, marker, gap_x, gap_y) in metres a sheet of plain DICT_4X4_50
+    markers, ids 0, 1, ... row by row from the top left. Placed by the centre of its pattern; its x axis (along the
+    top edge) turned yaw degrees from the robot's x, its y axis to the right of that, z into the table."""
+
+    def __init__(self, cx, cy, yaw, grid=None):
+        dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        self.grid = grid
+        if grid:
+            cols, rows, m, gx, gy = grid
+            obj = [(np.array([[0, 0, 0], [m, 0, 0], [m, m, 0], [0, m, 0]]) + [c * (m + gx), r * (m + gy), 0])
+                   .astype(np.float32) for r in range(rows) for c in range(cols)]
+            self.board = cv2.aruco.Board(obj, dictionary, np.arange(cols * rows))
+            self.detector = cv2.aruco.ArucoDetector(dictionary)
+            size = (cols * m + (cols - 1) * gx, rows * m + (rows - 1) * gy)
+        else:
+            self.board = cv2.aruco.CharucoBoard(SQUARES, SQUARE_M, MARKER_M, dictionary)
+            self.detector = cv2.aruco.CharucoDetector(self.board)
+            size = (SQUARES[0] * SQUARE_M, SQUARES[1] * SQUARE_M)
         c, s = np.cos(np.radians(yaw)), np.sin(np.radians(yaw))
-        self.base = pose([[c, s, 0], [s, -c, 0], [0, 0, -1]], [x, y, 0])  # x along yaw, y to its right, z down
+        R = np.array([[c, s, 0], [s, -c, 0], [0, 0, -1]])
+        self.base = pose(R, np.array([cx, cy, 0]) - R @ [size[0] / 2, size[1] / 2, 0])
 
     def camera(self, img, K):
-        """The camera's pose in the robot frame from one image, or None; and the detections to draw."""
-        corners, ids, _, marker_ids = self.detector.detectBoard(img)
-        seen = (0 if marker_ids is None else len(marker_ids), 0 if ids is None else len(ids))
-        if ids is None or len(ids) < 6:
+        """The camera's pose in the robot frame from one image, or None; (markers, corners) seen; a drawing step."""
+        if self.grid:
+            corners, ids, _ = self.detector.detectMarkers(img)
+            n = 0 if ids is None else len(ids)
+            if n < 2:
+                return None, (n, 4 * n), None
+            obj, pts = self.board.matchImagePoints(corners, ids)
+            seen, enough = (n, len(obj)), len(obj) >= 8
+            draw_it = lambda im: cv2.aruco.drawDetectedMarkers(im, corners, ids, (0, 255, 255))
+        else:
+            pts, ids, _, marker_ids = self.detector.detectBoard(img)
+            seen = (0 if marker_ids is None else len(marker_ids), 0 if ids is None else len(ids))
+            enough = ids is not None and len(ids) >= 6
+            obj = self.board.getChessboardCorners()[ids.ravel()] if enough else None
+            draw_it = lambda im: cv2.aruco.drawDetectedCornersCharuco(im, pts, ids, (0, 255, 255))
+        if not enough:
             return None, seen, None
-        ok, rvec, tvec = cv2.solvePnP(self.board.getChessboardCorners()[ids.ravel()], corners, K, None,
-                                      flags=cv2.SOLVEPNP_IPPE)
+        ok, rvec, tvec = cv2.solvePnP(obj, pts, K, None, flags=cv2.SOLVEPNP_IPPE)
         if not ok:
             return None, seen, None
-        return self.base @ np.linalg.inv(pose(cv2.Rodrigues(rvec)[0], tvec.ravel())), seen, (corners, ids)
+        return self.base @ np.linalg.inv(pose(cv2.Rodrigues(rvec)[0], tvec.ravel())), seen, draw_it
 
 
 class Camera(threading.Thread):
@@ -197,8 +224,11 @@ class Camera(threading.Thread):
 
     def run(self):
         cap = cv2.VideoCapture(self.node, cv2.CAP_V4L2)
+        if not self.guide:  # USB cameras send MJPEG; the RealSense RGB stream is raw only
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, W)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, H)
+        cap.set(cv2.CAP_PROP_FPS, 15)  # several cameras behind one USB 2 hub tear frames at 30 fps
         while True:
             ok, img = cap.read()
             if not ok:
@@ -214,7 +244,7 @@ class Camera(threading.Thread):
                 else:
                     goal = target(self.settings['height'])
                     T = self.smooth(T)
-                    cv2.aruco.drawDetectedCornersCharuco(img, *det, (0, 255, 255))
+                    det(img)
                     draw(img, T, self.K, goal)
                     state.update(board=True, **advice(T, goal))
             self.state = state
@@ -279,9 +309,10 @@ setInterval(tick,700);tick();</script></body></html>"""
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--board-x', type=float, default=0.3175)
-    p.add_argument('--board-y', type=float, default=0.1225)
-    p.add_argument('--board-yaw', type=float, default=-90.)
+    p.add_argument('--centre-x', type=float, default=0.23, help='board pattern centre, metres forward of the base')
+    p.add_argument('--centre-y', type=float, default=0., help='metres to the robot\'s left')
+    p.add_argument('--yaw', type=float, default=-90., help='board x axis (top edge) from the robot x, degrees')
+    p.add_argument('--grid', help='plain marker sheet instead of the ChArUco board: cols,rows,marker_mm,gap_x_mm,gap_y_mm')
     p.add_argument('--height', type=float, help='target camera height in metres, if 0.616 is out of reach')
     p.add_argument('--f', type=float, default=615., help='focal length of the live cameras in pixels at 640x480')
     p.add_argument('--reference', default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -289,7 +320,8 @@ def main():
     p.add_argument('--port', type=int, default=8091)
     a = p.parse_args()
     K = np.array([[a.f, 0, W / 2], [0, a.f, H / 2], [0, 0, 1.]])
-    settings, board = {'height': a.height}, Board(a.board_x, a.board_y, a.board_yaw)
+    settings, board = {'height': a.height}, Board(a.centre_x, a.centre_y, a.yaw, a.grid and [
+        int(v) if i < 2 else float(v) / 1000 for i, v in enumerate(a.grid.split(','))])
     cams = [Camera(node, label, guide, board, K, settings) for node, label, guide in cameras()]
     for c in cams:
         c.start()
