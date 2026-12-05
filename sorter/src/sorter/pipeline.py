@@ -48,6 +48,7 @@ TILT = np.radians(15)        # the last station view tilts the tool this much to
 THIN = 0.018                 # m: parts lower than this (plates) skip the station (they slip out of the jaws there)
 BASE_CLEAR = 0.08            # m around the robot base axis where no brick can lie (the base housing)
 VLA_TRIES = 1                # learned grasps per brick and sorting attempt; after that the scripted grasp takes over
+VLA_FALLBACK = True          # False: every grasp attempt is the learned one, no scripted release (the VLA alone)
 VLA_RADIUS = 0.06            # m: a learned skill that moves the gripper farther than this from its target is stopped
 LOSSES = 2                   # losses of one brick before the sorter gives it up for this round
 CHECK_EVERY = 8              # control ticks at 30 Hz between grasp checks (about 250 ms)
@@ -226,7 +227,10 @@ def grasp_height(node):
 
 
 def tall_side(node):
-    """+1 or -1: which way along the jaw pads (the node's yaw axis) the measured top is higher (0 if flat)."""
+    """+1 or -1: which way along the jaw pads (the node's yaw axis) the measured top is higher (0 if flat). A node
+    built from the true pose (src/sorter/demos.py) says so itself ('tall')."""
+    if 'tall' in node:
+        return node['tall']
     pts = node.get('points')
     if pts is None or len(pts) < 40:
         return 0
@@ -599,7 +603,7 @@ class Sorter:
         """Scripted top grasp from the hover pose (the slot a learned grasp policy takes over). approach=False starts
         from wherever the arm is (demonstration recording)."""
         p = node['pos_3d']
-        if 'grasp' in self.skills and self.vla_tries < VLA_TRIES:  # learned grasp from its demonstrations' start pose
+        if 'grasp' in self.skills and (self.vla_tries < VLA_TRIES or not VLA_FALLBACK):  # learned grasp, its demos' start pose
             self.vla_tries += 1
             self.demo_start(node)
 
@@ -827,7 +831,7 @@ class Sorter:
             ok = skill.run(self, lambda: self.e.q[5] > self.grasp_open - .1 and self.e.xyz[2] > CARRY_HEIGHT - .02, 120,
                            guard=lambda: 'left the box' if np.linalg.norm(self.e.xyz[:2] - xy) > VLA_RADIUS else None)
             self.events.append(('vla release', 'ok' if ok else f'failed ({skill.stopped})'))
-            if not ok:  # scripted: open where the arm is if that is still over the box, else back over the drop point
+            if not ok and VLA_FALLBACK:  # scripted: open where the arm is if still over the box, else over the drop point
                 self.events.append(('fallback', 'scripted release'))
                 if np.linalg.norm(self.e.xyz[:2] - xy) > .03:
                     self.arm.follow_line([*xy, CARRY_HEIGHT], None, self.closed, vertical_weight=.008)
@@ -1124,7 +1128,10 @@ def top_profile(node, yaw):
 
 
 def profiled(node):
-    """A slope or a curved brick: its top rises by more than 12 mm along one of its axes (box bricks: studs only)."""
+    """A slope or a curved brick: its top rises by more than 12 mm along one of its axes (box bricks: studs only).
+    A node built from the true pose (src/sorter/demos.py) says so itself ('profiled')."""
+    if 'profiled' in node:
+        return node['profiled']
     return max(top_profile(node, node['yaw']), top_profile(node, node['yaw'] + np.pi / 2)) > .012
 
 

@@ -33,7 +33,7 @@ image = (modal.Image.debian_slim(python_version='3.12')
 @app.function(image=image, cpu=4.0, memory=6144, volumes={'/vol': volume}, timeout=3 * 3600, max_containers=12, retries=1)
 def scene(seed: int, models: str, bricks: int, disturb: str, station: bool, variant: str, policy: str, video: bool,
           extra_marks: float = 0., tag: str = '', offcentre: bool = False, near_boxes: int = 0, in_box: int = 0,
-          capture: bool = False):
+          capture: bool = False, vla_only: bool = False):
     """One scene; returns (result, latency samples per model, video bytes or None). capture: every station crop
     goes to /vol/evals/<tag>/crops/<truth>/ (for src/sorter/refit.py)."""
     import os
@@ -41,6 +41,8 @@ def scene(seed: int, models: str, bricks: int, disturb: str, station: bool, vari
     sys.path.insert(0, '/root/lab')
     from src.sorter.run import load_skills, run_scene
     from src.vision.train import Inspector
+    import src.sorter.pipeline as pipeline
+    pipeline.VLA_FALLBACK = not vla_only  # vla_only: no scripted grasp after a failed learned one
     insp = Inspector(Path(f'/vol/runs/{models}'), 'CPU')
     skills = load_skills(variant, '/vol/runs/policies', 'cpu', policy)
     path = Path(f'/tmp/seed{seed}.mp4') if video else None
@@ -62,7 +64,7 @@ def scene(seed: int, models: str, bricks: int, disturb: str, station: bool, vari
 def main(models: str = 'vision_v5', out: str = 'runs/sorter', scenes: int = 10, first_seed: int = 93000, bricks: int = 4,
          disturb: str = '', station: bool = True, variant: str = 'scripted', policy: str = 'grasp_release_smolvla',
          extra_marks: float = 0., video: bool = True, offcentre: bool = False, near_boxes: int = 0, in_box: int = 0,
-         videos: int = 1, capture: bool = False):
+         videos: int = 1, capture: bool = False, vla_only: bool = False):
     sys.path.insert(0, str(LAB))
     from src.sorter.run import summarize
     out_dir = LAB / out
@@ -70,7 +72,7 @@ def main(models: str = 'vision_v5', out: str = 'runs/sorter', scenes: int = 10, 
     seeds = list(range(first_seed, first_seed + scenes))
     tag = Path(out).name
     jobs = [(s, models, bricks, disturb, station, variant, policy, video and k < videos, extra_marks, tag, offcentre, near_boxes, in_box,
-             capture) for k, s in enumerate(seeds)]
+             capture, vla_only) for k, s in enumerate(seeds)]
     results, ms = [], {}
     for got in scene.starmap(jobs, order_outputs=False, return_exceptions=True):
         if isinstance(got, BaseException):  # one failed scene (e.g. its container was preempted twice): go on

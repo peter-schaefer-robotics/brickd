@@ -157,3 +157,11 @@ def test_profiled_grasp_goes_low_and_towards_the_tall_end():
         assert pipeline.tall_side(node) == -1                          # the tall end lies towards -x
     finally:
         pipeline.PROFILED_GRASP = saved
+
+
+def test_true_pose_node_says_its_shape():
+    from src.sorter import pipeline
+    node = {'pos_3d': np.array([.2, 0., .0144]), 'size_3d': np.array([.0318, .0318, .0288]), 'top_z': .0288, 'yaw': 0.,
+            'profiled': True, 'tall': -1}   # as src/sorter/demos.py builds it for a slope (no depth points)
+    assert pipeline.profiled(node) and pipeline.tall_side(node) == -1
+    assert np.isclose(pipeline.grasp_height(node), .007)
