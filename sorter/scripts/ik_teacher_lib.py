@@ -37,7 +37,7 @@ BRICK_TOP_M = 0.024           # Duplo with studs (19.2 + 4.5 mm)
 # OpenCV HSV (H 0..179): hue ranges and the least saturation/value per colour, checked on the top stills and the
 # recorded top and hand frames (grey table, white arm; the plates are far larger than any brick).
 COLOURS = {'red': ([(0, 7), (172, 179)], 110, 60), 'orange': ([(8, 21)], 130, 90),
-           'green': ([(42, 88)], 90, 40), 'blue': ([(99, 126)], 130, 50)}
+           'green': ([(42, 88)], 90, 40), 'blue': ([(90, 126)], 130, 50)}  # blue: hue 95 under the evening light (plate-touching blobs are dropped)
 
 
 def prompt_for(name):

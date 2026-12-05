@@ -89,6 +89,11 @@ SIM_CLOSE_Z = 2.0      # cm: close fully only this low (the simulation grips at 
 #                        jaws would come down on the brick)
 SIM_HORIZON = 20       # actions per chunk in the simulation (its PolicyRunner: n_action_steps 20)
 GRIP_HOLDING = 6.0     # measured gripper (m100) above this after the lift: a brick is in the jaws (2x2 ~17, 1x2 ~9.5)
+# Sorting (--sort): carry the brick to a plate and release it there with the policy's own release skill
+SIM_RELEASE_PROMPT = 'release the brick into the box'   # the simulation's release prompt
+SIM_CARRY, REAL_CARRY = 0.14, 0.10   # m: the simulation releases from its carry height (CARRY_HEIGHT 0.14)
+PLATE_BIN = {'pink': 'pink', 'cyan': 'blue', 'green': 'green'}   # plate colour -> the recordings' bin name
+BIN_OF_BRICK = {'green': 'green', 'blue': 'cyan'}                # brick colour -> plate (others: pink)
 
 
 def sim_zero(lo, hi):
@@ -331,6 +336,10 @@ def main():
     p.add_argument('--no-survey', action='store_true',
                    help='look for the brick from the rest pose (its lying gripper hides some table) instead of the survey pose')
     p.add_argument('--trials', type=int, default=10, help='IK mode: stop after this many trials (Ctrl+C any time)')
+    p.add_argument('--sort', action='store_true',
+                   help='after a grasp carry the brick to a plate and release it there with the policy (end to end)')
+    p.add_argument('--bin', default='colour', choices=('colour', 'pink', 'cyan', 'green'),
+                   help='--sort: the plate (colour: green -> green, blue -> cyan, others -> pink)')
     p.add_argument('--no-settle', action='store_true',
                    help='do not hold the arm still while the jaws close (the policy lifts while closing: bricks slipped)')
     p.add_argument('--no-centre', action='store_true',
@@ -413,8 +422,30 @@ def main():
     settle_thr = SIM_CLOSE if pol.sim else 20.0  # the jaws start closing (real data: open ~26-34, closed ~1)
     settle_z = SIM_CLOSE_Z if pol.sim else 3.0   # cm: only this low, never in the air
 
+    def plates_in(top_rgb):
+        """The plates (the IK teacher's colour test) as table polygons: [{colour, xy (centre), poly}]."""
+        try:
+            import ik_teacher_lib as itl  # on the path once the fitted map is loaded (~/ik_teacher)
+        except ImportError:
+            return []
+        out = []
+        for pl in itl.find_plates(cv2.cvtColor(top_rgb, cv2.COLOR_RGB2BGR))[0]:
+            pts = pl['hull'].reshape(-1, 2).astype(np.float64)
+            if hasattr(view, 'map'):
+                poly = view.map.xy(pts)
+            else:
+                q = cv2.perspectiveTransform(pts.reshape(-1, 1, 2), view.H_td).reshape(-1, 2)
+                poly = np.array([view.to_xy(u, v) for u, v in q])
+            out.append(dict(colour=pl['colour'], xy=poly.mean(0), poly=poly.astype(np.float32)))
+        return out
+
+    def in_plate(xy, plates_, margin=0.02):
+        return any(cv2.pointPolygonTest(pl['poly'].reshape(-1, 1, 2), (float(xy[0]), float(xy[1])), True) > -margin
+                   for pl in plates_)
+
     def wait_for_brick():
-        """One brick lying still: found twice 1 s apart within 5 mm (a hand that still places it moves)."""
+        """One brick lying still outside the plates: found twice 1 s apart within 5 mm (a hand that still places it
+        moves). Returns the bricks, the picture, the table view and the plates."""
         last, since, said = None, None, False
         while True:
             top_ = cams.grab()[0]
@@ -425,11 +456,13 @@ def main():
                     print(f'  {ex} (try --map refit)', flush=True)
                     said = True
                 found, td_ = [], None
+            plates_ = plates_in(top_) if found else []
+            found = [b_ for b_ in found if not in_plate(b_['xy'], plates_)]
             if found:
                 xy = found[0]['xy']
                 if last is not None and np.linalg.norm(xy - last) < 0.005:
                     if time.time() - since >= 1.0:
-                        return found, top_, td_
+                        return found, top_, td_, plates_
                 else:
                     last, since = xy, time.time()
             else:
@@ -468,6 +501,68 @@ def main():
         arm.move(lo, 0.4)
         arm.move(hi, 0.6)
 
+    def carry_and_release(brick, plates_):
+        """--sort: carry the held brick to its plate at carry height (up, in to x 22.5 cm, over the plate's centre),
+        then the policy's release skill as in the simulation (prompt; done when the jaws are open and it is back up);
+        if it does not open within 5 s or drifts more than 7 cm off the plate, open there by script."""
+        want = a.bin if a.bin != 'colour' else BIN_OF_BRICK.get(brick['colour'], 'pink')
+        cands = [pl for pl in plates_ if pl['colour'] == want] or plates_
+        if not cands:
+            print('  no plate seen: putting the brick back instead', flush=True)
+            set_down(brick['xy'], None)
+            return 'no plate'
+        plate = min(cands, key=lambda pl: np.linalg.norm(pl['xy'] - brick['xy']))
+        carry = SIM_CARRY if pol.sim else REAL_CARRY
+        for c in (carry, carry - 0.02, carry - 0.04, carry - 0.06):  # far out the stretched arm cannot go as high
+            if solver.solve(np.r_[plate['xy'], c], None, arm.cmd, vertical=0.008)[1]['err_mm'] < 12:
+                carry = c
+                break
+        else:
+            print(f"  the {plate['colour']} plate at {np.round(plate['xy'] * 100, 1)} cm is out of reach: putting the brick back",
+                  flush=True)
+            set_down(brick['xy'], None)
+            return 'plate out of reach'
+        rprompt = SIM_RELEASE_PROMPT if pol.sim else f"put the brick in the {PLATE_BIN.get(plate['colour'], plate['colour'])} bin"
+        q = arm.cmd.copy()
+        here = arm.kin.fk_xyz(q)
+        for pnt in (np.r_[here[:2], carry], np.r_[0.225, here[1], carry], np.r_[plate['xy'], carry]):
+            nq, info = solver.solve(pnt, None, q, vertical=0.008)
+            nq[5] = q[5]  # still closed
+            arm.move(nq, 1.2)
+            q = nq
+        print(f"  over the {plate['colour']} plate at {np.round(plate['xy'] * 100, 1)} cm: release, prompt \"{rprompt}\"", flush=True)
+        if vs:
+            vs.note(phase=f"releasing over the {plate['colour']} plate")
+        t0, how = time.time(), 'script'
+        open_thr = (0.45 - 0.1 - SIM_GRIP[0]) / (SIM_GRIP[1] - SIM_GRIP[0]) * 100 if pol.sim else 25.0
+        while time.time() - t0 < 5.0 and how == 'script':
+            top_, hand_ = cams.grab()
+            acts = pol.chunk(top_, hand_, arm.kin.ticks_to_m100(arm.present()), rprompt)
+            for x in acts[:a.horizon]:
+                tick0 = time.time()
+                safe, _ = arm.kin.filter_safe_ticks(arm.cmd, arm.kin.m100_to_ticks(x), a.max_step_deg)
+                arm.bus.write_goal_positions_ticks(safe)
+                arm.cmd = safe
+                meas = np.asarray(arm.present(), dtype=np.float64)
+                pos = arm.kin.fk_xyz(meas)
+                if np.linalg.norm(pos[:2] - plate['xy']) > 0.07:
+                    break  # drifting off the plate: let go by script
+                if arm.kin.ticks_to_m100(meas)[5] > open_thr and pos[2] > carry - 0.03:
+                    how = 'policy'
+                    break
+                time.sleep(max(0.0, 1.0 / a.hz - (time.time() - tick0)))
+            else:
+                continue
+            break
+        if how == 'script':  # open over the plate's centre
+            nq, _ = solver.solve(np.r_[plate['xy'], carry], None, arm.cmd, vertical=0.008)
+            nq[5] = arm.cmd[5]
+            arm.move(nq, 0.8)
+            nq[5] = arm.ticks(ss.LOAD, ss.GRIP_OPEN)[5]
+            arm.move(nq, 0.5)
+        print(f"  released into the {plate['colour']} plate ({'by the policy' if how == 'policy' else 'by script'})", flush=True)
+        return f"{plate['colour']} plate, {how}"
+
     def hang_up(*_):  # run over ssh and the connection dropped: park as on Ctrl+C (nothing left to print to)
         sys.stdout = sys.stderr = open(os.devnull, 'w')
         raise KeyboardInterrupt
@@ -498,7 +593,7 @@ def main():
             else:
                 print(f'\n[trial {trial}] waiting for one brick lying still in front of the base ({TRAIN_AREA}; '
                       'nothing else colourful there). Ctrl+C ends.', flush=True)
-                bricks, top, td = wait_for_brick()  # the arm is up and turned away (or parked): it hides nothing
+                bricks, top, td, plates = wait_for_brick()  # the arm is up and turned away (or parked): it hides nothing
                 seen = {a.map: bricks[0] if bricks else None}
                 for name, v in views.items():  # where the other maps put it, for the web view
                     if name != a.map:
@@ -689,7 +784,12 @@ def main():
                 w.writerow([datetime.now().isoformat(timespec='seconds'), Path(a.checkpoint).name, prompt, trial, ok == 'y',
                             round(took, 1), chunks, round(float(np.mean(lat)), 2)])
             if not a.teleop:  # no hands needed: put a held brick back where it lay, then look again
-                if got:
+                if got and a.sort:
+                    sorted_ = carry_and_release(b, plates)
+                    with open(a.log.parent / f'{a.log.stem}_sort.csv', 'a', newline='') as f:
+                        csv.writer(f).writerow([datetime.now().isoformat(timespec='seconds'), Path(a.checkpoint).name,
+                                                trial, f"{b['colour']} {b['shape']}", sorted_])
+                elif got:
                     set_down(b['xy'], z_close)
                 arm.move(arm.ticks(ss.LOAD, g0), 1.5)
                 arm.move(arm.ticks(SURVEY, g0) if survey else arm.ticks(ss.LOAD, g0), 1.8)
