@@ -1,0 +1,109 @@
+"""Unit checks of the sorter's decision rule, site settings, calibration maths and refit split (no simulation)."""
+import copy
+
+import cv2
+import numpy as np
+import pytest
+
+from src.sorter import anomaly
+from src.sorter import calibrate as cal
+
+NAMES = ['circle', 'cross', 'good', 'mark']
+
+
+def view(cls, conf, score, camera='inspect'):
+    probs = np.full(len(NAMES), (1 - conf) / (len(NAMES) - 1))
+    probs[NAMES.index(cls)] = conf
+    return cls, conf, score, probs, None, camera
+
+
+@pytest.mark.parametrize('views, expected', [
+    ([view('good', .99, .55), view('good', 1., .52), view('good', .95, .45)], 'good'),     # PatchCore unsure, classifier sure
+    ([view('good', .99, .3), view('good', .9, .2)], 'good'),                                # PatchCore clean
+    ([view('cross', .99, .7), view('good', .9, .4)], 'cross'),                              # classifier sure of a defect
+    ([view('good', .97, .85), view('good', .99, .5)], 'unsure'),                            # the two disagree
+    ([view('mark', .7, .65), view('good', .99, .5)], 'mark'),                               # both lean to a defect
+    ([view('good', .99, .3, 'wrist')], None),                                               # no station view: classifier rule
+])
+def test_vote(views, expected):
+    decision, signal = anomaly.vote(views, NAMES)
+    assert decision == expected
+    if decision is not None:
+        assert set(signal) == {'label', 'score', 'region', 'mark'} and signal['label'] == decision
+
+
+def test_vote_unsure_names_no_mark():
+    _, signal = anomaly.vote([view('good', .97, .85)], NAMES)
+    assert signal['mark'] is None
+
+
+def test_board_origin_is_image_top_left():
+    """The sheet marks the origin at the image's top-left corner, x right, y down: OpenCV's board frame."""
+    img = cal.board_image(px_per_m=4000, margin_m=0)  # 4 px per mm
+    corners, ids, _, _ = cv2.aruco.CharucoDetector(cal.board()).detectBoard(img)
+    obj = cal.board().getChessboardCorners()
+    pix = np.asarray(corners).reshape(-1, 2) / 4 / 1000
+    assert np.allclose(pix, obj[ids.ravel(), :2], atol=0.0005)
+
+
+def test_config_pose_round_trip():
+    cam = {'pos': [0.5373, -0.21, 0.6162], 'xyaxes': [0.2313, 0.9725, 0.0282, -0.8763, 0.1957, 0.4403], 'fovy': 43.4}
+    T = cal.from_config(cam)
+    back = cal.from_config(cal.to_config(T, 43.4))
+    assert cal.pose_error(T, back)[0] < 1e-4 and cal.pose_error(T, back)[1] < 0.01
+    assert np.allclose(T[:3, :3] @ T[:3, :3].T, np.eye(3), atol=1e-6)
+
+
+def test_board_frame_lies_flat():
+    T = cal.base_from_board(0.1, 0.2, 30)
+    assert np.allclose(T[:3, 2], [0, 0, -1]) and np.isclose(np.linalg.det(T[:3, :3]), 1)
+    assert np.allclose(T[:3, 0], [np.cos(np.radians(30)), np.sin(np.radians(30)), 0])
+
+
+def test_site_apply(tmp_path):
+    from src.sorter import pipeline, site
+    saved = (copy.deepcopy(pipeline.HUES), copy.deepcopy(pipeline.BIN_FOR), pipeline.HUE_TOL,
+             anomaly.PC_SURE, anomaly.PC_HIGH, anomaly.PC_LOW)
+    try:
+        site.apply(site.SITE)
+        assert pipeline.BIN_FOR == {'good': 'bin_good', 'circle': 'bin_structural'}
+        assert pipeline.HUES['bin_reject'] == 275 and pipeline.HUE_TOL == 12
+        bad = tmp_path / 'bad.yaml'
+        bad.write_text('thresholds: {patchcore: {sure: 0.8, high: 0.45, low: 0.4}}\n')
+        with pytest.raises(ValueError):
+            site.apply(bad)
+    finally:
+        pipeline.HUES.clear(), pipeline.HUES.update(saved[0])
+        pipeline.BIN_FOR.clear(), pipeline.BIN_FOR.update(saved[1])
+        pipeline.HUE_TOL, anomaly.PC_SURE, anomaly.PC_HIGH, anomaly.PC_LOW = saved[2:]
+
+
+def test_refit_split_keeps_bricks_together(tmp_path):
+    from src.sorter import refit
+    for k in range(10):
+        for v in range(4):
+            (tmp_path / 'good').mkdir(exist_ok=True)
+            (tmp_path / 'good' / f'seed1_brick_{k}_{v}.jpg').write_bytes(b'')
+    (tmp_path / 'hidden').mkdir()
+    (tmp_path / 'hidden' / 'seed1_brick_9_0.jpg').write_bytes(b'')
+    (tmp_path / 'cross').mkdir()
+    (tmp_path / 'cross' / 'seed2_brick_0_0.jpg').write_bytes(b'')
+    fit, val, marked = refit.split(tmp_path)
+    assert {refit.brick_of(p) for p in fit}.isdisjoint({refit.brick_of(p) for p in val})
+    assert len(fit) + len(val) == 40 and len(val) == 8
+    assert [p.parent.name for p in marked] == ['cross']
+
+
+def test_site_sure_auto_reads_refit(tmp_path):
+    import json
+    from src.sorter import site
+    saved = (anomaly.PC_SURE, anomaly.PC_HIGH, anomaly.PC_LOW)
+    try:
+        (tmp_path / 'm/patchcore').mkdir(parents=True)
+        (tmp_path / 'm/patchcore/refit.json').write_text(json.dumps({'suggested_sure': 0.7}))
+        cfg = tmp_path / 'site.yaml'
+        cfg.write_text(f"models: {tmp_path / 'm'}\nthresholds: {{patchcore: {{sure: auto, high: 0.6, low: 0.4}}}}\n")
+        site.apply(cfg)
+        assert anomaly.PC_SURE == 0.7
+    finally:
+        anomaly.PC_SURE, anomaly.PC_HIGH, anomaly.PC_LOW = saved

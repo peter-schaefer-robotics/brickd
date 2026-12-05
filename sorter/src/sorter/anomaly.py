@@ -3,14 +3,17 @@
 The challenge rubric scores defect detection with Anomalib and asks for a structured defect signal that the rest of
 the workflow consumes: {label, score, region}. Here:
 
-- Stage 1, PatchCore (Anomalib, exported to OpenVINO) scores every view of the brick. Its scores are normalized so
-  the threshold fitted on validation crops sits at 0.5. A view above PC_HIGH is anomalous, below PC_LOW clean, and in
-  between it is unsure.
-- Stage 2, the classifier names the mark on the anomalous views (a circle goes to the blue box, any other defect to
-  the red one).
-- The brick: an anomalous view makes it defective, unless the classifier calls every anomalous view good with
-  >= CLS_SURE (the two disagree: unsure). Every view clean, and no view the classifier calls a defect with >= STRONG:
-  good. Anything else is unsure; the sorter then looks again and, still unsure, rejects the brick.
+- Stage 1, PatchCore (Anomalib, exported to OpenVINO) scores every station view of the brick (the camera it was
+  fitted on; refitted on the real setup on that camera's views of plain bricks, src/sorter/refit.py). Its scores are
+  normalized so the threshold chosen on validation crops sits at 0.5: at or above PC_SURE a view is surely
+  anomalous, at or below PC_LOW clean, in between PatchCore is unsure.
+- Stage 2, the classifier names the mark (a circle goes to the blue box, any other defect to the red one) and breaks
+  the ties in PatchCore's unsure band.
+- The brick: a surely anomalous view, or a view the classifier calls a defect with >= STRONG, makes it defective
+  (unless the classifier calls every surely anomalous view good with >= CLS_SURE: the two disagree, unsure). Every
+  station view clean: good. PatchCore unsure: good when the classifier calls every view good (mean >= CLS_GOOD),
+  defective when a view above PC_HIGH is called a defect too, and else unsure; the sorter then looks again and,
+  still unsure, rejects the brick.
 - The signal: label (good / a defect class / unsure), score (the highest view score), region (the anomalous area's
   box in the image of that view) and mark (stage 2's class).
 
@@ -20,9 +23,10 @@ arm's pose and the grasp (the jaws close across the brick's short side, the tool
 """
 import numpy as np
 
-PC_HIGH, PC_LOW = 0.6, 0.4   # PatchCore score (normalized, threshold 0.5): anomalous above, clean below
-CLS_SURE = 0.9               # stage 2 calling every anomalous view good this surely: the two disagree
-STRONG = 0.9                 # stage 2 calling a view a defect this surely, with PatchCore clean: unsure
+PC_SURE, PC_HIGH, PC_LOW = 0.8, 0.6, 0.4   # PatchCore score (normalized, threshold 0.5): surely anomalous, leaning, clean
+CLS_SURE = 0.9               # stage 2 calling every surely anomalous view good this surely: the two disagree
+STRONG = 0.9                 # stage 2 calling a view a defect this surely: defective whatever PatchCore says
+CLS_GOOD = 0.85              # mean good probability of stage 2 over all views that settles PatchCore's unsure band
 CIRCLE_MIN = 0.65            # mean circle probability over the anomalous views for the blue box
 FACES = ('top', 'bottom', '+x', '-x', '+y', '-y')
 
@@ -35,26 +39,34 @@ def station_view(v):
 def vote(views, names):
     """(decision, signal) over judged views [(class, confidence, PatchCore score, class probabilities, region,
     camera)]; None entries are views that did not see the brick. PatchCore judges the station views, the camera it
-    was fitted on; a wrist view counts as anomalous only when the classifier calls it a defect with >= STRONG.
-    Without any station view: (None, None), and the sorter keeps its classifier rule."""
+    was fitted on; the classifier judges all views. Without any station view: (None, None), and the sorter keeps its
+    classifier rule."""
     seen = [v for v in views if v is not None]
     station = [v for v in seen if station_view(v)]
     if not station:
         return None, None
     good = names.index('good')
     best = max(station, key=lambda v: v[2])
-    anomalous = [v for v in station if v[2] >= PC_HIGH] + [v for v in seen if not station_view(v) and v[0] != 'good' and v[1] >= STRONG]
-    mark = None
-    if anomalous:
-        probs = np.mean([v[3] for v in anomalous], axis=0)
+
+    def mark_of(vs):
+        probs = np.mean([v[3] for v in vs], axis=0)
         probs[good] = -1
         order = [names[i] for i in np.argsort(-probs)]
-        mark = order[0] if order[0] != 'circle' or probs.max() >= CIRCLE_MIN else order[1]
-        decision = 'unsure' if all(v[3][good] >= CLS_SURE for v in anomalous) else mark
-    elif all(v[2] <= PC_LOW for v in station) and not any(v[0] != 'good' and v[1] >= STRONG for v in seen):
+        return order[0] if order[0] != 'circle' or probs.max() >= CIRCLE_MIN else order[1]
+    sure = [v for v in station if v[2] >= PC_SURE] + [v for v in seen if v[0] != 'good' and v[1] >= STRONG]
+    mark = None
+    if sure:
+        disagree = all(v[3][good] >= CLS_SURE for v in sure)  # stage 2 names no mark where PatchCore is sure
+        mark = None if disagree else mark_of(sure)
+        decision = 'unsure' if disagree else mark
+    elif all(v[2] <= PC_LOW for v in station):
         decision = 'good'
+    elif all(v[0] == 'good' for v in seen) and np.mean([v[3][good] for v in seen]) >= CLS_GOOD:
+        decision = 'good'  # PatchCore unsure, the classifier sure it is plain
     else:
-        decision = 'unsure'
+        leaning = [v for v in station if v[2] >= PC_HIGH and v[0] != 'good']
+        mark = mark_of(leaning) if leaning else None
+        decision = mark or 'unsure'  # both lean to a defect, or nothing settles it
     region = best[4] if len(best) > 4 and best[2] > PC_LOW else None
     return decision, {'label': decision, 'score': round(float(best[2]), 3), 'region': region, 'mark': mark}
 

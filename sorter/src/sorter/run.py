@@ -165,11 +165,13 @@ def load_skills(variant, root, device='auto', policy='grasp_release_smolvla'):
     return {'grasp': grasp, 'release': release}
 
 
-def view_hook(env, cover, judged):
+def view_hook(env, cover, judged, sorter=None, capture=None, prefix=''):
     """Per judged view, for the true brick nearest the point the sorter looked at: the coverage oracle, and the
-    view's ground truth next to the classifier's verdict (good, the visible mark's class, or hidden: a mark that is
-    not visible in this view). For the station these are bricks really held in the jaws, a check on the training
-    data's kinematically posed ones."""
+    view's ground truth next to the classifier's verdict and PatchCore's score (good, the visible mark's class, or
+    hidden: a mark that is not visible in this view). For the station these are bricks really held in the jaws, a
+    check on the training data's kinematically posed ones. capture: a folder that gets every station crop as the
+    models saw it, under its ground truth (capture/<truth>/<prefix>_<brick>_<n>.jpg), for a refit of PatchCore on
+    the sorter's own views (src/sorter/refit.py)."""
     def hook(camera, point, view):
         brick = min(env.rnd.bricks, key=lambda b: np.linalg.norm(env.brick_position(b.name) - np.asarray(point)))
         if np.linalg.norm(env.brick_position(brick.name) - np.asarray(point)) >= .05:
@@ -178,8 +180,14 @@ def view_hook(env, cover, judged):
         seg = env.camera(camera, noise=False)[2]
         marks = int(geom_mask(env, seg, lambda n: n.startswith(brick.name + '_mark')).sum())
         truth = 'good' if not brick.defective else mark_kind(env, brick) if marks >= MIN_MARK_PX else 'hidden'
-        judged.append(dict(camera=camera, brick=brick.name, pose=brick.pose, truth=truth,
-                           said=view[0] if view else None, conf=round(view[1], 3) if view else None))
+        judged.append(dict(camera=camera, brick=brick.name, kind=brick.kind, pose=brick.pose, truth=truth,
+                           said=view[0] if view else None, conf=round(view[1], 3) if view else None,
+                           score=round(float(view[2]), 3) if view and len(view) > 2 else None))
+        if capture and camera == 'inspect' and view is not None and sorter is not None and sorter.last_crop_img is not None:
+            folder = Path(capture) / truth
+            folder.mkdir(parents=True, exist_ok=True)
+            n = sum(1 for j in judged if j['brick'] == brick.name and j['camera'] == camera)
+            cv2.imwrite(str(folder / f'{prefix}_{brick.name}_{n}.jpg'), sorter.last_crop_img[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 95])
     return hook
 
 
@@ -204,6 +212,25 @@ def view_table(views):
     return table
 
 
+def decision_stats(results):
+    """The overhead pre-sort in shadow mode against the truth, and the station PatchCore scores per view by truth."""
+    calls = []
+    for r in results:
+        expected = {b['brick']: b['expected'] for b in r['bricks']}
+        for entry in r['log']:
+            if entry.get('triage_seen') and entry['brick'] in expected:
+                calls.append(BIN_FOR.get(entry['triage_seen'], 'bin_reject') == expected[entry['brick']])
+    views = [v for r in results for v in r['views'] if v['camera'] == 'inspect' and v.get('score') is not None]
+
+    def spread(rows):
+        s = np.array([v['score'] for v in rows])
+        return {'n': len(s), 'median': round(float(np.median(s)), 3), **{f'above_{t}': round(float(np.mean(s > t)), 3) for t in (.4, .6, .8)}} if len(s) else {'n': 0}
+    return {'triage_shadow': {'calls': len(calls), 'right': int(sum(calls))},
+            'station_patchcore': {'plain': spread([v for v in views if v['truth'] == 'good']),
+                                  'mark_visible': spread([v for v in views if v['truth'] not in ('good', 'hidden')]),
+                                  'mark_hidden': spread([v for v in views if v['truth'] == 'hidden'])}}
+
+
 def summarize(results, ms, out):
     """Write results.json and summary.json (after every scene, so a crash keeps what was done)."""
     bricks = [b for r in results for b in r['bricks']]
@@ -225,6 +252,8 @@ def summarize(results, ms, out):
                                             'into_green': sum(b['ended'] == 'bin_good' for b in defective if b['mark_face'] == f)}
                                         for f in FACES},
                'good_rejected': sum(b['expected'] == 'bin_good' and b['ended'] in ('bin_reject', 'bin_structural') for b in bricks),
+               'defects_into_green': sum(b['ended'] == 'bin_good' for b in defective),
+               **decision_stats(results),
                'wrong_box_flagged': sum(b['ended'] not in (b['expected'], 'table') and b.get('flagged', False) for b in bricks),
                'flags': sum(len(r.get('flags', [])) for r in results),
                'flags_without_wrong_brick': sum(1 for r in results for f in r.get('flags', [])
@@ -247,11 +276,12 @@ def summarize(results, ms, out):
 
 
 def run_scene(seed, insp, skills, bricks=4, profile='nominal', disturb_kinds=None, station=True, video=None, log=print,
-              extra_marks=0., offcentre=False, near_boxes=0, in_box=0):
+              extra_marks=0., offcentre=False, near_boxes=0, in_box=0, camera_poses=None, capture=None):
     """One scene: sort it, then score every brick. video: path of an MP4 to record (overhead, wrist, station).
     extra_marks: chance that an unmarked box brick gets a mark too (defect-heavy scenes for per-face recall);
     offcentre: marks shrunk and shifted on their face; near_boxes / in_box: bricks against a receptacle's wall /
-    inside one from the start."""
+    inside one from the start; camera_poses: name -> base_from_optical the sorter believes instead of the scene's
+    (from a ChArUco calibration, src/sorter/calibrate.py); capture: a folder for the station crops (view_hook)."""
     LabScene.extra_marks, LabScene.offcentre, LabScene.near_boxes, LabScene.in_box = extra_marks, offcentre, near_boxes, in_box
     env = make_env(profile)
     try:
@@ -259,9 +289,10 @@ def run_scene(seed, insp, skills, bricks=4, profile='nominal', disturb_kinds=Non
         paint_special_box(env)
         spawn = {b.name: mark_direction(env, b) for b in env.rnd.bricks}
         sorter = Sorter(env, insp, log=log, skills=skills, station=station)
+        sorter.camera_poses = dict(camera_poses or {})
         sorter.arm.obs = env.observe()
         cover, judged = {}, []
-        sorter.on_view = view_hook(env, cover, judged)
+        sorter.on_view = view_hook(env, cover, judged, sorter, capture, f'seed{seed}')
         sorter.identify = lambda p: min(env.rnd.bricks, key=lambda b: np.linalg.norm(env.brick_position(b.name)[:2] - p[:2])).name
         sorter.diagnose = lambda: loss_truth(env, sorter)
         recorder = Video(env, video, sorter) if video else None
@@ -310,17 +341,20 @@ def main():
     p.add_argument('--offcentre', action='store_true', help='marks shrunk and shifted anywhere on their face')
     p.add_argument('--near-boxes', type=int, default=0, help='bricks per scene against a receptacle wall')
     p.add_argument('--in-box', type=int, default=0, help='bricks per scene inside a receptacle from the start')
+    p.add_argument('--site-cameras', help='camera poses from a ChArUco calibration (configs/site_cameras.yaml)')
     a = p.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     insp = Inspector(Path(a.models), 'CPU')
     skills = load_skills(a.variant, a.policies, a.policy_device, a.policy)
+    from src.sorter.calibrate import site_poses
+    poses = site_poses(a.site_cameras) if a.site_cameras else {}
     results = []
     for k, seed in enumerate(range(a.first_seed, a.first_seed + a.scenes)):
         results.append(run_scene(seed, insp, skills, a.bricks, a.profile, a.disturb.split(',') if a.disturb else None,
                                  not a.no_station, out / f'seed{seed}.mp4' if k < a.video else None,
                                  log=lambda *m: print(*m, flush=True), extra_marks=a.extra_marks, offcentre=a.offcentre,
-                                 near_boxes=a.near_boxes, in_box=a.in_box))
+                                 near_boxes=a.near_boxes, in_box=a.in_box, camera_poses=poses))
         summarize(results, insp.ms, out)
     print(json.dumps(summarize(results, insp.ms, out), indent=1))
 

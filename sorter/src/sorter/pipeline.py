@@ -65,6 +65,7 @@ LOW_BOX = 0.035              # m: receptacles with a lower rim (trays, 25 mm) ca
 PICK_OUTS = 2                # bricks picked back out of a box per scene, at most
 BIN_FOR = {'good': 'bin_good', 'circle': 'bin_structural'}   # every other defect goes to bin_reject
 HUES = {'bin_good': 125, 'bin_reject': 0, 'bin_structural': 220}   # receptacle colours (degrees)
+HUE_TOL = 30                 # degrees around a receptacle's hue that count as its colour (on the real setup: configs/site.yaml)
 
 
 class Lost(Exception):
@@ -224,6 +225,7 @@ class Sorter:
         self.face_views = []   # station views with the faces they show (for a face UI): see anomaly.face_record
         self.current = None    # the brick being sorted
         self.last_crop = None  # (x0, y0, side) of the last judged crop
+        self.last_crop_img = None  # and the crop itself, as the models saw it (for a refit: src/sorter/refit.py)
         self.camera_poses = {}  # fixed camera -> base_from_optical the sorter believes (src/sorter/calibrate.py); else the true one
 
     def cam(self, name):
@@ -259,7 +261,7 @@ class Sorter:
             return None
         hsv = cv2.cvtColor(rgb[mask][None].astype(np.uint8), cv2.COLOR_RGB2HSV_FULL)[0].astype(float)
         hue, sat = hsv[:, 0] * 360 / 256, hsv[:, 1]
-        votes = {k: np.mean((np.minimum(abs(hue - h), 360 - abs(hue - h)) < 30) & (sat > 60)) for k, h in HUES.items()}
+        votes = {k: np.mean((np.minimum(abs(hue - h), 360 - abs(hue - h)) < HUE_TOL) & (sat > 60)) for k, h in HUES.items()}
         role = max(votes, key=votes.get)
         return role if votes[role] >= .25 else None
 
@@ -326,7 +328,9 @@ class Sorter:
         floor (the 20th percentile height in there) form blobs, joined across 2 px gaps: at 0.75 px/mm an upside-down
         brick shows only the thin ring of its walls, which broke into pieces. Each blob whose points cover at least
         4 cm² (a 2x2 covers 10, the tube inside an upside-down brick under 2) is a brick, with its footprint and yaw
-        from those points (minimum-area rectangle)."""
+        from those points (minimum-area rectangle). Strips narrower than 12 mm or longer than 9 cm are the box's own
+        wall: from the corner camera the measured outline takes in part of the near wall, whose top looked like a
+        148 x 4 mm brick 25 mm above the floor."""
         h, w = depth.shape
         v, u = np.mgrid[:h, :w]
         pts = unproject(np.ones((h, w), bool), depth, K, T)
@@ -355,8 +359,8 @@ class Sorter:
                     continue
                 p = xyz[mask]
                 (cx, cy), (bw, bh), angle = cv2.minAreaRect(p[:, :2].astype(np.float32))
-                if bw * bh < 4e-4:
-                    continue
+                if bw * bh < 4e-4 or min(bw, bh) < .012 or max(bw, bh) > .09:
+                    continue  # too small, or a strip of the box's own wall: the corner camera sees walls obliquely
                 yaw = np.deg2rad(angle) + (0. if bw >= bh else np.pi / 2)
                 top = float(np.percentile(p[:, 2], 95))
                 ys, xs = np.nonzero(mask)
@@ -368,7 +372,8 @@ class Sorter:
     def judge(self, rgb, box):
         """(class, confidence, PatchCore score, class probabilities, anomalous region) for a crop. The region is
         the box (x0, y0, x1, y1) in image pixels of PatchCore's anomalous pixels, when the score is not clean."""
-        probs, score, mask = self.insp.judge_full(Inspector.crop(rgb, box))
+        crop = self.last_crop_img = Inspector.crop(rgb, box)
+        probs, score, mask = self.insp.judge_full(crop)
         x0, y0, side = self.last_crop = Inspector.crop_box(rgb, box)
         region = anomaly.region_of(mask, x0, y0, side, mask.shape[0]) if mask is not None and score > anomaly.PC_LOW else None
         return self.insp.names[int(np.argmax(probs))], float(np.max(probs)), score, np.asarray(probs, float), region
@@ -736,7 +741,7 @@ class Sorter:
         hsv = cv2.cvtColor(rgb[visible][None].astype(np.uint8), cv2.COLOR_RGB2HSV_FULL)[0].astype(float)
         hue, sat = hsv[:, 0] * 360 / 256, hsv[:, 1]
         # a box still in place fills its outline (bricks lying in it excepted); one moved by 10 cm covers ~40 %
-        return float(np.mean((np.minimum(abs(hue - HUES[role]), 360 - abs(hue - HUES[role])) < 30) & (sat > 60))) >= .6
+        return float(np.mean((np.minimum(abs(hue - HUES[role]), 360 - abs(hue - HUES[role])) < HUE_TOL) & (sat > 60))) >= .6
 
     def drop_point(self, role):
         """A free spot in the receptacle (as the lab teacher drops): of a 3x3 grid 4 cm inside its outline, the cell

@@ -1,0 +1,26 @@
+# Everything that differs between the simulation and the real setup, in one place. Fill in on the real setup; `python -m src.sorter.site --check` prints what the sorter will use. The simulation does not read
+# this file: its values are the defaults in src/sorter/pipeline.py, src/sorter/anomaly.py and src/vision/train.py.
+
+cameras:            # device: OpenCV index, or realsense:<serial> for a D415 (pyrealsense2)
+  top:     {device: 'realsense:', width: 640, height: 480, fps: 30}   # D415 at the corner of the table (real kit pose)
+  wrist:   {device: 2, width: 640, height: 480, fps: 30}              # on the gripper
+  inspect: {device: 1, width: 1280, height: 720, fps: 30}             # 2K webcam under the station, 45 degrees up
+# poses (and intrinsics of cameras without factory ones) come from the ChArUco calibration: configs/site_cameras.yaml
+
+station_roi: null   # [x0, y0, x1, y1] in the inspect image where the held brick shows; null: the whole image
+
+receptacles:        # role -> the colour the sorter looks for (hue in degrees, 0-360) and the classes that go in
+  bin_good:       {hue: 55,  classes: [good]}            # yellow bowl, plain bricks
+  bin_structural: {hue: 25,  classes: [circle]}          # orange bowl, circle marks
+  bin_reject:     {hue: 275, classes: [cross, mark]}     # purple bowl, crosses; anything else (unsure) goes here too
+hue_tolerance: 12   # degrees: yellow and orange lie only 30 degrees apart (the simulation's boxes use 30)
+
+decider: anomalib   # anomalib: PatchCore decides, the classifier names the mark | classifier: the classifier rule
+triage: shadow      # shadow: the overhead pre-sort is only logged | on: clear defects from above skip the station
+models: runs/site_v1          # after the refit on the real setup (src/sorter/refit.py); before it: runs/vision_v6
+
+thresholds:
+  patchcore: {sure: auto, high: 0.6, low: 0.4}          # normalized scores, threshold 0.5; sure: auto = refit.json's
+                                                       # suggested_sure (just above every plain brick), else 0.8
+  classifier: {sure: 0.9, strong: 0.9, good_mean: 0.85, circle_min: 0.65}
+  detector_conf: 0.25

@@ -32,8 +32,10 @@ image = (modal.Image.debian_slim(python_version='3.12')
 
 @app.function(image=image, cpu=4.0, memory=6144, volumes={'/vol': volume}, timeout=3 * 3600, max_containers=12, retries=1)
 def scene(seed: int, models: str, bricks: int, disturb: str, station: bool, variant: str, policy: str, video: bool,
-          extra_marks: float = 0., tag: str = '', offcentre: bool = False, near_boxes: int = 0, in_box: int = 0):
-    """One scene; returns (result, latency samples per model, video bytes or None)."""
+          extra_marks: float = 0., tag: str = '', offcentre: bool = False, near_boxes: int = 0, in_box: int = 0,
+          capture: bool = False):
+    """One scene; returns (result, latency samples per model, video bytes or None). capture: every station crop
+    goes to /vol/evals/<tag>/crops/<truth>/ (for src/sorter/refit.py)."""
     import os
     os.chdir('/root/lab')
     sys.path.insert(0, '/root/lab')
@@ -44,7 +46,7 @@ def scene(seed: int, models: str, bricks: int, disturb: str, station: bool, vari
     path = Path(f'/tmp/seed{seed}.mp4') if video else None
     result = run_scene(seed, insp, skills, bricks, 'nominal', disturb.split(',') if disturb else None, station, path,
                        log=lambda *m: print(*m, flush=True), extra_marks=extra_marks, offcentre=offcentre,
-                       near_boxes=near_boxes, in_box=in_box)
+                       near_boxes=near_boxes, in_box=in_box, capture=f'/vol/evals/{tag}/crops' if capture and tag else None)
     clip = path.read_bytes() if path and path.exists() else None
     if tag:  # kept on the volume too: a dropped laptop connection cancels the scenes still running, not finished ones
         keep = Path(f'/vol/evals/{tag}')
@@ -60,15 +62,15 @@ def scene(seed: int, models: str, bricks: int, disturb: str, station: bool, vari
 def main(models: str = 'vision_v5', out: str = 'runs/sorter', scenes: int = 10, first_seed: int = 93000, bricks: int = 4,
          disturb: str = '', station: bool = True, variant: str = 'scripted', policy: str = 'grasp_release_smolvla',
          extra_marks: float = 0., video: bool = True, offcentre: bool = False, near_boxes: int = 0, in_box: int = 0,
-         videos: int = 1):
+         videos: int = 1, capture: bool = False):
     sys.path.insert(0, str(LAB))
     from src.sorter.run import summarize
     out_dir = LAB / out
     out_dir.mkdir(parents=True, exist_ok=True)
     seeds = list(range(first_seed, first_seed + scenes))
     tag = Path(out).name
-    jobs = [(s, models, bricks, disturb, station, variant, policy, video and k < videos, extra_marks, tag, offcentre, near_boxes, in_box)
-            for k, s in enumerate(seeds)]
+    jobs = [(s, models, bricks, disturb, station, variant, policy, video and k < videos, extra_marks, tag, offcentre, near_boxes, in_box,
+             capture) for k, s in enumerate(seeds)]
     results, ms = [], {}
     for got in scene.starmap(jobs, order_outputs=False, return_exceptions=True):
         if isinstance(got, BaseException):  # one failed scene (e.g. its container was preempted twice): go on
