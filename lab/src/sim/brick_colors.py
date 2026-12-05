@@ -3,7 +3,8 @@ import numpy as np
 
 COLORS = {"red": (0.8, 0.1, 0.1), "green": (0.1, 0.6, 0.2), "blue": (0.1, 0.3, 0.8), "yellow": (0.9, 0.8, 0.1),
           "orange": (0.95, 0.5, 0.1), "white": (0.9, 0.9, 0.9), "black": (0.1, 0.1, 0.1), "purple": (0.5, 0.2, 0.6),
-          "pink": (0.95, 0.5, 0.7), "gray": (0.5, 0.5, 0.5), "brown": (0.45, 0.3, 0.15)}
+          "pink": (0.95, 0.5, 0.7), "gray": (0.5, 0.5, 0.5), "brown": (0.45, 0.3, 0.15),
+          "cyan": (0.1, 0.7, 0.85)}   # cyan added 2026-12-05 (the real rounded brick); far from every training colour
 
 
 def color_name(model, body):

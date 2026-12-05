@@ -6,6 +6,15 @@ Single source of truth for:
 - Wide vs tight camera-pose domain randomization basis
 - Matte off-white 3D-printed arm appearance matching the real kit
 - Background cutout via MuJoCo segmentation (everything outside table/arm/bricks/plates = 0)
+- THE TOP-DOWN CONVENTION (sim and real must match; read docs/TOPDOWN_CONVENTION.md before touching markers/warps):
+    * the canonical top view is the TABLE PLANE z=0 seen straight down (480x480 over TOPDOWN_X/Y_RANGE). Anything
+      above the table leans away from the camera in it (a brick top 13-28 mm, the gripper 10 cm up 8-17 cm). That
+      lean is real and identical in sim (render angled camera -> warp_top_down) and real (`topdown_warp`).
+    * a marker is the TRUE world xy of the brick body centre (`world_to_topdown_pixel(xy)`), never the centroid of
+      the brick's blob in a warped image (the blob centroid sits ~half a lean outward).
+    * a homography fitted between brick blobs and FK grasp points describes a plane ~half a brick ABOVE the table
+      (BLOB_PLANE_Z); turn it into a camera with `camera_from_blob_homography`, then warp at z=0.
+  Use only `topdown_warp`, `topdown_H_raw`, `marker_from_raw_blob`, `marker_from_topdown_blob`, `world_to_topdown_pixel`.
 """
 from __future__ import annotations
 
@@ -17,7 +26,14 @@ import numpy as np
 import mujoco as mj
 from src.common import PROMPT_COMBINED, ROOT, config
 
-CALIB_PATH = ROOT / "configs" / "calibration" / "follower_arm_2026-12-05.json"
+import os as _os
+
+# Follower calibration used to convert RANGE_M100_100 <-> joint angles. The arm was recalibrated at 14:12 on
+# 2026-12-05: Build-68 (02:00-04:00) uses follower_arm_2026-12-05.json, the NoDepth Studio sessions (15:40-17:05) use
+# follower_arm_2026-12-05_1412.json (wrist_roll homing 183 -> 1217). Override with SO101_FOLLOWER_CALIB.
+CALIB_PATH = Path(_os.environ.get("SO101_FOLLOWER_CALIB") or ROOT / "configs" / "calibration" / "follower_arm_2026-12-05.json")
+if not CALIB_PATH.is_absolute():
+    CALIB_PATH = ROOT / CALIB_PATH
 JOINT_NAMES = [
     "shoulder_pan.pos",
     "shoulder_lift.pos",
@@ -36,10 +52,28 @@ TOPDOWN_X_RANGE = (0.00, 0.48)
 TOPDOWN_Y_RANGE = (-0.26, 0.22)
 TOPDOWN_SIZE = 480
 
-# Nominal real camera poses in robot-base frame (verified visually against top_f150 / side_f150)
-REAL_TOP_POS = np.array([0.36, 0.24, 0.56], dtype=np.float64)
-REAL_TOP_TGT = np.array([0.32, -0.02, 0.00], dtype=np.float64)
-REAL_TOP_UP = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+# Real top camera in robot-base frame: loaded from the calibration file (single source of truth, see
+# docs/TOPDOWN_CONVENTION.md). 2026-12-05 evening: camera had moved (pos y 0.24 -> 0.435 m, fovy 43.4 -> 48.4 deg);
+# the sim top camera (build_aligned_cfg / nominal_top_calibration) follows this file.
+TOP_CAMERA_PATH = ROOT / "configs" / "calibration" / "top_camera_studio_2026-12-05.json"
+LEGACY_TOP_POS = np.array([0.36, 0.24, 0.56], dtype=np.float64)    # Build env / build-68 recordings, until ~15:00 CET
+LEGACY_TOP_TGT = np.array([0.32, -0.02, 0.00], dtype=np.float64)
+LEGACY_TOP_UP = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+LEGACY_TOP_FOVY = 43.4
+
+
+def _load_top_pose(path: Path = TOP_CAMERA_PATH):
+    """Sim top camera: the real camera CENTRE (the only thing that shapes the canonical z=0 view), aimed/zoomed so the
+    4:3 sim render covers the whole canonical window (`sim_render` in the json; the real camera is 16:9)."""
+    try:
+        c = json.loads(Path(path).read_text())
+        r = c["sim_render"]
+        return (np.array(c["C_world"], float), np.array(r["lookat"], float), np.array(r["up"], float), float(r["fovy_deg"]))
+    except (OSError, KeyError, ValueError):
+        return LEGACY_TOP_POS, LEGACY_TOP_TGT, LEGACY_TOP_UP, LEGACY_TOP_FOVY
+
+
+REAL_TOP_POS, REAL_TOP_TGT, REAL_TOP_UP, REAL_TOP_FOVY = _load_top_pose()
 
 REAL_SIDE_POS = np.array([0.28, 0.42, 0.14], dtype=np.float64)
 REAL_SIDE_TGT = np.array([0.16, -0.02, 0.09], dtype=np.float64)
@@ -78,12 +112,22 @@ def m100_from_rad(q_rad) -> np.ndarray:
     return np.concatenate([body, grip], axis=-1).astype(np.float32)
 
 
-def rad_from_m100(a_m100) -> np.ndarray:
-    """Convert Physical AI Studio RANGE_M100_100 (..., 6) -> MuJoCo joint radians (..., 6)."""
+def rad_from_m100(a_m100, cal_path: str | Path | None = None) -> np.ndarray:
+    """Convert Physical AI Studio RANGE_M100_100 (..., 6) -> MuJoCo joint radians (..., 6).
+
+    cal_path: the follower calibration the data was RECORDED with. Default = CALIB_PATH (01:52 calibration, build-68).
+    Recordings after the 14:12 recalibration (all Studio 1280x720 sessions) need
+    configs/calibration/follower_arm_2026-12-05_1412.json; the wrong file moves FK by cm (docs/TOPDOWN_CONVENTION.md)."""
     a = np.asarray(a_m100, dtype=np.float64)
-    ticks_b = (a[..., :5] + 100.0) / 200.0 * (CAL_MAX - CAL_MIN) + CAL_MIN
+    cmin, cmax, gmin, gmax = CAL_MIN, CAL_MAX, GRIP_MIN_TICKS, GRIP_MAX_TICKS
+    if cal_path is not None:
+        cal = json.loads(Path(cal_path).read_text())
+        cmin = np.array([cal[j]["range_min"] for j in JOINTS_SHORT[:5]], dtype=np.float64)
+        cmax = np.array([cal[j]["range_max"] for j in JOINTS_SHORT[:5]], dtype=np.float64)
+        gmin, gmax = float(cal["gripper"]["range_min"]), float(cal["gripper"]["range_max"])
+    ticks_b = (a[..., :5] + 100.0) / 200.0 * (cmax - cmin) + cmin
     deg_b = (ticks_b - 2047.0) * 360.0 / 4096.0
-    ticks_g = a[..., 5:6] / 100.0 * (GRIP_MAX_TICKS - GRIP_MIN_TICKS) + GRIP_MIN_TICKS
+    ticks_g = a[..., 5:6] / 100.0 * (gmax - gmin) + gmin
     deg_g = (ticks_g - 2047.0) * 360.0 / 4096.0
     return np.deg2rad(np.concatenate([deg_b, deg_g], axis=-1))
 
@@ -157,7 +201,7 @@ def build_aligned_cfg(
     cfg["cameras"]["top"] = {
         "pos": top_pos.tolist(),
         "xyaxes": look_at_xyaxes(top_pos, top_tgt, REAL_TOP_UP),
-        "fovy": float(43.4 + rng.uniform(-fovy_jit, fovy_jit)),
+        "fovy": float(REAL_TOP_FOVY + rng.uniform(-fovy_jit, fovy_jit)),
     }
     cfg["cameras"]["inspect"] = {
         "pos": side_pos.tolist(),
@@ -235,7 +279,11 @@ def build68_top_warp(rgb: np.ndarray) -> np.ndarray:
 
     The top camera sat ~6 cm off its 09:46 calibrated pose while these were recorded (FK grasp points vs. the detected
     picked brick: constant shift, 11 mm median residual). The fitted affine correction is folded into the homography
-    so the corrected view is sampled straight from the raw frame (no black borders)."""
+    so the corrected view is sampled straight from the raw frame (no black borders).
+
+    CONVENTION WARNING (docs/TOPDOWN_CONVENTION.md): the affine was fitted on brick-blob centroids vs FK, so this view
+    is effectively the plane ~half a brick above the table, not z=0 like the sim view. Kept unchanged because
+    `pi05_real_pp28` was trained on it (eval must match); new datasets must use `topdown_warp`."""
     corr = json.loads(BUILD68_CORRECTION_PATH.read_text())
     h = json.loads(TOP_HOMOGRAPHY_PATH.read_text())
     A = np.vstack([np.asarray(corr["affine_2x3"], dtype=np.float64), [0.0, 0.0, 1.0]])
@@ -277,7 +325,7 @@ def grasp_release_from_gripper(g) -> tuple[int, int] | None:
     return (best[1], best[2]) if best[0] >= 12 else None
 
 
-def nominal_top_calibration(h: int = 480, w: int = 640, fovy: float = 43.4) -> tuple[np.ndarray, np.ndarray]:
+def nominal_top_calibration(h: int = 480, w: int = 640, fovy: float = REAL_TOP_FOVY) -> tuple[np.ndarray, np.ndarray]:
     """Return nominal (K, T_cam_in_world) for the real Top D415 camera."""
     f = h / (2.0 * np.tan(np.deg2rad(fovy) / 2.0))
     K = np.array([[f, 0.0, (w - 1) / 2.0], [0.0, f, (h - 1) / 2.0], [0.0, 0.0, 1.0]], dtype=np.float64)
@@ -326,6 +374,66 @@ def world_to_topdown_pixel(
     u = (x1 - float(xy[0])) / (x1 - x0) * (size - 1)
     v = (float(xy[1]) - y0) / (y1 - y0) * (size - 1)
     return int(round(u)), int(round(v))
+
+
+# ------------------------------------------------------------------------------------------- top-down convention
+# docs/TOPDOWN_CONVENTION.md. Canonical view = table plane z=0; markers = true world xy (see module docstring).
+BLOB_PLANE_Z = 0.0096   # an upright DUPLO brick's silhouette centroid ~ the point at half its body height (19.2 mm / 2)
+
+
+def load_top_camera(path: Path = TOP_CAMERA_PATH):
+    """Calibrated real top camera (PlaneCamera: K, R, t) from a calibration json (default: the current rig)."""
+    from src.perception.brick_tex3d import PlaneCamera
+    return PlaneCamera.from_json(path)
+
+
+def _topdown_to_world() -> np.ndarray:
+    (x0, x1), (y0, y1), n = TOPDOWN_X_RANGE, TOPDOWN_Y_RANGE, TOPDOWN_SIZE
+    return np.array([[-(x1 - x0) / (n - 1), 0.0, x1], [0.0, (y1 - y0) / (n - 1), y0], [0.0, 0.0, 1.0]])
+
+
+def topdown_H_raw(cam, z: float = 0.0) -> np.ndarray:
+    """Homography raw image px -> canonical top-down px for the plane z. Use z=0 (the table) for images; that is what
+    the sim's `warp_top_down` produces."""
+    return np.linalg.inv(_topdown_to_world()) @ np.linalg.inv(cam.H_plane_to_img(z))
+
+
+def topdown_warp(rgb: np.ndarray, cam) -> np.ndarray:
+    """Real raw top frame -> canonical 480x480 top-down view of the TABLE plane (same semantics as sim)."""
+    return cv2.warpPerspective(rgb, topdown_H_raw(cam, 0.0), (TOPDOWN_SIZE, TOPDOWN_SIZE))
+
+
+def camera_from_blob_homography(H_world_to_raw: np.ndarray, size, blob_z: float = BLOB_PLANE_Z, f0: float | None = None):
+    """Camera from a homography fitted between brick-blob centroids (raw px) and FK grasp points (world xy).
+
+    Such a fit describes the plane z~blob_z, NOT the table: warping with it directly shifts the table by half a brick's
+    lean and puts the brick blobs onto their true xy, unlike sim. The focal length is not observable from one
+    homography; by default it is taken from the rig calibration (scaled to `size`) and only the pose is solved."""
+    from src.perception.brick_tex3d import PlaneCamera
+    if f0 is None:
+        rig = json.loads(TOP_CAMERA_PATH.read_text())
+        f0 = float(rig["K"][0][0]) * float(size[0]) / float(rig["size"][0])
+    return PlaneCamera.from_homography(np.linalg.inv(np.asarray(H_world_to_raw, float)), size=tuple(int(v) for v in size),
+                                       f0=f0, fix_f=True, plane_z=blob_z)
+
+
+def marker_from_raw_blob(uv_raw, cam, blob_z: float = BLOB_PLANE_Z) -> tuple[int, int]:
+    """Brick blob centroid in the RAW top image -> marker (top-down px of the brick's true xy)."""
+    xy = cam.deproject(np.asarray(uv_raw, float)[None], blob_z)[0]
+    return world_to_topdown_pixel(xy)
+
+
+def marker_from_topdown_blob(uv_topdown, cam, blob_z: float = BLOB_PLANE_Z) -> tuple[int, int]:
+    """Brick blob centroid found in a z=0 canonical top-down image -> marker at the brick's true xy (undo half the lean)."""
+    p = _topdown_to_world() @ np.array([uv_topdown[0], uv_topdown[1], 1.0])
+    raw = cam.project(np.array([[p[0] / p[2], p[1] / p[2], 0.0]]))
+    return marker_from_raw_blob(raw[0], cam, blob_z)
+
+
+def naive_lean_m(xy, z: float, cam) -> np.ndarray:
+    """Where a point at height z appears in the z=0 top-down view, minus its true xy (metres, away from the camera)."""
+    raw = cam.project(np.array([[xy[0], xy[1], z]]))
+    return cam.deproject(raw, 0.0)[0] - np.asarray(xy, float)
 
 
 def warp_top_down(

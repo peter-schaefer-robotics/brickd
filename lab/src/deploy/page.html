@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Path-A deploy</title>
+<style>
+  :root { --bg:#f6f6f3; --panel:#fff; --ink:#1d1d1b; --muted:#6b6b66; --line:#deded8; --accent:#1f6feb;
+          --ok:#1a7f37; --warn:#b26b00; --bad:#c62828; color-scheme: light; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#141413; --panel:#1e1e1c; --ink:#ecece8; --muted:#9a9a93; --line:#33332f; --accent:#58a6ff;
+            --ok:#3fb950; --warn:#d29922; --bad:#f85149; color-scheme: dark; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.4 system-ui, sans-serif; padding:12px 16px 40px; }
+  header { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-bottom:12px; }
+  h1 { font-size:17px; margin:0 12px 0 0; }
+  .badge { padding:3px 9px; border-radius:99px; border:1px solid var(--line); font-size:12px; background:var(--panel); }
+  .badge.on { border-color:var(--ok); color:var(--ok); } .badge.off { border-color:var(--bad); color:var(--bad); }
+  .badge.warn { border-color:var(--warn); color:var(--warn); }
+  .spacer { flex:1; }
+  button { font:inherit; padding:7px 13px; border-radius:7px; border:1px solid var(--line); background:var(--panel);
+           color:var(--ink); cursor:pointer; }
+  button:hover { border-color:var(--accent); } button:disabled { opacity:.45; cursor:default; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  #estop { background:var(--bad); border-color:var(--bad); color:#fff; font-weight:700; padding:10px 22px; font-size:15px; }
+  .grid { display:grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap:12px; }
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:10px 12px; }
+  .panel h2 { font-size:13px; margin:0 0 8px; color:var(--muted); font-weight:600; text-transform:uppercase; letter-spacing:.04em; }
+  img.cam { width:100%; display:block; border-radius:6px; background:#000; }
+  #top { cursor:crosshair; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:6px 0; }
+  select { font:inherit; padding:6px 8px; border-radius:7px; border:1px solid var(--line); background:var(--panel); color:var(--ink); }
+  #gate { display:none; border:2px solid var(--warn); }
+  #gate.show { display:block; }
+  #gate .stage { font-size:18px; font-weight:700; }
+  table { border-collapse:collapse; width:100%; font-size:12.5px; }
+  th, td { text-align:left; padding:3px 6px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  tr.sel td { background:color-mix(in srgb, var(--accent) 14%, transparent); }
+  tr.dim td { color:var(--muted); }
+  .scroll { overflow-x:auto; }
+  #log { font:12px/1.35 ui-monospace, monospace; max-height:260px; overflow:auto; white-space:pre-wrap; }
+  .kv { display:grid; grid-template-columns:max-content 1fr; gap:2px 10px; font-size:12.5px; }
+  .kv b { color:var(--muted); font-weight:500; }
+  .err { color:var(--bad); font-weight:600; }
+  .hint { color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Path A: detect → IK → VLA grasp → IK carry</h1>
+  <span id="backend" class="badge">…</span>
+  <span id="torque" class="badge">torque ?</span>
+  <span id="busy" class="badge">idle</span>
+  <label class="badge"><input type="checkbox" id="stepmode"> step mode</label>
+  <span class="spacer"></span>
+  <button id="stop" title="abort the run; the arm holds its pose">Stop</button>
+  <button id="estop" title="torque off at once (the real arm drops)">E-STOP</button>
+</header>
+
+<div class="panel" id="gate">
+  <div class="row"><span>Waiting before stage</span> <span class="stage" id="gstage"></span>
+    <button class="primary" id="continue">Continue ▶</button></div>
+  <div class="hint" id="ginfo"></div>
+</div>
+
+<div class="grid">
+  <div>
+    <div class="panel">
+      <h2>Top camera: detections, plates, mirror arm (magenta)</h2>
+      <img id="top" class="cam" alt="top camera">
+      <div class="hint">Click a brick to choose it. Magenta = where the mirror (IK model) thinks the arm is: it must lie on the real arm before you switch torque on.</div>
+      <div class="row">
+        <button id="survey" class="primary">Survey</button>
+        <label>brick <select id="target"></select></label>
+        <label>plate <select id="plate"></select></label>
+        <button id="pick" class="primary">Pick ▶</button>
+        <span class="spacer"></span>
+        <button id="ready">Ready pose</button>
+        <button id="park">Park</button>
+        <button id="gripper" title="close the empty gripper once: the 'holding nothing' reference">Gripper ref</button>
+      </div>
+      <div class="row">
+        <button id="torque_on">Torque on</button>
+        <button id="torque_off">Torque off</button>
+        <button id="reset">Reset after stop</button>
+        <span id="err" class="err"></span>
+      </div>
+    </div>
+    <div class="panel" style="margin-top:12px">
+      <h2>Bricks (last survey)</h2>
+      <div class="scroll"><table id="bricks"><thead><tr><th>id</th><th>colour</th><th>x, y, z mm</th><th>yaw°</th><th>top mm</th>
+        <th>reach mm</th><th title="depth 3D centre vs blob centroid on the z=9.6 mm plane">depth vs plane mm</th><th>score</th><th></th></tr></thead><tbody></tbody></table></div>
+      <div class="hint" id="surveyinfo"></div>
+    </div>
+  </div>
+  <div>
+    <div class="panel"><h2>Hand camera (VLA input)</h2><img id="wrist" class="cam" alt="wrist camera"></div>
+    <div class="panel" style="margin-top:12px"><h2>Mirror (IK model)</h2><img id="mirror" class="cam" alt="mirror render"></div>
+    <div class="panel" style="margin-top:12px"><h2>Status</h2><div class="kv" id="status"></div></div>
+  </div>
+</div>
+<div class="grid" style="margin-top:12px">
+  <div class="panel"><h2>Events</h2><div id="log"></div></div>
+  <div class="panel"><h2>Last pick</h2><pre id="result" style="margin:0;font-size:12px;white-space:pre-wrap"></pre></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let S = null;
+async function post(cmd, body) {
+  const r = await fetch('/' + cmd, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body || {})});
+  const j = await r.json().catch(() => ({}));
+  $('err').textContent = j.ok === false ? j.error : '';
+}
+for (const id of ['survey','pick','ready','park','gripper','torque_on','torque_off','reset','stop','continue','estop'])
+  $(id).onclick = () => post(id);
+$('stepmode').onchange = e => post('step_mode', {on: e.target.checked});
+$('target').onchange = e => post('select', {target: e.target.value});
+$('plate').onchange = e => post('select', {plate: e.target.value});
+$('top').onclick = e => {
+  if (!S || !S.survey) return;
+  const img = e.target, s = img.naturalWidth / S.survey.top_w;
+  const x = e.offsetX * img.naturalWidth / img.clientWidth, y = e.offsetY * img.naturalHeight / img.clientHeight;
+  let best = null, bd = 1e9;
+  for (const b of S.survey.bricks) {
+    const d = Math.hypot(b.uv[0] * s - x, b.uv[1] * s - y);
+    if (d < bd) { bd = d; best = b; }
+  }
+  if (best && bd < 40) post('select', {target: best.id});
+};
+const fmt = v => Array.isArray(v) ? v.map(x => Math.round(x)).join(', ') : v;
+function setOptions(sel, items, cur) {
+  const html = items.map(([v, t]) => `<option value="${v}"${v === cur ? ' selected' : ''}>${t}</option>`).join('');
+  if (sel.dataset.h !== html) { sel.innerHTML = html; sel.dataset.h = html; }
+}
+function render() {
+  const s = S;
+  $('backend').textContent = 'backend ' + s.backend;
+  $('backend').className = 'badge ' + (s.backend === 'real' ? 'warn' : '');
+  $('torque').textContent = s.estopped ? 'E-STOPPED' : (s.torque ? 'torque on' : 'torque off');
+  $('torque').className = 'badge ' + (s.estopped ? 'off' : (s.torque ? 'on' : 'off'));
+  $('busy').textContent = s.busy ? `${s.busy}${s.stage ? ' · ' + s.stage : ''}` : 'idle';
+  $('stepmode').checked = !!s.step_mode;
+  const busy = !!s.busy;
+  for (const id of ['survey','pick','ready','park','gripper','torque_on','torque_off','reset']) $(id).disabled = busy;
+  $('torque_on').style.display = $('torque_off').style.display = s.backend === 'real' ? '' : 'none';
+  if (s.error) $('err').textContent = s.error;
+  $('gate').className = 'panel' + (s.waiting ? ' show' : '');
+  if (s.waiting) { $('gstage').textContent = s.waiting.stage; $('ginfo').textContent = JSON.stringify(s.waiting.info); }
+  const sv = s.survey;
+  if (sv) {
+    setOptions($('target'), sv.bricks.map(b => [b.id, `${b.id} ${b.colour}${b.pickable ? '' : ' (out of reach / in plate)'}`]), s.target);
+    setOptions($('plate'), Object.entries(sv.bins).map(([r, b]) => [r, `${b.colour} (${r.replace('bin_','')})`]), s.plate);
+    $('bricks').tBodies[0].innerHTML = sv.bricks.map(b => `<tr class="${b.id === s.target ? 'sel' : ''} ${b.pickable ? '' : 'dim'}">
+      <td>${b.id}</td><td>${b.colour}</td><td>${fmt(b.pos_3d.map(v => v * 1000))}</td><td>${Math.round(b.yaw * 180 / Math.PI)}</td>
+      <td>${Math.round(b.top_z * 1000)}</td><td>${Math.round(b.reach * 1000)}</td><td>${b.depth_vs_plane_mm.toFixed(1)}</td>
+      <td>${b.score}</td><td>${b.in_bin ? 'in plate' : ''}</td></tr>`).join('');
+    $('surveyinfo').textContent = `survey ${sv.n}: ${sv.n_raw} masks, ${sv.bricks.length} bricks, plates: ${Object.keys(sv.bins).join(', ') || 'none'}; ms ${JSON.stringify(sv.ms)}`;
+  }
+  const g = s.grasp || {};
+  $('status').innerHTML = [
+    ['joints °', fmt(s.q_deg || [])], ['gripper frame mm', fmt(s.xyz_mm || [])], ['floor-guard hits', s.floor_hits],
+    ['ticks', s.ticks], ['grasp VLA', (g.checkpoint || '').split('/').slice(-1)[0]], ['VLA prompt', g.prompt || ''],
+    ['VLA units / backend', `${g.units || ''} / ${g.backend || ''}`], ['last chunk ms', s.policy_ms ?? ''],
+    ['detector', (s.detector || '').split('/').slice(-3).join('/')], ['log dir', s.out]
+  ].map(([k, v]) => `<b>${k}</b><span>${v}</span>`).join('');
+  $('log').textContent = s.events.map(e => `${e.t}  ${e.msg}`).reverse().join('\n');
+  $('result').textContent = s.result ? JSON.stringify(s.result, null, 1) : '';
+}
+async function tick() {
+  try { S = await (await fetch('/state.json')).json(); render(); } catch (e) { $('busy').textContent = 'server unreachable'; }
+  const t = Date.now();
+  for (const n of ['top', 'wrist', 'mirror']) $(n).src = `/img/${n}.jpg?t=${t}`;
+}
+tick(); setInterval(tick, 400);
+</script>
+</body>
+</html>
