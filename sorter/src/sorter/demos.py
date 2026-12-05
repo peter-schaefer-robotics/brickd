@@ -6,8 +6,10 @@ Skills (each recorded from its own start state, with small random offsets so a l
   full     from the hover pose: grasp, carry to the box named in the prompt, release (overhead + wrist camera;
            the state also holds the target box position, as the lab's VLA state holds its targets)
 Frames: images as JPEG bytes, joint state, and the joint targets commanded next (the action).
-Scenes are the sorter's (src/sorter/scenes.py): bricks upright, on a side or upside down. The grasp uses the true pose
-with the sorter's rules (true_node): 12 mm under the top, the jaws across the short side, a 2x2 on a side by its ends.
+Scenes are the sorter's (src/sorter/scenes.py): bricks upright, on a side or upside down; all kinds, slopes and curved
+bricks included (demos_v3; before, box bricks and plates only). The grasp uses the true pose with the sorter's rules
+(true_node): 16 mm under the top, the jaws across the short side (slopes and curves: on their flat side faces), a 2x2
+on a side by its ends.
 
     python -m src.sorter.demos --skill grasp --episodes 4 --out /tmp/demos        # local check
     python -m src.sorter.demos --skill grasp --to-lerobot /tmp/demos /tmp/ds_grasp  # needs lerobot
@@ -28,15 +30,114 @@ SIZE = (256, 192)          # stored image size (width, height), 4:3 like the cam
 PROMPTS = {'grasp': 'grasp the brick below the gripper', 'release': 'release the brick into the box'}
 COLORS = {'bin_good': 'green', 'bin_reject': 'red', 'bin_structural': 'blue'}
 JOINT_NAMES = ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll', 'gripper']
+# Language-conditioned skills for the end-to-end comparison (pick, place): the target is named in the prompt only.
+SHAPES = {'brick_2x2': '2x2 brick', 'brick_2x4': '2x4 brick', 'plate_2x4': '2x4 plate', 'slope_2x2': 'slope',
+          'curved_2x2': 'small curved brick', 'curved_2x3': 'curved 2x3 brick', 'curved_2x4': 'long curved brick'}
+BOXES = {'bin_good': 'green bin', 'bin_reject': 'red bin', 'bin_structural': 'blue bin'}  # boxes or bowls, by colour
+PALETTE = {'red': (.8, .07, .07), 'blue': (.06, .38, .85), 'yellow': (.95, .75, .06), 'green': (.07, .65, .2)}  # sim_env.yaml
 
 
 def jpeg(img):
     return cv2.imencode('.jpg', cv2.resize(img, SIZE, interpolation=cv2.INTER_AREA)[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes()
 
 
+def brick_color(env, brick):
+    """The palette name nearest to the brick's rendered colour."""
+    m = env.model
+    body = m.body(brick.name).id
+    rgb = next(m.geom_rgba[g][:3] for g in range(m.ngeom) if m.geom_bodyid[g] == body)
+    return min(PALETTE, key=lambda k: np.linalg.norm(rgb - np.asarray(PALETTE[k])))
+
+
+def record_lang_episode(skill, seed, stats=None):
+    """pick: from the parked pose (a little different each time) to the brick the prompt names, grasp, lift.
+    place: holding a brick at the inspection station, to the box the prompt names, release. Top and wrist cameras and
+    the joint state only: the target is named in the words alone (an end-to-end VLA's PICK and PLACE)."""
+    from src.sorter.pipeline import CARRY_HEIGHT, Sorter
+    from src.sorter.run import make_env, paint_special_box
+    from src.sorter.scenes import STATION
+    r = np.random.default_rng(seed)
+    env = make_env('nominal')
+    try:
+        env.reset(seed=seed, options={'task': 0, 'brick_count': int(r.integers(3, 6))})
+        paint_special_box(env)
+        sorter = Sorter(env, insp=None, log=lambda *_: None)
+        arm = sorter.arm
+        arm.obs = env.observe()
+        sorter.calibrate_gripper()
+        bricks = [b for b in env.rnd.bricks if b.kind in SHAPES]
+        names = {b.name: (brick_color(env, b), SHAPES[b.kind]) for b in bricks}
+        unique = [b for b in bricks if list(names.values()).count(names[b.name]) == 1]  # say which, unambiguously
+        if not unique:
+            return None
+        brick = unique[int(r.integers(len(unique)))]
+        if stats is not None:
+            stats.setdefault(brick.pose, [0, 0])[0] += 1
+        p, node = env.brick_position(brick.name), true_node(env, brick)
+        frames, actions = [], []
+
+        def rec():
+            frames.append({'top': jpeg(env.camera('top', noise=False)[0]), 'wrist': jpeg(env.camera('wrist', noise=False)[0]),
+                           'state': env.q.astype(np.float32)})
+            actions.append(arm.command().astype(np.float32))
+
+        def start_recording():
+            rec()
+            arm.hooks.append((1, rec))
+        home = np.asarray(env.cfg['robot']['home'], float)
+        arm.move_joints(home + np.r_[r.normal(0, .04, 5), 0])
+        role = None
+        if skill == 'pick':
+            start_recording()
+            if not sorter.grasp(node):  # the scripted approach from the parked pose, then the grasp and lift
+                return None
+            arm.hold(arm.command(), 6)
+            if not (sorter.holding() and env.brick_position(brick.name)[2] > p[2] + .04):
+                return None
+            prompt = 'pick up the {} {}'.format(*names[brick.name])
+        else:
+            if not sorter.grasp(node):
+                return None
+            cam = env.data.cam_xpos[env.model.camera('inspect').id]
+            toward = (cam - STATION)[:2] / np.linalg.norm((cam - STATION)[:2])
+            q0, _ = arm.solve(STATION, float(np.arctan2(toward[1], toward[0])), vertical_weight=.3)
+            q0[-1] = sorter.closed
+            q0[4] = float(np.clip(q0[4] + r.uniform(-.4, .4), *env.limits[4]))  # after the station turns
+            arm.follow_path([[*env.xyz[:2], CARRY_HEIGHT], [*STATION[:2], CARRY_HEIGHT]], None, sorter.closed,
+                            vertical_weight=.008, speed=.2)
+            arm.move_joints(q0, speed=.6)
+            if not sorter.holding():
+                return None
+            role = str(r.choice([k for k in BOXES if k in env.rnd.bins]))
+            box = np.r_[env.rnd.bins[role][:2] + r.normal(0, .004, 2), env.rnd.bin_specs[role]['rim']]
+            start_recording()
+            arm.follow_path([[*env.xyz[:2], CARRY_HEIGHT], [.225, env.xyz[1], CARRY_HEIGHT], [*box[:2], CARRY_HEIGHT]],
+                            None, sorter.closed, vertical_weight=.008)
+            arm.follow_line([*box[:2], box[2] + .045], None, sorter.closed, vertical_weight=.008)
+            q = arm.command()
+            q[-1] = sorter.grasp_open
+            arm.hold(q, 15)
+            arm.follow_line([*box[:2], CARRY_HEIGHT], None, sorter.grasp_open, vertical_weight=.008)
+            arm.hold(arm.command(), 10)
+            for _ in range(30):
+                env.step(arm.command(), observe=False)
+            if not env.in_bin(brick.name, role):
+                return None
+            prompt = f'put the brick in the {BOXES[role]}'
+        arm.hooks.clear()
+        if stats is not None:
+            stats[brick.pose][1] += 1
+        return {'frames': frames[:-1], 'actions': np.array(actions[1:]), 'prompt': prompt, 'seed': seed, 'box': role,
+                'pose': brick.pose, 'kind': brick.kind, 'target': brick.name, 'skill': skill}
+    finally:
+        env.close()
+
+
 def record_episode(skill, seed, stats=None):
     """One demonstration, or None if the scripted skill failed (failures are never written). stats: a dict that
     counts tries and successes per resting pose of the chosen brick."""
+    if skill in ('pick', 'place'):
+        return record_lang_episode(skill, seed, stats)
     from src.sorter.pipeline import CARRY_HEIGHT, Sorter
     from src.sorter.run import make_env, paint_special_box
     r = np.random.default_rng(seed)
@@ -48,7 +149,8 @@ def record_episode(skill, seed, stats=None):
         arm = sorter.arm
         arm.obs = env.observe()
         sorter.calibrate_gripper()
-        candidates = [b for b in env.rnd.bricks if b.kind in ('brick_2x2', 'brick_2x4', 'plate_2x4')]
+        candidates = [b for b in env.rnd.bricks if b.kind in ('brick_2x2', 'brick_2x4', 'plate_2x4', 'slope_2x2', 'curved_2x2',
+                                                              'curved_2x3', 'curved_2x4')]
         if not candidates:
             return None
         brick = candidates[int(r.integers(len(candidates)))]
@@ -129,13 +231,19 @@ def true_node(env, brick):
     yaw = float(np.arctan2(R[1, long_axis], R[0, long_axis]))
     if getattr(brick, 'pose', 'upright') == 'side' and SHORT[0] < size[long_axis] < SHORT[1]:
         yaw += np.pi / 2
-    return {'pos_3d': p, 'top_z': p[2] + height / 2, 'yaw': yaw, 'size_3d': np.r_[size[long_axis], size[short_axis], height]}
+    node = {'pos_3d': p, 'top_z': p[2] + height / 2, 'yaw': yaw, 'size_3d': np.r_[size[long_axis], size[short_axis], height]}
+    if brick.kind.startswith(('slope', 'curved')):
+        # a profile extruded along body y: the jaws hold the flat profile faces (yaw = body x), and the tall end of
+        # slopes and one-sided curves lies at -x (src/sim/duplo.py); curved 2x4s curve on both ends
+        node['yaw'] = float(np.arctan2(R[1, 0], R[0, 0]))
+        node['profiled'], node['tall'] = True, 0 if brick.kind == 'curved_2x4' else -1
+    return node
 
 
 def to_lerobot(episodes, root, repo_id, skill):
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
     dim = 9 if skill == 'full' else 6
-    cams = ('top', 'wrist') if skill == 'full' else ('wrist',)
+    cams = ('top', 'wrist') if skill in ('full', 'pick', 'place', 'lang') else ('wrist',)
     features = {'observation.state': {'dtype': 'float32', 'shape': (dim,), 'names': JOINT_NAMES + ['box_x', 'box_y', 'box_z'][:dim - 6]},
                 'action': {'dtype': 'float32', 'shape': (6,), 'names': JOINT_NAMES},
                 **{f'observation.images.{c}': {'dtype': 'video', 'shape': (3, SIZE[1], SIZE[0]), 'names': ['channels', 'height', 'width']} for c in cams}}
@@ -153,7 +261,7 @@ def to_lerobot(episodes, root, repo_id, skill):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--skill', choices=['grasp', 'release', 'full'], required=True)
+    p.add_argument('--skill', choices=['grasp', 'release', 'full', 'pick', 'place'], required=True)
     p.add_argument('--episodes', type=int, default=4)
     p.add_argument('--first-seed', type=int, default=60000)
     p.add_argument('--out', default='datasets/demos')
