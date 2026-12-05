@@ -57,6 +57,8 @@ def collect_records(bench_root: Path, models: list[str] | None = None) -> tuple[
             if not ef.is_file():
                 continue
             ev = json.loads(ef.read_text())
+            if ev.get('skipped'):  # closed-loop eval intentionally skipped (placeholder)
+                continue
             of = mdir / f'offline_{name}.json'
             off = json.loads(of.read_text()) if of.is_file() else {}
             records.append({

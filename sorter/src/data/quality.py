@@ -225,6 +225,18 @@ def judge(trace: Trace, cfg: JudgeConfig | None = None, *, success: bool | None 
     fps = float(trace.fps)
     rec = np.ones(len(trace.q), bool) if trace.recorded is None else np.asarray(trace.recorded, bool)
     n = int(np.flatnonzero(rec)[-1] + 1) if rec.any() else 0
+    if n and not rec[:n].all():
+        # Unrecorded frames in the MIDDLE (phase_mode='vla': scripted inspection between the recorded PICK
+        # and PLACE segments) are not part of the demonstration: judge pace/holds and emit chunk weights
+        # over recorded frames only, keeping the trailing unrecorded verification frames.
+        keep = rec | (np.arange(len(rec)) >= n)
+        N = len(rec)
+        kw = {}
+        for k, v in vars(trace).items():
+            kw[k] = np.asarray(v)[keep] if isinstance(v, (np.ndarray, list)) and np.ndim(v) >= 1 and len(v) == N else v
+        trace = Trace(**kw)
+        rec = np.asarray(trace.recorded, bool)
+        n = int(np.flatnonzero(rec)[-1] + 1)
     if n < 3:
         return {'score': 0.0, 'rejected': True, 'reject_reasons': ['empty trace'], 'flags': [], 'metrics': {},
                 'chunk_weights': [], 'phases': {}}

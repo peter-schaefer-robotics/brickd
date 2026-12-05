@@ -52,6 +52,7 @@ bins:
   bowl_radius: 0.063
   bowl_probability: 0.5
   structural_bin: false
+  random_colors: true         # per-episode random bin hue: the VLA must follow the blue circle, not bin color
   structural_center: [0.395, 0.0]
   good_center: [0.23, -0.165]
   reject_center: [0.23, 0.165]
@@ -60,10 +61,15 @@ bins:
   swap_probability: 0.5
 canonical_view: {center: [0.24, 0.0], span: 0.40, pixels: 256}
 cameras:
-  top: {pos: [0.24, 0, 0.68], xyaxes: [1,0,0,0,1,0], fovy: 52}
-  inspect: {pos: [0.43, -0.34, 0.19], target: [0.23,0,0.12], fovy: 55}
+  # top/inspect: the real kit's camera calibration, robot-base frame.
+  # top = D415 fitted pose (joe_cal2 + factory intrinsics, fy 603.8 -> vfov 43.4); inspect = ChArUco-measured
+  # pose (~1 mm spread over 134 views, fy 604.4). Previous sim values: top (0.24,0,0.68) straight down fovy 52;
+  # inspect (0.43,-0.34,0.19) -> wrong side of the robot.
+  top: {pos: [0.5373, -0.2100, 0.6162], xyaxes: [0.2313, 0.9725, 0.0282, -0.8763, 0.1957, 0.4403], fovy: 43.4}
+  inspect: {pos: [0.3794, 0.1803, 0.0998], xyaxes: [-0.9764, 0.2149, -0.0186, -0.0470, -0.1275, 0.9907], fovy: 43.3}
+  wrist: {fovy: 70.1}
   jitter_m: 0.006
-  top_tilt_deg: 12
+  top_tilt_deg: 3            # real pose is measured (refit residual few deg); was 12
   depth_noise_m: 0.0015
   depth_dropout: 0.025
 randomization:
@@ -119,6 +125,10 @@ teacher:
   singulation_clearance: 0.020
   singulation_height: 0.010
   singulation_step: 0.004
+  # Scripted inspection for phase_mode=vla (VLA picks, script inspects, VLA places).
+  inspection_point: [0.346, 0.025, 0.108]  # 16 cm in front of the (measured) inspect camera, 3 cm above its axis; IK err <1 mm
+  inspection_jitter_m: [0.02, 0.02, 0.008] # vary the in-hand pose the PLACE skill resumes from
+  pick_boundary_hold_frames: 10            # recorded hold at the lifted pose ending each PICK segment
 dataset:
   cameras: [top, wrist]       # inspect is not a policy input for pick-and-place skills
   wrist_size: 256             # stored square wrist resolution (null keeps 480x640)

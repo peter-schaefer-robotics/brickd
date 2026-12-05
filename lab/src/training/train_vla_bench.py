@@ -89,7 +89,6 @@ def build_command(
         'output_dir': str(out_p),
         'policy.device': device,
         'policy.push_to_hub': False,
-        'wandb.enable': False,
         'batch_size': 1 if tiny else int(mcfg['batch_size']),
         'steps': 1 if tiny else int(mcfg['max_steps']),
         'save_freq': 1 if tiny else int(save_freq),
@@ -130,20 +129,21 @@ def build_command(
     elif model == 'nat_vla':
         opts.update({
             'policy.type': 'nat_vla',
-            'policy.pretrained_path': str(init_checkpoint or mcfg['pretrained_path']),
             'policy.setup': mcfg['setup'],
             'policy.control_mode': mcfg['control_mode'],
         })
+        if init_checkpoint is not None:
+            opts['policy.pretrained_path'] = str(init_checkpoint)
     elif model == 'evo1':
         st_cfg = mcfg['stage1'] if stage == 1 else mcfg['stage2']
         opts.update({
             'policy.type': 'evo1',
             'policy.vlm_model_name': mcfg['vlm_model_name'],
-            'policy.freeze_vlm': bool(st_cfg['freeze_vlm']),
-            'optimizer.lr': float(st_cfg['lr']),
+            'policy.training_stage': 'stage1' if stage == 1 else 'stage2',
+            'policy.max_state_dim': max(32, state_dim),
+            'policy.max_action_dim': 24,
+            'policy.optimizer_lr': float(st_cfg['lr']),
         })
-        if int(mcfg.get('grad_accum', 1)) > 1 and not tiny:
-            opts['gradient_accumulation_steps'] = int(mcfg['grad_accum'])
         if init_checkpoint is not None:
             opts['policy.pretrained_path'] = str(init_checkpoint)
 
@@ -267,6 +267,10 @@ def train_model(
     stage = 1
     evo_stage1_dir = out_dir / 'stage1'
     run_dir = evo_stage1_dir if model == 'evo1' else (out_dir / 'run')
+    # Resuming after a VM loss (state restored from HF): continue Evo-1 in Stage 2 if it already got there.
+    if model == 'evo1' and (_latest_checkpoint(out_dir / 'stage2') is not None
+                            or any(c.get('stage') == 2 for c in meta['checkpoints'])):
+        stage, run_dir = 2, out_dir / 'stage2'
 
     for budget in budgets:
         snap_name = f'ckpt_{int(round(budget))}m'

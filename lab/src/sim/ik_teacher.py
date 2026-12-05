@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 import numpy as np
 import mujoco as mj
-from src.common import TASKS,target_prompt,destination_for,task_index
+from src.common import TASKS,target_prompt,destination_for,task_index,PROMPT_PICK,PROMPT_PLACE,PROMPT_COMBINED
 from src.perception.canonical_view import CanonicalView,PolicyConditioning
 from src.control.fsm import ScanFSM
 from src.sim.geometry import exposed,clearance,footprint,unsorted,safe_on_table,drop_point
@@ -62,6 +62,7 @@ class Rollout:
     state_yaw: float | None = None
     yaw_flip: bool = False
     quality: dict | None = None
+    pick_frames: list | None = None   # phase_mode='vla' task 4: recorded PICK segment preceding these PLACE frames
 
 class IK:
     def __init__(self,env): self.e=env; self.d=mj.MjData(env.model)
@@ -83,7 +84,7 @@ class IK:
         return best[1],best[0]
 
 class Teacher:
-    def __init__(self,env,*,on_step=None,disturbance_prob: float=0.,corrective_approach_prob: float=0.,grasp_affordances: bool=False,modality_augmentation: bool=False,disturbance_kinds: tuple[str,...]=('nudge','slip','bin_shift'),max_localization_error_m: float|None=0.015): self.disturbance_kinds=disturbance_kinds; self.modality_augmentation=modality_augmentation; self.corrective_approach_prob=corrective_approach_prob; self.grasp_affordances=grasp_affordances; self.disturbance_prob=disturbance_prob; self.max_localization_error_m=max_localization_error_m; self.e=env; self.ik=IK(env); self.frames=[]; self.local=[]; self.obs=None; self.record=True; self.encode=lambda row:row; self.prompt=TASKS[max(0,env.task)]; self.conditioning=PolicyConditioning(CanonicalView(**env.cfg['canonical_view'])); self.on_step=on_step; self.watchdog=None; self.fault=None; self.contact_recorder=None; self.tracer=None; self.external_tracer=None; self.last_command=None; self.collect_quality=True; self.yaw_flip=False
+    def __init__(self,env,*,on_step=None,disturbance_prob: float=0.,corrective_approach_prob: float=0.,grasp_affordances: bool=False,modality_augmentation: bool=False,disturbance_kinds: tuple[str,...]=('nudge','slip','bin_shift'),max_localization_error_m: float|None=0.015,phase_mode: str='legacy',recovery_start_prob: float=0.): self.phase_mode=phase_mode; self.recovery_start_prob=recovery_start_prob; self.compensate_actuation=True; self.disturbance_kinds=disturbance_kinds; self.modality_augmentation=modality_augmentation; self.corrective_approach_prob=corrective_approach_prob; self.grasp_affordances=grasp_affordances; self.disturbance_prob=disturbance_prob; self.max_localization_error_m=max_localization_error_m; self.e=env; self.ik=IK(env); self.frames=[]; self.local=[]; self.obs=None; self.record=True; self.encode=lambda row:row; self.prompt=TASKS[max(0,env.task)]; self.conditioning=PolicyConditioning(CanonicalView(**env.cfg['canonical_view'])); self.on_step=on_step; self.watchdog=None; self.fault=None; self.contact_recorder=None; self.tracer=None; self.external_tracer=None; self.last_command=None; self.collect_quality=True; self.yaw_flip=False
     def tick(self,q,local=False):
         e=self.e; q=e.q+np.clip(np.asarray(q)-e.q,-e.cfg['robot']['max_relative_target'],e.cfg['robot']['max_relative_target']); q=np.clip(q,*e.limits.T).astype(np.float32)
         if self.watchdog is not None:
@@ -91,12 +92,22 @@ class Teacher:
             try:q=self.watchdog.step(self.watchdog.robot.get_observation(),q)
             except SafetyFault as exc:
                 self.watchdog.interrupt(str(exc)); self.fault=str(exc); raise
+        # Oracle actuation compensation (full_dr): the sim's per-episode servo zero offset (up to +-1.5 deg)
+        # and backlash dead band (0.5-1.5 deg) summed to 1-2 cm TCP error and made the open-loop teacher
+        # fail ~100% of full_dr grasps. Send the command a calibrated operator would send so the joint lands
+        # on the IK target; plans/settling keep using the desired q. The policy sees the residual via the
+        # tracking_error part of the state.
+        desired=q
+        off=getattr(e,'offset',None); dz=getattr(e,'deadzone',None); applied=getattr(e,'applied',None)
+        if self.compensate_actuation and off is not None and dz is not None and applied is not None:
+            d=desired-applied; direction=np.where(np.abs(d)>1e-5,np.sign(d),0.)
+            q=np.clip(desired-off+direction*dz,*e.limits.T).astype(np.float32)
         if self.record:
             row=self.encode({**self.conditioning.prepare(self.obs),'action':q.copy(),'task':self.prompt}); self.frames.append(row)
             if local: self.local.append(row)
         # IK reads simulator state directly. Render each tick only for consumers
         # of the camera frames; explicit RGB-D re-tracking still renders on demand.
-        self.last_command=q.copy()
+        self.last_command=desired.copy()
         self.obs,*_=e.step(q,observe=self.record or self.on_step is not None)
         if self.tracer is not None:
             self.tracer.capture(q,recorded=self.record or self.tracer is self.external_tracer)
@@ -342,7 +353,7 @@ class Teacher:
                 quality=judge(self.tracer.trace(),config_from(e.cfg.get('quality')),success=success)
                 self.tracer=None
             state_yaw=target_yaw(self.conditioning.target) if self.conditioning.target is not None else None
-            return Rollout(self.prompt,self.frames,success,reason,e.seed_value,self.local,task,brick.name if brick else None,len(remaining),self.conditioning.target_bin_id,disturbance,e.rnd.scatter_slots.get(brick.name) if brick else None,start_xy,disturbance_metrics=disturbance_metrics,localization_error_mm=localization_error_mm,grasp_yaw=meta['grasp_yaw'],state_yaw=state_yaw,yaw_flip=self.yaw_flip,quality=quality)
+            return Rollout(self.prompt,self.frames,success,reason,e.seed_value,self.local,task,brick.name if brick else None,len(remaining),self.conditioning.target_bin_id,disturbance,e.rnd.scatter_slots.get(brick.name) if brick else None,start_xy,disturbance_metrics=disturbance_metrics,localization_error_mm=localization_error_mm,grasp_yaw=meta['grasp_yaw'],state_yaw=state_yaw,yaw_flip=self.yaw_flip,quality=quality,pick_frames=meta.get('pick_frames'))
         if record and task and brick is not None and e.renderer is not None:
             # Match the runtime's depth-derived OBB features, not perfect object transforms.
             from src.perception.detector import GTDetector
@@ -363,6 +374,7 @@ class Teacher:
             self.prompt=target_prompt(task,brick.name,candidates)
             # Keep task semantics; drop only spatial rank once per episode.
             if self.modality_augmentation and rng.random()<.05:self.prompt=TASKS[task]
+            if self.phase_mode=='vla' and task in (2,3,4): self.prompt=PROMPT_PICK if task==4 else PROMPT_COMBINED
         self.conditioning.select(graph,brick.name if brick and task else None,dest_hint)
         def refresh_target(carrying=False):
             # Ground truth masks are permitted in synthetic supervision; geometry is measured.
@@ -392,6 +404,18 @@ class Teacher:
             visible_ok=all(b.name in seen for b in visible)
             return finish(visible_ok,'sweep completed and exposed bricks observed' if visible_ok else 'no verified camera observation of all exposed bricks')
         if brick is None:return finish(False,'no eligible exposed target')
+        if self.phase_mode=='vla' and task in (2,3,4) and rng.random()<self.recovery_start_prob:
+            # Recovery coverage: start the recorded skill from a mid-air pose (e.g. where a brick slipped
+            # during inspection) instead of home. The repositioning itself is not recorded.
+            recording=self.record; self.record=False
+            try:
+                insp=np.asarray(cfg.get('inspection_point',[.346,.025,.108]),float)
+                start=insp+rng.uniform(-1,1,3)*[.03,.04,.01] if rng.random()<.5 else np.r_[rng.uniform(.19,.26),rng.uniform(-.08,.08),rng.uniform(.09,.12)]
+                q_grip=opened if rng.random()<.6 else float(rng.uniform(closed,opened))
+                if not self.move(start,None,q_grip,vertical_weight=.008):return finish(False,'recovery start pose unreachable')
+            finally:self.record=recording
+            if self.record and e.renderer is not None:self.obs=e.observe()
+            disturbance_metrics['recovery_start']=True
         p=e.brick_position(brick.name); yaw=self.grasp_target_yaw(brick)
         if task==1:
             others=[b for b in visible if b.name!=brick.name]; initial=clearance(e,brick,others)
@@ -528,7 +552,29 @@ class Teacher:
             if not move(p+[0,0,cfg['approach_height']],yaw,opened,vertical_weight=.025) or not self.follow_line(p+[0,0,grasp_dz(brick.kind)],yaw,opened,vertical_weight=.055,speed=cfg.get('descent_speed')):return finish(False,'slip recovery approach failed')
             self.close_on(brick,closed); before=e.brick_position(brick.name)[2]
             if len(self.contacts(brick.name))<2 or not self.follow_line(e.xyz+[0,0,.056],yaw,closed,vertical_weight=.035) or e.brick_position(brick.name)[2]<before+.045:return finish(False,'slip regrasp failed')
-        if task==4:
+        if task==4 and self.phase_mode=='vla':
+            # PICK ends here: hold the lifted pose briefly so chunks don't run past the FSM handoff.
+            q=e.q.copy(); q[-1]=closed; self.hold(q,int(cfg.get('pick_boundary_hold_frames',10)))
+            meta['pick_frames']=self.frames; self.frames=[]
+            # Scripted, UNRECORDED inspection: move in front of the inspect camera, sweep wrist_roll.
+            recording=self.record; self.record=False
+            try:
+                insp=np.asarray(cfg.get('inspection_point',[.346,.025,.108]),float)+rng.uniform(-1,1,3)*cfg.get('inspection_jitter_m',[.02,.02,.008])
+                if not self.move(insp,None,closed,vertical_weight=.008):return finish(False,'inspection pose unreachable')
+                q=e.q.copy(); initial=q[4]; q[-1]=closed; seen=[]
+                for sign in (1,-1):
+                    q[4]=np.clip(initial+sign*1.3,*e.limits[4]); self.hold(q,35)
+                    if e.renderer is not None:
+                        from src.perception.detector import GTDetector
+                        _,_,seg,_,_=e.camera('inspect'); seen.append(any(d.label==brick.name for d in GTDetector(e.model).detect(seg)))
+                # Resume PLACE from a varied in-hand pose (wrist roll not reset exactly).
+                q[4]=np.clip(initial+rng.uniform(-.6,.6),*e.limits[4]); self.hold(q,35)
+            finally:self.record=recording
+            if e.renderer is not None and not all(seen):return finish(False,'inspection target not observed in both side views')
+            if len(self.contacts(brick.name))<2 or e.brick_position(brick.name)[2]<before+.04:return finish(False,'brick lost during inspection')
+            if self.record and e.renderer is not None:self.obs=e.observe()
+            self.conditioning.set_bin(refresh_target(carrying=True),dest); self.conditioning.clear_target(); self.prompt=PROMPT_PLACE
+        elif task==4:
             # Physically obtain two side views; oracle labels are used only for supervision.
             q=e.q; initial=q[4]; q[-1]=closed; seen=[]
             for sign in (1,-1):

@@ -274,6 +274,10 @@ def generate_bench(
                         slot_counts[slot] += 1
 
                     ep_idx = len(accepted_rows)
+                    from src.eval.vla_bench_eval import bench_prompt
+                    prompt_override = bench_prompt(res.destination or 'bin_good')
+                    for frame in res.frames:
+                        frame['task'] = prompt_override
                     write_episode(writer, res.frames)
                     counts[sc] += 1
                     item['episode_index'] = ep_idx

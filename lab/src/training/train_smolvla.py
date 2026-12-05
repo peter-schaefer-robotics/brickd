@@ -29,7 +29,7 @@ def command(root,output,repo_id,policy='smolvla',device='cpu',steps=None,batch_s
     opts={**cfg['training']}
     opts['steps']=steps or opts['steps']; opts['batch_size']=batch_size or opts['batch_size']
     opts['num_workers']=num_workers if num_workers is not None else max(opts.get('num_workers',4),default_workers())
-    opts.update({'dataset.root':str(Path(root).resolve()),'dataset.repo_id':repo_id,'dataset.video_backend':'pyav','output_dir':str(Path(output).resolve()),'policy.device':device,'wandb.enable':False})
+    opts.update({'dataset.root':str(Path(root).resolve()),'dataset.repo_id':repo_id,'dataset.video_backend':'pyav','output_dir':str(Path(output).resolve()),'policy.device':device})  # no --wandb.enable: removed in LeRobot >0.4 (W&B is off by default)
     if train_episodes is not None: opts['dataset.episodes']=sorted(int(e) for e in train_episodes)
     opts.update({'policy.'+k:v for k,v in cfg['policy'].items()})
     if n_action_steps: opts['policy.n_action_steps']=int(n_action_steps)

@@ -129,16 +129,15 @@ def test_build_command_all_three_models(tmp_path: Path):
 
     nat = build_command('nat_vla', ds, tmp_path / 'out_n', split_path=split)
     assert '--policy.type=nat_vla' in nat
-    assert '--policy.pretrained_path=ahad-j/nat-vla-450m' in nat
     assert '--policy.chunk_size=32' in nat
 
     evo1_s1 = build_command('evo1', ds, tmp_path / 'out_e1', split_path=split, stage=1)
     assert '--policy.type=evo1' in evo1_s1
-    assert '--policy.freeze_vlm=true' in evo1_s1
-    assert '--gradient_accumulation_steps=4' in evo1_s1
+    assert '--policy.training_stage=stage1' in evo1_s1
+    assert '--policy.max_state_dim=32' in evo1_s1
 
     evo1_s2 = build_command('evo1', ds, tmp_path / 'out_e2', split_path=split, stage=2, init_checkpoint=tmp_path / 's1_ck')
-    assert '--policy.freeze_vlm=false' in evo1_s2
+    assert '--policy.training_stage=stage2' in evo1_s2
     assert f'--policy.pretrained_path={tmp_path / "s1_ck"}' in evo1_s2
 
 

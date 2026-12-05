@@ -18,8 +18,18 @@ import time
 
 import numpy as np
 
-from src.common import config, target_prompt
+from src.common import config
 from src.data.generate_bench_dataset import bench_env_overrides
+
+BENCH_PROMPTS = {
+    'bin_good': 'pick up the brick at the green crosshair and place it in the blue-circled good bin',
+    'bin_reject': 'pick up the brick at the green crosshair and place it in the red-circled reject bin',
+    'bin_structural': 'pick up the brick at the green crosshair and place it in the orange-circled bin',
+}
+
+
+def bench_prompt(bin_id: str = 'bin_good') -> str:
+    return BENCH_PROMPTS.get(bin_id, BENCH_PROMPTS['bin_good'])
 
 
 def build_oracle_graph(env) -> dict:
@@ -211,8 +221,7 @@ def benchmark_inference(
         cond = PolicyConditioning(CanonicalView(**cfg['canonical_view']), wrist_color_mode=sim['wrist_color_mode'])
         cond.select(graph, 'b0', 'bin_good')
         prepared = cond.prepare(obs)
-        candidates = {k: nd['pos_3d'] for k, nd in graph['nodes'].items()}
-        prompt = target_prompt(2, 'b0', candidates)
+        prompt = bench_prompt('bin_good')
     finally:
         env.close()
 
@@ -396,7 +405,7 @@ def evaluate_bench(
                     if irrecoverable['reason'] is not None:
                         raise SafetyFault(irrecoverable['reason'])
                 ex.on_policy_tick = _tick_with_early_stop
-                ok = bool(target_key in candidates and ex.execute(Decision(Phase.SORT, target_prompt(2, target_key, candidates), target_key, 'bin_good'), graph))
+                ok = bool(target_key in candidates and ex.execute(Decision(Phase.SORT, bench_prompt('bin_good'), target_key, 'bin_good'), graph))
                 reason = irrecoverable['reason'] or ex.guard.fault
             else:
                 teacher = Teacher(env)

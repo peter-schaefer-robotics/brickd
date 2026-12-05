@@ -101,9 +101,18 @@ class Randomizer:
             v=self.u(dr['light_scale']); add(world,'light',pos=s(p),diffuse=s([v]*3),dir='0 0 -1',directional='false')
         camera_tilt=Rotation.from_euler('xy',self.jitter(c['cameras'].get('top_tilt_deg',0),2),degrees=True); axes=camera_tilt.apply(np.array(top['xyaxes']).reshape(2,3)).ravel()
         add(world,'camera',name='top',pos=s(np.array(top['pos'])+self.jitter(c['cameras']['jitter_m'],3)),xyaxes=s(axes),fovy=top['fovy'])
-        target=add(world,'body',name='inspect_target',pos=s(side['target']))
-        add(world,'camera',name='inspect',mode='targetbody',target=target.get('name'),pos=s(np.array(side['pos'])+self.jitter(c['cameras']['jitter_m'],3)),fovy=side['fovy'])
-        wrist=root.find(".//camera[@name='wrist_cam']"); wrist.set('name','wrist'); wrist.set('pos',s(np.fromstring(wrist.get('pos'),sep=' ')+self.jitter(c['cameras']['jitter_m'],3)))
+        if 'xyaxes' in side:
+            # Fixed measured orientation (real kit calibration), with the same small pose randomization as top.
+            side_tilt=Rotation.from_euler('xy',self.jitter(c['cameras'].get('top_tilt_deg',0),2),degrees=True); side_axes=side_tilt.apply(np.array(side['xyaxes']).reshape(2,3)).ravel()
+            add(world,'camera',name='inspect',pos=s(np.array(side['pos'])+self.jitter(c['cameras']['jitter_m'],3)),xyaxes=s(side_axes),fovy=side['fovy'])
+        else:
+            target=add(world,'body',name='inspect_target',pos=s(side['target']))
+            add(world,'camera',name='inspect',mode='targetbody',target=target.get('name'),pos=s(np.array(side['pos'])+self.jitter(c['cameras']['jitter_m'],3)),fovy=side['fovy'])
+        wrist=root.find(".//camera[@name='wrist_cam']"); wrist.set('name','wrist'); wcfg=c['cameras'].get('wrist',{})
+        wpos=np.array(wcfg['pos'],float) if 'pos' in wcfg else np.fromstring(wrist.get('pos'),sep=' ')
+        wrist.set('pos',s(wpos+self.jitter(c['cameras']['jitter_m'],3)))
+        if 'quat' in wcfg: wrist.set('quat',s(wcfg['quat']))
+        if 'fovy' in wcfg: wrist.set('fovy',str(wcfg['fovy']))
         for inertial in world.findall('.//inertial'):
             scale=1+self.jitter(dr['link_mass_fraction'],1)[0]; inertial.set('mass',str(float(inertial.get('mass'))*scale))
             for k in ('fullinertia','diaginertia'):
@@ -127,6 +136,12 @@ class Randomizer:
         self.bins={}; self.bin_specs={}; half=np.array(c['bins']['inner_half']); t=.004
         labels=[('good',[.08,.68,.22]),('reject',[.75,.10,.12])]
         if c['bins'].get('structural_bin'): labels.append(('structural',[.88,.55,.08]))
+        if c['bins'].get('random_colors'):
+            # Bins are identified by the overlay circle only (never by their own color): draw each bin's
+            # color independently per episode so good/reject never correlates with a hue.
+            import colorsys
+            cr=np.random.default_rng(np.random.SeedSequence([int(self.seed),77]))  # separate stream: scene layouts stay seed-identical
+            labels=[(label,list(colorsys.hsv_to_rgb(cr.uniform(0,1),cr.uniform(.15,.9),cr.uniform(.3,.9)))) for label,_ in labels]
         swap=r.random()<c['bins'].get('swap_probability',0.0)
         for label,col in labels:
             name='bin_'+label; xy=np.array(c['bins'][label+'_center'])+r.uniform(-c['bins']['jitter'],c['bins']['jitter'],2)

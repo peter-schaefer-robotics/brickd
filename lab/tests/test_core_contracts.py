@@ -23,7 +23,9 @@ def test_scatter_and_novel_geometry(tmp_path):
     x=tmp_path/'source.xml';x.write_text('<mujoco><compiler meshdir="assets"/><option/><worldbody><body><camera name="wrist_cam" pos="0 0 0"/></body></worldbody><actuator/></mujoco>'); c=config(); seen=set()
     for seed in range(20):
         r=Randomizer(c,seed,'nominal');tree=ET.fromstring(r.build(x,2,brick_count=6)); assert len(r.bricks)==6 and set(r.scatter_slots.values())==set(range(6)); seen.add(np.sign(r.bins['bin_good'][1]));
-        for b in r.bricks:assert np.max(abs(b.pos[:2]-grid()[r.scatter_slots[b.name]]))<=.00200001
+        # Per-slot jitter is configured (brick.scatter_jitter, 15 mm); x is additionally clipped to the reach envelope.
+        jit=c['brick']['scatter_jitter']+1e-6
+        for b in r.bricks:assert np.max(abs(b.pos[:2]-grid()[r.scatter_slots[b.name]]))<=jit
         assert tree.find('.//body[@name="bin_good"]').get('mocap')=='true';r2=Randomizer(c,seed,'nominal');r2.build(x,2,brick_count=6);np.testing.assert_equal([b.pos for b in r.bricks],[b.pos for b in r2.bricks])
     assert seen=={-1,1}
     r=Randomizer(c,4);tree=ET.fromstring(r.build(x,2,brick_count=6,include_novel_objects=True)); assert r.bricks[0].kind=='cap' and r.bricks[1].kind=='l_bracket';assert tree.find('.//geom[@name="brick_0_cap"]').get('type')=='cylinder';assert len(tree.findall('.//body[@name="brick_1"]/geom'))==2

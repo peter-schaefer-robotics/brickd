@@ -17,7 +17,7 @@ def validate_frames(rows,dim,h,w,wrist='grayscale',*,cameras=CAMERAS,wrist_size=
         task_index(task)
         for k in cameras:
             im=row['observation.images.'+k]
-            expected=(256,256,3) if k=='top' else ((wrist_size,wrist_size,3) if k=='wrist' and wrist_size else (h,w,3))
+            expected=(256,256,3) if k=='top' else ((wrist_size,wrist_size,3) if k in ('wrist','inspect') and wrist_size else (h,w,3))
             if im.shape!=expected or im.dtype!=np.uint8: raise ValueError('invalid camera')
             if k=='wrist' and wrist=='grayscale' and not (np.array_equal(im[...,0],im[...,1]) and np.array_equal(im[...,1],im[...,2])): raise ValueError('wrist not grayscale')
 
@@ -29,7 +29,7 @@ def validate(root,local=False):
     if not local and 'top' not in cams: raise ValueError('camera schema mismatch: top view missing')
     for k in cams:
         shape=f['observation.images.'+k]['shape']
-        ok=shape==[3,256,256] if k=='top' else (shape==[3,480,640] or (k=='wrist' and shape[0]==3 and shape[1]==shape[2]))
+        ok=shape==[3,256,256] if k=='top' else (shape==[3,480,640] or (k in ('wrist','inspect') and shape[0]==3 and shape[1]==shape[2]))
         if not ok: raise ValueError('camera schema mismatch')
     data=sorted((root/'data').rglob('*.parquet')); n=0; prev={}; tasks=Counter()
     for path in data:

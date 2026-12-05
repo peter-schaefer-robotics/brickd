@@ -83,7 +83,10 @@ class PolicyRunner:
                 a=t.as_tensor(v); batch[name]=a.permute(2,0,1).float()/255 if a.ndim==3 and a.shape[-1]==3 else a.float()
         return self.pre(batch)
     def inputs(self,batch):
-        keys=list(self.cfg.image_features)+['observation.state']; values=[batch[k] for k in keys]
+        # Exported IR graphs need every declared image input; the PyTorch path lets the policy pad absent
+        # cameras itself (e.g. SmolVLA trained on top+wrist still declares the base model's camera3).
+        image_keys=[k for k in self.cfg.image_features if self.ir is not None or k in batch]
+        keys=image_keys+['observation.state']; values=[batch[k] for k in keys]
         if self.kind=='smolvla':
             from lerobot.utils.constants import OBS_LANGUAGE_TOKENS,OBS_LANGUAGE_ATTENTION_MASK
             tokens,mask=batch[OBS_LANGUAGE_TOKENS],batch[OBS_LANGUAGE_ATTENTION_MASK]

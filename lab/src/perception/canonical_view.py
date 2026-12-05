@@ -24,11 +24,16 @@ def annotate_visible_target(image, mask):
 def target_yaw(node) -> float:
     """State yaw of a brick node: 4-fold wrap [-pi/4, pi/4) for squares, 2-fold [-pi/2, pi/2) otherwise."""
     from src.perception.scene_graph import canonical_yaw, yaw_symmetry
-    symmetry=node.get('symmetry') or yaw_symmetry(node['size_3d'])
+    # Detector nodes without a measured footprint fall back to 2-fold (box-brick) symmetry instead of crashing.
+    symmetry=node.get('symmetry') or (yaw_symmetry(node['size_3d']) if node.get('size_3d') is not None else 2)
     return canonical_yaw(float(node['yaw']),symmetry)
 
 
-BIN_COLORS={'bin_good':(35,120,255),'bin_reject':(255,45,45),'bin_structural':(255,180,25)}
+# Every target bin gets the same blue circle: the VLA follows the marker, never the bin's own color
+# or a good/reject label.
+TARGET_BIN_COLOR=(35,120,255)
+BIN_COLORS={'bin_good':TARGET_BIN_COLOR,'bin_reject':TARGET_BIN_COLOR,'bin_structural':TARGET_BIN_COLOR}
+MARKER_JITTER_M=.004  # per-frame overlay jitter (was 8 mm; halved to keep grasp-scale precision)
 
 @dataclass(frozen=True)
 class CanonicalView:
@@ -70,14 +75,17 @@ class CanonicalView:
         if target is not None:
             x,y=point(target); cv2.drawMarker(out,(x,y),(0,0,0),cv2.MARKER_CROSS,19,3,cv2.LINE_8); cv2.drawMarker(out,(x,y),(30,255,65),cv2.MARKER_CROSS,19,1,cv2.LINE_8)
         if bin_node is not None:
-            p=point(bin_node); cv2.circle(out,p,10,(0,0,0),4,cv2.LINE_8); cv2.circle(out,p,10,BIN_COLORS.get(bin_id,(255,255,255)),2,cv2.LINE_8)
+            p=point(bin_node); cv2.circle(out,p,10,(0,0,0),4,cv2.LINE_8); cv2.circle(out,p,10,TARGET_BIN_COLOR,2,cv2.LINE_8)
         return out
 
 class PolicyConditioning:
     """Freeze selected pose per skill (even during occlusion); reveal bin after inspection."""
-    def __init__(self,view=None, rng=None, modality_augmentation=False, wrist_color_mode="rgb"): self.wrist_color_mode=wrist_color_mode; self.modality_augmentation=modality_augmentation; self.rng=rng; self.view=view or CanonicalView(); self.target=None; self.bin_node=None; self.target_bin_id=None; self.target_brick_id=None
+    def __init__(self,view=None, rng=None, modality_augmentation=False, wrist_color_mode="rgb"): self.wrist_color_mode=wrist_color_mode; self.modality_augmentation=modality_augmentation; self.rng=rng; self.view=view or CanonicalView(); self.target=None; self.bin_node=None; self.target_bin_id=None; self.target_brick_id=None; self._marker_state={}; self._coord_offset=None
     def select(self,graph,target_brick_id=None,target_bin_id=None):
         self.target_brick_id=target_brick_id; self.target=None if target_brick_id is None else {**graph['nodes'][target_brick_id],'pos_3d':np.asarray(graph['nodes'][target_brick_id]['pos_3d']).copy()}; self.set_bin(graph,target_bin_id)
+    def clear_target(self):
+        """Drop the brick marker + coords (PLACE phase: the brick is in hand, no stale crosshair)."""
+        self.target=None; self.target_brick_id=None
     def set_bin(self,graph,target_bin_id):
         self.target_bin_id=target_bin_id; self.bin_node=None if target_bin_id is None else {**graph['bins'][target_bin_id],'pos_3d':np.asarray(graph['bins'][target_bin_id]['pos_3d']).copy()}
     def retrack(self, graph: dict, threshold: float=.02, carrying: bool=False) -> bool:
@@ -89,21 +97,32 @@ class PolicyConditioning:
             if np.linalg.norm(np.asarray(new['pos_3d'])-old['pos_3d'])>threshold:
                 setattr(self,attr,{**new,'pos_3d':np.asarray(new['pos_3d']).copy()}); changed=True
         return changed
+    def _noisy_marker(self,key,node):
+        """Detector-like overlay noise, temporally correlated (was independent per-frame flicker):
+        a fixed per-episode offset (calibration error, +-MARKER_JITTER_M) + slow drift (<=1 mm) +
+        occasional dropout bursts of 3-10 frames (occlusion / missed detections)."""
+        if node is None or self.rng is None: return node
+        st=self._marker_state.get(key)
+        if st is None:
+            st=self._marker_state[key]={'offset':self.rng.uniform(-MARKER_JITTER_M,MARKER_JITTER_M,2),'drift':np.zeros(2),'drop':0}
+        st['drift']=np.clip(.9*st['drift']+self.rng.normal(0,.0003,2),-.001,.001)
+        if st['drop']>0: st['drop']-=1; return None
+        if self.rng.random()<.02: st['drop']=int(self.rng.integers(2,10)); return None
+        p=np.array(node['pos_3d'],copy=True); p[:2]+=st['offset']+st['drift']; return {**node,'pos_3d':p}
     def prepare(self,obs):
         out={k:v for k,v in obs.items() if k.startswith('observation.')}; target=np.zeros(7,np.float32)
         if self.target is not None:
             target[:4]=[*self.target['pos_3d'],target_yaw(self.target)]
         if self.bin_node is not None: target[4:]=self.bin_node['pos_3d']
         if self.modality_augmentation and self.rng is not None:
-            from src.data.augmentation import jitter_coordinates,wrist_augment
-            target=jitter_coordinates(target,self.rng)
+            from src.data.augmentation import wrist_augment
+            if self._coord_offset is None:
+                # One per-episode estimate error (was re-drawn every frame with p=.15): consistent with the overlay.
+                self._coord_offset=np.r_[self.rng.uniform(-.003,.003,3),self.rng.uniform(-.03,.03),self.rng.uniform(-.003,.003,3)].astype(np.float32)
+            target=target+np.where(target!=0,self._coord_offset,0).astype(np.float32)
             if 'observation.images.wrist' in out:out['observation.images.wrist']=wrist_augment(out['observation.images.wrist'],self.rng,1. if self.wrist_color_mode=='grayscale' else .3)
         out['observation.state']=np.concatenate([np.asarray(obs['observation.state'],np.float32),target])
         if 'observation.images.top' in out:
             image=self.view.render(out['observation.images.top'],obs['top_depth'],obs['top_K'],obs['top_T']);
-            def noisy(node):
-                if node is None or self.rng is None: return node
-                if self.rng.random()<.10: return None
-                p=np.array(node['pos_3d'],copy=True); p[:2]+=self.rng.uniform(-.008,.008,2); return {**node,'pos_3d':p}
-            out['observation.images.top']=self.view.annotate(image,noisy(self.target),noisy(self.bin_node),self.target_bin_id)
+            out['observation.images.top']=self.view.annotate(image,self._noisy_marker('target',self.target),self._noisy_marker('bin',self.bin_node),self.target_bin_id)
         return out

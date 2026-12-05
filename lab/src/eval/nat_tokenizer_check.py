@@ -22,47 +22,41 @@ from src.common import JOINTS, config
 from src.eval.offline_action_error import chunk_errors_deg, make_so101_fk
 
 
-def _load_nat_tokenizer(model_id: str, device: str):
-    """Load the action tokenizer attached to a NAT VLA checkpoint/policy."""
+def _load_nat_tokenizer(model_id: str, device: str, action_min: np.ndarray, action_max: np.ndarray):
+    """Load the NAT neural action tokenizer with exact MIN_MAX [-1, 1] normalization."""
     import torch
-    from lerobot.configs.policies import PreTrainedConfig
-    from lerobot.policies.factory import get_policy_class
+    from safetensors.torch import load_file
+    from lerobot.policies.nat_vla.configuration_nat_vla import NATVLAConfig, downloaded
+    from lerobot.policies.nat_vla.nat_tokenizer import NATTokenizer
 
-    cfg = PreTrainedConfig.from_pretrained(model_id)
-    cfg.device = device
-    policy = get_policy_class(cfg.type).from_pretrained(model_id, config=cfg).to(device).eval()
+    cfg = NATVLAConfig()
+    tok_id = model_id if 'tokenizer' in model_id else cfg.action_tokenizer
+    tok_rev = None if 'tokenizer' in model_id else cfg.action_tokenizer_revision
+    folder = downloaded(tok_id, ['config.json', 'model.safetensors'], tok_rev)
+    tok_cfg = json.loads((folder / 'config.json').read_text())
+    tok = NATTokenizer(tok_cfg).float().requires_grad_(False)
+    tok.load_state_dict(load_file(folder / 'model.safetensors'))
+    tok = tok.to(device).eval()
 
-    # Locate the NAT action tokenizer attribute across upstream versions.
-    candidates = [
-        getattr(policy, 'action_tokenizer', None),
-        getattr(getattr(policy, 'model', None), 'action_tokenizer', None),
-        getattr(policy, 'nat', None),
-        getattr(getattr(policy, 'model', None), 'nat', None),
-    ]
-    tok = next((c for c in candidates if c is not None), None)
-    if tok is None:
-        raise RuntimeError(
-            f'Could not locate action_tokenizer on {type(policy).__name__} loaded from {model_id}. '
-            'Verify that the LeRobot nat_vla extra is installed.'
-        )
+    lo = np.asarray(action_min, dtype=np.float32)[:6]
+    hi = np.asarray(action_max, dtype=np.float32)[:6]
+    span = np.maximum(hi - lo, 1e-6)
 
     def roundtrip(chunk_np: np.ndarray) -> np.ndarray:
-        x = torch.as_tensor(chunk_np, dtype=torch.float32, device=device)[None]
+        norm = 2.0 * (np.asarray(chunk_np, dtype=np.float32)[:, :6] - lo) / span - 1.0
+        x = torch.as_tensor(norm, dtype=torch.float32, device=device)[None]
         with torch.inference_mode():
-            if hasattr(tok, 'encode') and hasattr(tok, 'decode'):
-                codes = tok.encode(x)
+            codes = tok.encode(x)
+            try:
+                recon = tok.decode(codes, action_dim=6)
+            except TypeError:
                 recon = tok.decode(codes)
-            elif hasattr(tok, 'tokenize') and hasattr(tok, 'detokenize'):
-                codes = tok.tokenize(x)
-                recon = tok.detokenize(codes)
-            else:
-                raise RuntimeError(f'Unsupported NAT tokenizer interface on {type(tok).__name__}')
         if isinstance(recon, (tuple, list)):
             recon = recon[0]
         arr = recon.detach().float().cpu().numpy()
         if arr.ndim == 3:
             arr = arr[0]
-        return arr[:, :6]
+        return (arr[:, :6] + 1.0) * 0.5 * span + lo
 
     return roundtrip
 
@@ -91,7 +85,8 @@ def evaluate_tokenizer(
     )
     rng = np.random.default_rng(seed)
     indices = rng.choice(len(ds), size=min(frames, len(ds)), replace=False)
-    roundtrip = roundtrip_fn or _load_nat_tokenizer(model_id, device)
+    stats = ds.meta.stats['action']
+    roundtrip = roundtrip_fn or _load_nat_tokenizer(model_id, device, stats['min'], stats['max'])
     fk = make_so101_fk()
 
     rows = []

@@ -31,8 +31,10 @@ def make_encoder(cameras=CAMERAS,wrist_size=None):
     """Drop unstored cameras and resize the wrist view before PNG encoding (worker side)."""
     def encode(row):
         out={k:v for k,v in row.items() if not k.startswith('observation.images.') or k.rsplit('.',1)[-1] in cameras}
-        if wrist_size and 'observation.images.wrist' in out:
-            out['observation.images.wrist']=cv2.resize(out['observation.images.wrist'],(wrist_size,wrist_size),interpolation=cv2.INTER_AREA)
+        # wrist and inspect are stored square at wrist_size (inspect was 480x640: ~4.7x the pixels of top).
+        for cam in ('wrist','inspect'):
+            if wrist_size and 'observation.images.'+cam in out:
+                out['observation.images.'+cam]=cv2.resize(out['observation.images.'+cam],(wrist_size,wrist_size),interpolation=cv2.INTER_AREA)
         return encode_frame(out)
     return encode
 
@@ -75,7 +77,7 @@ def rollout(args):
 
 def image_shape(camera,h,w,wrist_size=None):
     if camera=='top':return (3,256,256)
-    if camera=='wrist' and wrist_size:return (3,wrist_size,wrist_size)
+    if camera in ('wrist','inspect') and wrist_size:return (3,wrist_size,wrist_size)
     return (3,h,w)
 
 def features(dim,h,w,local=False,cameras=CAMERAS,wrist_size=None):
@@ -101,7 +103,7 @@ def write_episode(writer,rows,local=False):
         writer.add_frame(row)
     writer.save_episode()
 
-def generate(root,episodes=1000,workers=2,seed=1000,profile='full_dr',telemetry='full_smoothed_force',wrist='rgb',repo_id='local/so101_multitask',local_root=None,max_attempts_per_episode=20,tasks=tuple(range(5)),mode='clearing',disturbance_prob: float=.2,contact_root=None,include_novel_objects: bool=False,counterfactual_episodes: int=180,corrective_approach_prob: float=0.,grasp_affordances: bool=False,modality_augmentation: bool=True,delay_augmentation: int=0,disturbance_kinds: tuple[str,...]=('nudge','slip','bin_shift'),*,streaming=False,resume=False,stop_file=None,max_localization_error_mm: float=15.0,cameras=None,wrist_size=None,gripper=None,scatter_jitter_mm=None,quality_gate: bool=True,min_quality_score: float=0.):
+def generate(root,episodes=1000,workers=2,seed=1000,profile='full_dr',telemetry='full_smoothed_force',wrist='rgb',repo_id='local/so101_multitask',local_root=None,max_attempts_per_episode=20,tasks=tuple(range(5)),mode='clearing',disturbance_prob: float=.2,contact_root=None,include_novel_objects: bool=False,counterfactual_episodes: int=180,corrective_approach_prob: float=0.,grasp_affordances: bool=False,modality_augmentation: bool=True,delay_augmentation: int=0,disturbance_kinds: tuple[str,...]=('nudge','slip','bin_shift'),*,streaming=False,resume=False,stop_file=None,max_localization_error_mm: float=15.0,cameras=None,wrist_size=None,gripper=None,scatter_jitter_mm=None,quality_gate: bool=True,min_quality_score: float=0.,phase_mode: str='legacy',recovery_start_prob: float=0.):
     from src.data.validate_dataset import validate_frames
     from src.sim.hand import DISTURBANCE_KINDS,HAND_KINDS
     if not disturbance_kinds or not set(disturbance_kinds)<=set(DISTURBANCE_KINDS):raise ValueError('invalid disturbance kinds')
@@ -110,7 +112,7 @@ def generate(root,episodes=1000,workers=2,seed=1000,profile='full_dr',telemetry=
     overrides={}
     if gripper is not None:overrides['gripper']={'model':gripper}
     if scatter_jitter_mm is not None:overrides['brick']={'scatter_jitter':scatter_jitter_mm/1000.0}
-    teacher_options={'disturbance_kinds':tuple(disturbance_kinds),'corrective_approach_prob':corrective_approach_prob,'grasp_affordances':grasp_affordances,'modality_augmentation':modality_augmentation and wrist=='rgb','max_localization_error_m':max_localization_error_mm/1000.0,
+    teacher_options={'disturbance_kinds':tuple(disturbance_kinds),'corrective_approach_prob':corrective_approach_prob,'grasp_affordances':grasp_affordances,'modality_augmentation':modality_augmentation and wrist=='rgb','max_localization_error_m':max_localization_error_mm/1000.0,'phase_mode':phase_mode,'recovery_start_prob':recovery_start_prob,
                      'env':{'cameras':cameras,'wrist_size':wrist_size,'overrides':overrides}}
     if not 0<=delay_augmentation<=4:raise ValueError('delay augmentation must be 0..4')
     if not 0<=corrective_approach_prob<=1:raise ValueError('invalid corrective probability')
@@ -122,7 +124,7 @@ def generate(root,episodes=1000,workers=2,seed=1000,profile='full_dr',telemetry=
     if contact_root:Path(contact_root).mkdir(parents=True,exist_ok=True)
     root=Path(root); root.parent.mkdir(parents=True,exist_ok=True); failures=root.parent/(root.name+'_failed.jsonl'); manifest=root.parent/(root.name+'_accepted.jsonl'); weights_path=root.parent/(root.name+'_chunk_weights.jsonl'); quotas={t:episodes//len(tasks)+(i<episodes%len(tasks)) for i,t in enumerate(tasks)}; counts={t:0 for t in tasks};
     if mode=='mixed' and (2 not in quotas or cf_budget>quotas[2]):raise ValueError('counterfactual budget must fit skill 2 quota')
-    dim=POLICY_STATE_DIMS[telemetry]; attempt=0
+    dim=POLICY_STATE_DIMS[telemetry]; attempt=0; n_written=0
     if resume:
         if mode!='counterfactual' or local_root:
             raise ValueError('resume requires counterfactual mode without a local dataset')
@@ -137,7 +139,7 @@ def generate(root,episodes=1000,workers=2,seed=1000,profile='full_dr',telemetry=
         for row in rows:slot_counts[row['scatter_slot']]+=1
         if any(n>cf_budget//6+(slot<cf_budget%6) for slot,n in slot_counts.items()):
             raise ValueError('existing dataset exceeds the requested slot quotas')
-        counts[2]=len(rows)
+        counts[2]=len(rows); n_written=len(rows)
         attempt=max((r['seed']-seed+1 for r in rows+failed),default=0)
     writer=make_writer(root,repo_id,dim,streaming=streaming,resume=resume,cameras=cameras,wrist_size=wrist_size)
     local_writer=make_writer(Path(local_root),repo_id+'_local',dim,True,streaming=streaming,wrist_size=wrist_size) if local_root else None
@@ -178,7 +180,11 @@ def generate(root,episodes=1000,workers=2,seed=1000,profile='full_dr',telemetry=
                         bad.write(json.dumps({**item,'reason':reason})+'\n'); bad.flush(); continue
                     try: validate_frames(result.frames,dim,config()['height'],config()['width'],wrist,cameras=cameras,wrist_size=wrist_size)
                     except ValueError as exc: bad.write(json.dumps({**item,'reason':str(exc)})+'\n'); bad.flush(); continue
-                    state_xy=decode_frame(result.frames[0])['observation.state'][-7:-5]
+                    pick=getattr(result,'pick_frames',None)
+                    if pick is not None:
+                        try: validate_frames(pick,dim,config()['height'],config()['width'],wrist,cameras=cameras,wrist_size=wrist_size)
+                        except ValueError as exc: bad.write(json.dumps({**item,'reason':'pick segment: '+str(exc)})+'\n'); bad.flush(); continue
+                    state_xy=decode_frame((pick or result.frames)[0])['observation.state'][-7:-5]
                     if loc_err_mm is not None and loc_err_mm>max_localization_error_mm:
                         bad.write(json.dumps({**item,'reason':f'localization error {loc_err_mm:.1f}mm exceeds {max_localization_error_mm:.1f}mm gate'})+'\n'); bad.flush(); continue
                     if gt_xy is not None and t in (1,2,3,4):
@@ -195,11 +201,19 @@ def generate(root,episodes=1000,workers=2,seed=1000,profile='full_dr',telemetry=
                     if delay_augmentation:
                         from src.data.delay import delay_rows
                         delay=int(np.random.default_rng(result.seed+segment).integers(1,delay_augmentation+1));result.frames=delay_rows(result.frames,delay);item['observation_delay']=delay
-                    write_episode(writer,result.frames); counts[t]+=1
-                    if quality is not None:
-                        weight_file.write(json.dumps({'episode_index':sum(counts.values())-1,'weights':quality['chunk_weights'][:len(result.frames)]})+'\n'); weight_file.flush()
+                        if pick is not None: pick=delay_rows(pick,delay)
+                    weights=list(quality['chunk_weights']) if quality is not None else None
+                    if pick is not None:
+                        # Phased task 4: separate PICK episode, then the PLACE episode (different prompts).
+                        write_episode(writer,pick); n_written+=1
+                        if weights is not None:
+                            weight_file.write(json.dumps({'episode_index':n_written-1,'weights':weights[:len(pick)]})+'\n'); weights=weights[len(pick):]
+                        good.write(json.dumps({**item,'segment':'pick','frames':len(pick),'episode_index':n_written-1})+'\n')
+                    write_episode(writer,result.frames); counts[t]+=1; n_written+=1
+                    if weights is not None:
+                        weight_file.write(json.dumps({'episode_index':n_written-1,'weights':weights[:len(result.frames)]})+'\n'); weight_file.flush()
                     if local_writer and result.local_frames: write_episode(local_writer,result.local_frames,True)
-                    good.write(json.dumps({**item,'episode_index':sum(counts.values())-1})+'\n'); good.flush(); print('accepted',counts,flush=True)
+                    good.write(json.dumps({**item,'segment':'place' if pick is not None else 'full','episode_index':n_written-1})+'\n'); good.flush(); print('accepted',counts,flush=True)
                     if stop_file and Path(stop_file).exists(): stop=True; break
                 if stop or sum(counts.values())>=episodes:
                     for _,pending_future in inflight: pending_future.cancel()
@@ -228,7 +242,9 @@ def main():
     p.add_argument('--scatter-jitter-mm',type=float,help='override brick.scatter_jitter (mm)')
     p.add_argument('--no-quality-gate',action='store_true',help='log quality metrics but admit every successful demo')
     p.add_argument('--min-quality-score',type=float,default=0.,help='also reject demos below this 0-100 judge score')
+    p.add_argument('--phase-mode',choices=['legacy','vla'],default='legacy',help="vla: fixed PICK/PLACE/COMBINED prompts; task 4 = recorded pick, unrecorded scripted inspection, recorded place")
+    p.add_argument('--recovery-start-prob',type=float,default=0.,help='vla mode: fraction of skills started from a mid-air pose (re-pick after slips)')
     a=p.parse_args();
     if a.mode=='counterfactual': a.tasks=[2]
-    generate(a.root,a.episodes,a.workers,a.seed,a.profile,a.telemetry,a.wrist,a.repo_id,a.local_root,a.max_attempts,tuple(a.tasks),a.mode,a.disturbance_prob,a.contact_root,a.include_novel_objects,a.counterfactual_episodes,a.corrective_approach_prob,a.grasp_affordances,not a.no_modality_augmentation,a.delay_augmentation,tuple(a.disturbance_kinds),streaming=a.streaming,resume=a.resume,stop_file=a.stop_file,max_localization_error_mm=a.max_localization_error_mm,cameras=a.cameras,wrist_size=a.wrist_size,gripper=a.gripper,scatter_jitter_mm=a.scatter_jitter_mm,quality_gate=not a.no_quality_gate,min_quality_score=a.min_quality_score)
+    generate(a.root,a.episodes,a.workers,a.seed,a.profile,a.telemetry,a.wrist,a.repo_id,a.local_root,a.max_attempts,tuple(a.tasks),a.mode,a.disturbance_prob,a.contact_root,a.include_novel_objects,a.counterfactual_episodes,a.corrective_approach_prob,a.grasp_affordances,not a.no_modality_augmentation,a.delay_augmentation,tuple(a.disturbance_kinds),streaming=a.streaming,resume=a.resume,stop_file=a.stop_file,max_localization_error_mm=a.max_localization_error_mm,cameras=a.cameras,wrist_size=a.wrist_size,gripper=a.gripper,scatter_jitter_mm=a.scatter_jitter_mm,quality_gate=not a.no_quality_gate,min_quality_score=a.min_quality_score,phase_mode=a.phase_mode,recovery_start_prob=a.recovery_start_prob)
 if __name__=='__main__': main()
