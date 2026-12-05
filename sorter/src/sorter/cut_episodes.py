@@ -153,54 +153,80 @@ class Dataset:
                 out[int(e)] = part if prev is None else {k: np.concatenate([prev[k], part[k]]) for k in part}
         return out
 
-    def suggest(self, e):
-        """Marks from the pauses and the leader's gripper: the longest inner gripper plateau is the hold."""
+    def pauses(self, e):
+        """(start, end) frames where the arm is still: under 15 % of its typical speed (well above the joints' reading
+        noise) for 0.25 s or more, gaps under 0.3 s joined (a wrist turn at the station); None if it never moves."""
         fr, fps = self.frames.get(e), self.fps
-        out = {'marks': {k: None for k, _ in MARKS}, 'route': 'station', 'motion_start': 0}
-        if fr is None or len(fr['state']) < fps:
-            return out
-        q, g, n = fr['state'], fr['action'][:, self.grip], len(fr['state'])
+        q = fr['state']
         keep = [i for i in range(q.shape[1]) if i not in (self.grip, self.roll)]
         v = np.r_[0, np.linalg.norm(np.diff(q[:, keep], axis=0), axis=1)] * fps
         v = np.convolve(v, np.ones(3) / 3, 'same')
         ref = np.percentile(v, 95)
         if ref <= 0:
-            return out
-        merged = []  # pauses: under 15 % of the arm's typical speed, well above the joints' reading noise
-        for a, b in runs(v < 0.15 * ref):  # joining gaps under 0.3 s (a wrist turn at the station)
+            return None
+        merged = []
+        for a, b in runs(v < 0.15 * ref):
             if merged and a - merged[-1][1] < 0.3 * fps:
                 merged[-1] = (merged[-1][0], b)
             else:
                 merged.append((a, b))
-        pauses = [p for p in merged if p[1] - p[0] >= 0.25 * fps]
+        return [p for p in merged if p[1] - p[0] >= 0.25 * fps]
+
+    def suggest(self, e):
+        """Marks from the pauses and the leader's gripper, whose longest inner plateau is the hold. Where the operator
+        made no pause, a fixed offset from the gripper stands in; those cases are listed under 'doubts'."""
+        fr, fps = self.frames.get(e), self.fps
+        out = {'marks': {k: None for k, _ in MARKS}, 'route': 'station', 'motion_start': 0, 'doubts': []}
+        if fr is None or len(fr['state']) < fps:
+            return out
+        g, n = fr['action'][:, self.grip], len(fr['state'])
+        pauses = self.pauses(e)
+        if pauses is None:
+            return out
         if pauses and pauses[0][0] == 0:
             out['motion_start'] = int(pauses[0][1])
         lo, hi = np.percentile(g, [5, 95])
         if hi - lo < 1e-3:
             return out
         high = g > (lo + hi) / 2
-        plateaus = [p for flag in (True, False) for p in runs(high == flag) if p[0] > 0 and p[1] < n]
+        plateaus = [(p, flag) for flag in (True, False) for p in runs(high == flag) if p[0] > 0 and p[1] < n]
         if not plateaus:
             return out
-        closed, opened = max(plateaus, key=lambda p: p[1] - p[0])
-        pad, sec = int(0.15 * fps), lambda f: round(float(f) / fps, 3)
-        around = lambda p, f: p[0] - pad <= f <= p[1] + pad
-        marks = out['marks']
-        before = [p for p in pauses if p[1] <= closed and not around(p, closed)]
-        if before:
-            marks['above_brick'] = sec(before[-1][1])
-        lift = next((p for p in pauses if p[0] >= closed and not around(p, closed) and p[1] <= opened), None)
-        if lift:
-            marks['lifted'] = sec(lift[0])
-            middle = [p for p in pauses if p[0] >= lift[1] and p[1] <= opened and not around(p, opened)]
-            station = max(middle, key=lambda p: p[1] - p[0], default=None)
-            if station and station[1] - station[0] >= 1.2 * fps:
-                marks['place_start'] = sec(station[1])
-            else:
-                out['route'], marks['place_start'] = 'direct', sec(lift[1])
-        bin_pause = [p for p in pauses if p[0] <= opened and (not lift or p[0] >= lift[1])]
-        if bin_pause:
-            marks['above_bin'] = sec(max(bin_pause[-1][0], opened - int(0.25 * fps)))
+        (closed, opened), hold = max(plateaus, key=lambda x: x[0][1] - x[0][0])
+        sec, marks = lambda f: round(float(f) / fps, 3), out['marks']
+        extra = [p for p in runs(high == hold) if 0 < p[0] and p[1] < closed and p[1] - p[0] >= 0.15 * fps]
+        if extra:  # the rest pose (closed from frame 0) does not count
+            out['doubts'].append(f'gripper closed {len(extra)}x before the hold (regrasp, or another brick)')
+        # 1 above the brick: end of the last pause before the close, once the gripper is open for the grasp
+        opening = max([p[0] for p in runs(high != hold) if p[1] == closed] or [0])
+        last = next((p[1] for p in reversed(pauses) if p[1] <= closed - int(0.15 * fps)), None)
+        if last is not None and closed - last <= 3.5 * fps:
+            above = max(last, opening)
+        else:
+            above = max(opening, closed - int(1.5 * fps))
+            out['doubts'].append('no stop above the brick: 1.5 s before closing')
+        marks['above_brick'] = sec(above)
+        # 2 lifted: a pause starting 0.8-3.5 s after the close, else 2 s after it
+        lift = next((p for p in pauses if 0.8 * fps <= p[0] - closed <= 3.5 * fps and p[1] <= opened), None)
+        lifted = lift[0] if lift else min(closed + int(2 * fps), opened - 1)
+        if not lift:
+            out['doubts'].append('no pause after the lift: 2 s after closing')
+        marks['lifted'] = sec(lifted)
+        # 3 place starts: end of the longest pause of 1.2 s or more after the lift (the station); else straight
+        after = lift[1] if lift else lifted
+        middle = [p for p in pauses if p[0] >= after and p[1] <= opened - int(0.15 * fps)]
+        station = max(middle, key=lambda p: p[1] - p[0], default=None)
+        if station and station[1] - station[0] >= 1.2 * fps:
+            place = station[1]
+        else:
+            out['route'], place = 'direct', after
+        marks['place_start'] = sec(place)
+        # 4 above the bowl: start of a stop (0.5 s or more) lasting until the gripper opens, at least 1 s before the
+        # opening (release pieces of 1.5 s or more); operators rarely stop, then 1 s before it
+        stop = next((p for p in reversed(pauses) if place < p[0] <= opened - int(0.5 * fps)
+                     and p[1] >= opened - int(0.3 * fps)), None)
+        marks['above_bin'] = sec(max(min(stop[0] if stop else opened, opened - int(fps)), place + int(0.2 * fps)))
+        # 5 released: half a second after opening (the leader's gripper closes again 0.6-1.5 s after)
         marks['released'] = sec(min(n - 1, opened + int(0.5 * fps)))
         return out
 
@@ -382,7 +408,8 @@ class Cuts:
         def add(name, start, end, prompt, path):
             if prompt and start is not None and end is not None and end > start:
                 segs.append({'name': name, 'start': int(start), 'end': int(end), 'prompt': prompt, 'path': path})
-        start = self.data.suggest(e)['motion_start']
+        start = self.data.suggest(e)['motion_start'] if cut.get('pick_start') is None else \
+            min(n, int(round(cut['pick_start'] * fps)))  # pick_start: e.g. after another brick earlier in the take
         if cut.get('pick_ok', True):
             add('pick', start, m['lifted'], pick, 'B')
             if not cut.get('correction'):
@@ -405,12 +432,18 @@ class Cuts:
         return segs, done
 
     def start_from(self, path):
-        """Take over another file's labels (the automatic ones) for the episodes not labelled here yet."""
-        src = json.loads(Path(path).read_text()).get('episodes', {})
+        """Take over another file's labels (the automatic ones) for the episodes not labelled here yet; automatic
+        labels nobody has touched here yet are refreshed from it."""
+        other = json.loads(Path(path).read_text())
+        src, who = other.get('episodes', {}), other.get('labeller')
         with self.lock:
-            new = [e for e in self.data.episodes if str(e) in src and str(e) not in self.store['episodes']]
-            for e in new:
-                self.store['episodes'][str(e)] = dict(src[str(e)], review=src[str(e)].get('review', 'open'))
+            new = []
+            for e in self.data.episodes:
+                c, mine = src.get(str(e)), self.store['episodes'].get(str(e))
+                untouched = mine is not None and who and mine.get('labeller') == who and mine.get('review') == 'open'
+                if c and (mine is None or (untouched and mine != dict(c, review=c.get('review', 'open')))):
+                    self.store['episodes'][str(e)] = dict(c, review=c.get('review', 'open'))
+                    new.append(e)
             if new:
                 self.write()
         return new
@@ -451,7 +484,8 @@ class Cuts:
                         'state': review_state(c) if c else 'open',
                         'thumbs': bool(thumbs and (thumbs / f'ep_{e:03d}.jpg').exists()),
                         **{k: c.get(k) for k in ('label', 'unsure', 'notes', 'pick_prompt', 'place_prompt', 'route', 'pick_ok',
-                                                 'place_ok', 'correction', 'discard', 'done', 'marks', 'labeller')}})
+                                                 'place_ok', 'correction', 'discard', 'done', 'marks', 'labeller',
+                                                 'segments', 'doubts')}})
         return out
 
 
@@ -706,13 +740,14 @@ button.on{background:#2f6fd6;border-color:#5b8fe8}a{color:#8cf}.dim{color:#9a9a9
 .head{display:flex;gap:14px;align-items:baseline;flex-wrap:wrap}.big{font-size:18px}
 .f{padding:0 4px;border-radius:4px}.unsure{background:#5a4100;color:#ffd27a;outline:1px solid #c90}
 .st{font-weight:600;margin-left:auto}.st.ok{color:#7d7}.st.fix{color:#f77}.st.open{color:#9a9a9a}
-img{display:block;width:100%;max-width:1280px;margin-top:6px;border-radius:3px;background:#222}
+img{display:block;width:100%;height:auto;max-width:1280px;margin-top:6px;border-radius:3px;background:#222}
+img.unsure{outline:3px solid #c90}.pieces{font-size:13px;margin-top:3px}
 .acts{margin-top:8px;display:flex;gap:10px;align-items:center}
 .okb{background:#1f5f2f;border-color:#3c9a55}.fixb{background:#6a2525;border-color:#a54040}
 </style></head><body>
 <header><b>Review the labels</b><span id=count class=dim></span>
 <span>show <button data-show=open class=on>open</button><button data-show=fix>to fix</button><button data-show=all>all</button></span>
-<span class=dim>Enter = OK, x = not OK (opens the editor), j/k or arrows = next/previous, u = undo</span>
+<span class=dim>check the bowl first (after release), then the brick; orange = doubtful. Enter = OK, x = not OK (opens the editor), j/k = next/previous, u = undo</span>
 <a href="/" style="margin-left:auto">editor</a></header>
 <div id=list></div>
 <script>
@@ -720,9 +755,16 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
 const api = async (p, body) => (await fetch(p, body === undefined ? {} : {method: 'POST',
   headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})).json();
-let eps = [], show = 'open', cur = null;
+let eps = [], show = 'open', cur = null, fps = 30;
 const pad = i => String(i).padStart(3, '0');
 const byIndex = i => eps.find(e => e.index === i);
+const LIMITS = {grasp: [1.5, 6], release: [1.2, 6], pick: [0, 15], place: [0, 15]};  // seconds; outside: look at the marks
+function pieces(e) {
+  const segs = e.segments || []; if (!segs.length) return '';
+  return '<div class="pieces dim">pieces: ' + segs.map(s => { const d = (s.end - s.start) / fps, [lo, hi] = LIMITS[s.name] || [0, 1e9];
+    return `<span class="${d < lo || d > hi ? 'f unsure' : ''}">${esc(s.name)} ${d.toFixed(1)} s</span>`; }).join(' · ') +
+    (e.state !== 'ok' && (e.doubts || []).length ? ` <span class=warn>· cut marks: ${e.doubts.map(esc).join('; ')}</span>` : '') + '</div>';
+}
 function card(e) {
   const l = e.label || {}, u = new Set(e.state === 'ok' ? [] : e.unsure || []), st = e.state;
   const f = (k, text) => `<span class="f ${u.has(k) ? 'unsure' : ''}" title="${u.has(k) ? 'doubtful: please look' : ''}">${esc(text || '—')}${u.has(k) ? ' ?' : ''}</span>`;
@@ -732,8 +774,8 @@ function card(e) {
       <span class=big>${f('colour', l.colour)} ${f('shape', l.shape)}, ${f('mark', mark)} → ${f('bin', l.bin)}</span>
       <span>${e.route === 'direct' ? 'straight to the bowl' : 'via the station'} · grasp ${e.pick_ok === false ? '<b class=warn>failed</b>' : 'ok'} · place ${e.place_ok === false ? '<b class=warn>failed</b>' : 'ok'}${e.correction ? ' · correction' : ''}${e.discard ? ' · <b class=warn>discard</b>' : ''}</span>
       <span class="st ${st}">${{ok: 'OK', fix: 'to fix', open: 'open'}[st]}</span></div>
-     <div class=dim>prompts: "${esc(e.pick_prompt)}" / "${esc(e.place_prompt)}"${e.notes ? ` · <span class=warn>${esc(e.notes)}</span>` : ''}</div>`;
-  const pics = e.thumbs ? `<img loading=lazy src="/thumb/ep_${pad(e.index)}.jpg" alt="key frames"><img loading=lazy src="/thumb/ep_${pad(e.index)}_marks.jpg" alt="" onerror="this.remove()">`
+     <div class=dim>prompts: "${esc(e.pick_prompt)}" / "${esc(e.place_prompt)}"${e.notes ? ` · <span class=warn>${esc(e.notes)}</span>` : ''}</div>${pieces(e)}`;
+  const pics = e.thumbs ? `<img loading=lazy width=1280 height=240 src="/thumb/ep_${pad(e.index)}.jpg" alt="key frames"><img loading=lazy width=1280 height=192 src="/thumb/ep_${pad(e.index)}_marks.jpg" alt="" class="${u.has('marks') ? 'unsure' : ''}" title="frames at the five cut marks" onerror="this.remove()">`
     : '<p class=dim>no key frames for this episode (auto_label.py frames)</p>';
   return `<div class="card ${st}" id="c${e.index}" data-ep="${e.index}">${body}${pics}
     <div class=acts>${e.labelled ? '<button class=okb data-act=ok>OK (Enter)</button><button class=fixb data-act=fix>not OK, fix it (x)</button>' : ''}
@@ -788,7 +830,7 @@ addEventListener('hashchange', () => {
   show = 'all'; document.querySelectorAll('[data-show]').forEach(x => x.classList.toggle('on', x.dataset.show === 'all')); render(+want);
 });
 (async () => {
-  eps = (await api('/api/review')).episodes;
+  const r = await api('/api/review'); eps = r.episodes; fps = r.fps;
   const want = (location.hash.match(/ep=(\d+)/) || [])[1];
   render(want == null ? null : +want);
 })();
@@ -913,7 +955,7 @@ def main():
             if self.path.startswith('/file/'):
                 return self.file(unquote(self.path[len('/file/'):]))
             if self.path == '/api/review':
-                return self.send(200, {'episodes': cuts.review_list(thumbs)})
+                return self.send(200, {'fps': data.fps, 'episodes': cuts.review_list(thumbs)})
             if self.path.startswith('/thumb/'):
                 name = self.path[len('/thumb/'):]
                 if not thumbs or not re.fullmatch(r'ep_\d+(_marks)?\.jpg', name) or not (thumbs / name).is_file():

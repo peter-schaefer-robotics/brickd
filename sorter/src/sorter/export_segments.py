@@ -28,6 +28,7 @@ import pyarrow.parquet as pq
 PATHS = {'A': ('grasp', 'release'), 'B': ('pick', 'place')}
 NUMERIC = ['action', 'observation.state', 'timestamp', 'frame_index', 'episode_index', 'index', 'task_index']
 QUANTILES = {'q01': .01, 'q10': .10, 'q50': .50, 'q90': .90, 'q99': .99}
+ODD_LIMITS = {'grasp': (1.5, 6), 'release': (1.2, 6), 'pick': (0, 15), 'place': (0, 15)}  # seconds, as in /review
 
 
 def stats(values):
@@ -157,11 +158,17 @@ def main():
     p.add_argument('--copy', action='store_true', help='copy the video files instead of hard-linking them')
     p.add_argument('--unreviewed', action='store_true', help='also automatic labels nobody accepted in the review')
     a = p.parse_args()
-    held = [e for e, c in json.loads(Path(a.cuts).read_text())['episodes'].items()
-            if c.get('done') and not c.get('discard') and c.get('review') in ('open', 'fix')]
+    cuts = json.loads(Path(a.cuts).read_text())['episodes']
+    held = [e for e, c in cuts.items() if c.get('done') and not c.get('discard') and c.get('review') in ('open', 'fix')]
     if held:
         print(f'{len(held)} episodes with unreviewed automatic labels ' + ('included' if a.unreviewed else
               'left out (review them, or --unreviewed)') + f': {", ".join(sorted(held, key=int))}', flush=True)
+    fps = float(json.loads((Path(a.dataset) / 'meta/info.json').read_text())['fps'])
+    odd = [f'{e} {s["name"]} {(s["end"] - s["start"]) / fps:.1f} s' for e, c in sorted(cuts.items(), key=lambda x: int(x[0]))
+           if c.get('done') and not c.get('discard') and (a.unreviewed or e not in held) for s in c.get('segments', [])
+           if not ODD_LIMITS.get(s['name'], (0, 1e9))[0] <= (s['end'] - s['start']) / fps <= ODD_LIMITS.get(s['name'], (0, 1e9))[1]]
+    if odd:
+        print(f'pieces of unusual length, worth a look at their marks: {"; ".join(odd)}', flush=True)
     for path in a.paths.split(','):
         out, n, frames = export(a.dataset, a.cuts, a.out, path.strip(), a.cameras and a.cameras.split(','),
                                 a.with_depth, not a.copy, a.unreviewed)
