@@ -1,4 +1,5 @@
 """Shared units: metres, radians, seconds, RGB uint8, optical depth metres."""
+import os
 from pathlib import Path
 import yaml
 import numpy as np
@@ -21,7 +22,14 @@ BIN_IDS = ('bin_good','bin_reject','bin_structural')
 def destination_for(brick,bins):
     return 'bin_structural' if brick.fused and 'bin_structural' in bins else ('bin_reject' if brick.defective else 'bin_good')
 def config(name='sim_env.yaml') -> dict:
-    with (ROOT/'configs'/name).open() as f: return yaml.safe_load(f)
+    with (ROOT/'configs'/name).open() as f: cfg=yaml.safe_load(f)
+    # SO101_PLACEMENT=slots|uniform overrides brick.placement (tests pinned to the legacy slot layout use it).
+    if name=='sim_env.yaml' and os.environ.get('SO101_PLACEMENT'):
+        cfg['brick']['placement']=os.environ['SO101_PLACEMENT']
+        if cfg['brick']['placement']=='slots':
+            # Full legacy scene: fixed bins, no prefilled bins or invisible spots, destinations by brick semantics.
+            cfg['bins'].update(placement='fixed',prefill_probability=0.,invisible_probability=0.); cfg['teacher']['random_destination']=False
+    return cfg
 def vec(x, n=6) -> np.ndarray:
     a=np.asarray(x,dtype=np.float32)
     if a.shape!=(n,) or not np.isfinite(a).all(): raise ValueError(f'expected finite ({n},), got {a.shape}')
