@@ -233,10 +233,10 @@ class Dataset:
 
 
 def label_missing(cut):
-    """What still has to be clicked before the labels are complete."""
+    """What still has to be clicked before the labels are complete. The mark is optional: the VLA prompts do not
+    use it (only the defect data does)."""
     label = cut.get('label') or {}
-    need = ['colour', 'shape', 'mark', 'bin'] + (['side'] if label.get('mark') not in (None, '', 'none') else [])
-    return [k for k in need if not label.get(k)]
+    return [k for k in ('colour', 'shape', 'bin') if not label.get(k)]
 
 
 def review_state(cut):
@@ -629,12 +629,12 @@ function chips(field, values, cur, missing) {
 function flag(key, text) { return `<label style="margin-right:10px"><input type=checkbox data-flag="${key}" ${cut[key] ? 'checked' : ''}> ${text}</label>`; }
 function renderPanel() {
   const l = cut.label, missing = new Set(labelMissing());
-  const markOn = l.mark && l.mark !== 'none', unsure = new Set(cut.review && cut.review !== 'ok' ? cut.unsure || [] : []);
+  const markOn = l.mark && l.mark !== 'none', unsure = new Set(cut.review && cut.review !== 'ok' ? (cut.unsure || []).filter(k => k !== 'mark') : []);
   const name = (f, text) => unsure.has(f) ? `<span class=warn title="automatic label, doubtful">${text} ?</span>` : text;
   $('labels').innerHTML =
     `<tr><td>${name('colour', 'brick colour')}</td><td>${chips('colour', meta.vocab.colour, l.colour, missing.has('colour'))}</td></tr>` +
     `<tr><td>${name('shape', 'brick shape')}</td><td>${chips('shape', meta.vocab.shape, l.shape, missing.has('shape'))}</td></tr>` +
-    `<tr><td>${name('mark', 'mark on it')}</td><td>${chips('mark', meta.vocab.mark, l.mark, missing.has('mark'))}</td></tr>` +
+    `<tr><td>${name('mark', 'mark (optional)')}</td><td>${chips('mark', meta.vocab.mark, l.mark, missing.has('mark'))}</td></tr>` +
     (markOn ? `<tr><td>${name('side', 'mark on side')}</td><td>${chips('side', meta.vocab.side, l.side, missing.has('side'))}</td></tr>` : '') +
     `<tr><td>${name('bin', 'went into')}</td><td>${chips('bin', meta.vocab.bin, l.bin, missing.has('bin'))}</td></tr>` +
     `<tr><td>route</td><td><button class="chip ${cut.route === 'station' ? 'on' : ''}" data-route="station">via station</button><button class="chip ${cut.route === 'direct' ? 'on' : ''}" data-route="direct">straight to the bowl</button></td></tr>` +
@@ -648,8 +648,7 @@ function renderPanel() {
 }
 function labelMissing() {
   const l = cut.label || {};
-  const need = ['colour', 'shape', 'mark', 'bin'].concat(l.mark && l.mark !== 'none' ? ['side'] : []);
-  return need.filter(k => !l[k]);
+  return ['colour', 'shape', 'bin'].filter(k => !l[k]);  // the mark is optional: the VLA prompts do not use it
 }
 function renderSegs(segs) {
   $('segs').innerHTML = segs.length ? segs.map(s => `<div>${s.path} ${s.name.padEnd(7)} ${String(s.start).padStart(5)}-${String(s.end).padEnd(5)} ${((s.end - s.start) / fps).toFixed(1)} s  "${esc(s.prompt)}"</div>`).join('')
@@ -769,10 +768,9 @@ function pieces(e) {
 function card(e) {
   const l = e.label || {}, u = new Set(e.state === 'ok' ? [] : e.unsure || []), st = e.state;
   const f = (k, text) => `<span class="f ${u.has(k) ? 'unsure' : ''}" title="${u.has(k) ? 'doubtful: please look' : ''}">${esc(text || '—')}${u.has(k) ? ' ?' : ''}</span>`;
-  const mark = l.mark && l.mark !== 'none' ? `${l.mark} mark${l.side ? ' on the ' + l.side : ''}` : 'no mark';
   const body = !e.labelled ? '<p class=dim>not labelled yet: label it in the editor</p>' :
     `<div class=head><b class=big>#${e.index}</b>
-      <span class=big>${f('colour', l.colour)} ${f('shape', l.shape)}, ${f('mark', mark)} → ${f('bin', l.bin)}</span>
+      <span class=big>${f('colour', l.colour)} ${f('shape', l.shape)} → ${f('bin', l.bin)}</span>
       <span>${e.route === 'direct' ? 'straight to the bowl' : 'via the station'} · grasp ${e.pick_ok === false ? '<b class=warn>failed</b>' : 'ok'} · place ${e.place_ok === false ? '<b class=warn>failed</b>' : 'ok'}${e.correction ? ' · correction' : ''}${e.discard ? ' · <b class=warn>discard</b>' : ''}</span>
       <span class="st ${st}">${{ok: 'OK', fix: 'to fix', open: 'open'}[st]}</span></div>
      <div class=dim>prompts: "${esc(e.pick_prompt)}" / "${esc(e.place_prompt)}"${e.notes ? ` · <span class=warn>${esc(e.notes)}</span>` : ''}</div>${pieces(e)}`;
