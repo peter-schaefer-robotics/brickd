@@ -408,7 +408,7 @@ def main():
     rng = np.random.default_rng()
     a.log.parent.mkdir(parents=True, exist_ok=True)
     new = not a.log.exists()
-    trial = 0
+    trial, missed = 0, []
     survey = not a.teleop and not a.no_survey  # look for the brick from the survey pose, not from rest
     centre = not a.teleop and not a.no_centre and not pol.sim  # centre the start on the hand picture
     at_survey = False
@@ -606,8 +606,15 @@ def main():
                 if a.offset_cm:
                     ang = rng.uniform(0, 2 * np.pi)
                     offset = a.offset_cm / 100 * np.array([np.cos(ang), np.sin(ang)])
-                plan = iks.plan_start(solver, bricks[0], pol.sim, arm.ticks(ss.LOAD, g0), offset,
-                                      np.array(a.shift_cm) / 100, a.brick_height_mm / 1000) if bricks else None
+                plan = None
+                tried = lambda c: sum(np.linalg.norm(c['xy'] - f) < 0.02 for f in missed)  # misses at this spot
+                bricks = sorted(bricks, key=lambda c: tried(c) >= 2)  # two misses on one brick: the others first
+                for i_b, cand in enumerate(bricks):  # the brick nearest the middle that the arm can start over
+                    plan = iks.plan_start(solver, cand, pol.sim, arm.ticks(ss.LOAD, g0), offset,
+                                          np.array(a.shift_cm) / 100, a.brick_height_mm / 1000)
+                    if plan['err_mm'] <= 10:
+                        bricks = [cand] + bricks[:i_b] + bricks[i_b + 1:]
+                        break
                 cv2.imwrite(str(tdir / 'detect.jpg'), iks.draw(top, view, bricks, td, plan))
                 if vs:
                     fmt = lambda b: f'x {b["xy"][0] * 100:.1f}, y {b["xy"][1] * 100:.1f} cm ({b["colour"]} {b["shape"]})' if b else '-'
@@ -625,7 +632,8 @@ def main():
                     continue
                 b = bricks[0]
                 if len(bricks) > 1:
-                    print(f'  {len(bricks)} bricks seen, taking the one nearest the middle: ' + '; '.join(iks.describe(x) for x in bricks))
+                    print(f'  {len(bricks)} bricks seen, taking the nearest to the middle that can be reached: '
+                          + '; '.join(iks.describe(x) for x in bricks))
                 if not pol.sim and not a.brick:
                     prompt = prompt_for([b['colour'], b['shape']])
                 print(f'  {iks.describe(b)}\n  start: gripper frame at {np.round(plan["target"] * 100, 1)} cm, IK error '
@@ -784,6 +792,8 @@ def main():
                 w.writerow([datetime.now().isoformat(timespec='seconds'), Path(a.checkpoint).name, prompt, trial, ok == 'y',
                             round(took, 1), chunks, round(float(np.mean(lat)), 2)])
             if not a.teleop:  # no hands needed: put a held brick back where it lay, then look again
+                if not got:
+                    missed.append(np.asarray(b['xy'], float))
                 if got and a.sort:
                     sorted_ = carry_and_release(b, plates)
                     with open(a.log.parent / f'{a.log.stem}_sort.csv', 'a', newline='') as f:

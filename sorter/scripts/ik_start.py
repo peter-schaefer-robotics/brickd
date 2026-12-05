@@ -222,22 +222,25 @@ class IK:
 def plan_start(ik, brick, sim, seed_ticks, offset=(0., 0.), shift=(0., 0.), brick_height=BRICK_HEIGHT, above=0.06):
     """Joint targets (ticks; the gripper as in seed_ticks) for the start above the brick and for `above` higher."""
     xy = np.asarray(brick['xy'], float) + np.asarray(shift, float)
-    if sim:
-        z = brick_height + SIM_HOVER
+    if sim:  # as the simulation's approach: 5.5 cm over the top, up to 3 cm lower where the arm cannot reach that high
+        heights = [brick_height + SIM_HOVER - d for d in (0.0, 0.01, 0.02, 0.03)]
     else:
-        z = REAL_START_Z
+        heights = [REAL_START_Z]
         xy = xy + REAL_START_OUT * xy / np.linalg.norm(xy)
-    target = np.r_[xy + np.asarray(offset, float), z]
     yaw = brick['yaw']
     jaws = [np.array([-np.sin(yaw), np.cos(yaw), 0.])]  # across the long axis
     if brick['shape'] == '2x2':
         jaws.append(np.array([np.cos(yaw), np.sin(yaw), 0.]))
-    best = None
-    for jaw in jaws:
-        start, info = ik.solve(target, jaw, seed_ticks)
-        score = info['err_mm'] + abs(start[4] - seed_ticks[4]) / 4096 * 100  # mm + a little for wrist roll
-        if best is None or score < best[0]:
-            best = (score, start, info)
+    for z in heights:
+        target = np.r_[xy + np.asarray(offset, float), z]
+        best = None
+        for jaw in jaws:
+            start, info = ik.solve(target, jaw, seed_ticks)
+            score = info['err_mm'] + abs(start[4] - seed_ticks[4]) / 4096 * 100  # mm + a little for wrist roll
+            if best is None or score < best[0]:
+                best = (score, start, info)
+        if best[2]['err_mm'] < 8:
+            break
     _, start, info = best
     # The approach point straight above: position first, the tool may tilt (higher up at mid reach the wrist cannot
     # keep it pointing down), the wrist roll already as at the start; lower if it cannot get there.

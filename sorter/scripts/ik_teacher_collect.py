@@ -33,6 +33,7 @@ off (only there). Nothing moves without --go. Studio and other scripts must not 
 import argparse
 import json
 import queue
+import signal
 import sys
 import threading
 import time
@@ -789,6 +790,11 @@ def main():
     a = p.parse_args()
     a.offline = a.offline or ''
 
+    def stop_now(signum, frame):  # ssh dropped (SIGHUP) or timeout/kill (SIGTERM): park like Ctrl+C
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGHUP, stop_now)
+    signal.signal(signal.SIGTERM, stop_now)
+
     rng = np.random.default_rng(a.seed or None)
     kin = L.Kin(a.xml, a.calib, floor_z_m=a.floor_cm / 100)
     tc = json.loads(a.teacher_calib.read_text())
@@ -996,7 +1002,10 @@ def run_check(a, arm, cams, teacher, bricks, session):
         q = teacher.go_above(arm, xyz, yaw, a.grip_open, q_ref)
 
         def pose(xyz_, yaw_, seed):
-            qq, _, err = kin.ik(xyz_, yaw_, seed=seed, forward=fwd, vertical_weight=0.10, iterations=200)
+            for w in (0.10, AXIS_W):  # the operators' tilt if it can be held there, else position first
+                qq, _, err = kin.ik(xyz_, yaw_, seed=seed, forward=fwd, vertical_weight=w, iterations=200)
+                if err <= 0.003:
+                    break
             if err > 0.003:
                 return None, None
             arm.move(np.append(kin.rad_to_ticks(qq), arm.cmd[5]), 0.8)
@@ -1016,8 +1025,11 @@ def run_check(a, arm, cams, teacher, bricks, session):
             return np.array(min(hb, key=lambda x: np.hypot(*(np.array(x['centre']) - ref)))['centre']) if hb else None
 
         def visit(d, tag, yaw_=None):
+            """The brick's centre in the hand image from xyz + d ('unreachable' if the IK cannot get there)."""
             qd, back = pose(xyz + d, yaw if yaw_ is None else yaw_, q)
-            c = None if qd is None else look(tag)
+            if qd is None:
+                return 'unreachable'
+            c = look(tag)
             arm.move(hold, 0.8)
             return c
 
@@ -1025,15 +1037,21 @@ def run_check(a, arm, cams, teacher, bricks, session):
         tilt = tilt_of(kin.fk(arm.present())[1])
         if i == 0 and c0 is not None:
             cx, cy = visit(np.array([0.01, 0, 0]), 'x1cm'), visit(np.array([0, 0.01, 0]), 'y1cm')
-            if cx is not None and cy is not None:
+            if isinstance(cx, np.ndarray) and isinstance(cy, np.ndarray):
                 J = np.stack([(cx - c0) / 0.01, (cy - c0) / 0.01], 1)  # px per m; columns +x, +y (at this yaw)
                 print(f'  hand image: {np.round(J[:, 0] / 1000, 1)} px per mm of +x, {np.round(J[:, 1] / 1000, 1)} per mm of +y', flush=True)
-            seen = {tag: visit(d, tag) is not None for tag, d in (('+x', np.array([a.max_offset, 0, 0])), ('-x', np.array([-a.max_offset, 0, 0])),
-                                                                   ('+y', np.array([0, a.max_offset, 0])), ('-y', np.array([0, -a.max_offset, 0])))}
+                if abs(np.linalg.det(J)) < (2000.0 ** 2) * 0.1:  # under ~2 px per mm or degenerate: no pixel -> mm conversion
+                    print('  the brick hardly moves in the hand image: no mm conversion', flush=True)
+                    J = None
+            seen = {}
+            for tag, d in (('+x', np.array([a.max_offset, 0, 0])), ('-x', np.array([-a.max_offset, 0, 0])),
+                           ('+y', np.array([0, a.max_offset, 0])), ('-y', np.array([0, -a.max_offset, 0]))):
+                c = visit(d, tag)
+                seen[tag] = 'unreachable' if isinstance(c, str) else c is not None
             print(f'  brick in the hand image at {a.max_offset * 100:.0f} cm offset: {seen}' +
-                  ('' if all(seen.values()) else '  -> lower --max-offset'), flush=True)
+                  ('' if all(v is True or v == 'unreachable' for v in seen.values()) else '  -> lower --max-offset'), flush=True)
             c45 = visit(np.zeros(3), 'turned45', yaw + np.pi / 4)
-            if c45 is not None:
+            if isinstance(c45, np.ndarray):
                 print(f'  wrist turned 45 deg: brick at {np.round(c45).astype(int)} px vs {np.round(c0).astype(int)} '
                       f'({np.linalg.norm(c45 - c0):.0f} px apart' + ('' if J is None else
                       f', about {np.linalg.norm(np.linalg.solve(J, c45 - c0)) * 1000:.0f} mm') + '); a large gap means the '
