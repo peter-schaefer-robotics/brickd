@@ -542,25 +542,33 @@ class Mover:
         lift = [k for k, ph in enumerate(plan['phase']) if ph == 'lift']
         down = [k for k, ph in enumerate(plan['phase']) if ph == 'descend']
         z_bottom = z_plan[down[-1]] if down else z_plan[0]
+        # The sag correction is measured at the hover pose (on the arm at 23:37 the elbow sagged 43 ticks there, +1.25 cm
+        # in the command) and the IK teacher keeps it for the whole piece; at the bottom the arm sags far less, so the
+        # jaws stopped ~1 cm high (measured 1.7-1.9 cm for a planned 0.75) and closed over the brick. It fades out over
+        # the descent (the command reaches the planned grasp height) and back in over the lift.
+        k0, k1 = (down[0], down[-1]) if down else (0, 0)
+        w_of = lambda k: 1.0 - (k - k0) / (k1 - k0) if k1 > k0 and k0 <= k <= k1 else 1.0
+        z_cmd = []
         for k, (tgt, ph) in enumerate(zip(plan['ticks'], plan['phase'])):
             if ph != 'still' and ph != 'correct' and ph != 'descend':
                 break
             t0 = time.monotonic()
             z_meas = kin.fk(arm.present())[0][2]
             hist.append(z_meas)
-            goal = tgt + sag
-            # Contact: the jaw tips stopped going down (under 1 mm in 5 ticks) at least 8 mm over the plan, low enough
-            # to sit on a brick. The IK teacher's test (3 mm over the plan of 4 ticks before) fired at 4.6 cm on the
-            # arm at 23:12: the arm had not started down yet (it trails its commands at half speed).
-            if (ph == 'descend' and stuck is None and z_meas < CONTACT_Z and len(hist) >= 6
-                    and z_meas - z_plan[k] > 0.008 and hist[-6] - z_meas < 0.001):
+            goal = tgt + sag * w_of(k)
+            # Contact: the jaw tips stopped going down (under 1 mm in 5 ticks) at least 8 mm over what was commanded 3
+            # ticks before, low enough to sit on a brick. The IK teacher's test (3 mm over the plan of 4 ticks before)
+            # fired at 4.6 cm on the arm at 23:12: the arm had not started down yet (it trails its commands).
+            if (ph == 'descend' and stuck is None and z_meas < CONTACT_Z and len(hist) >= 6 and len(z_cmd) >= 3
+                    and z_meas - z_cmd[-3] > 0.008 and hist[-6] - z_meas < 0.001):
                 stuck = arm.cmd.copy()
                 info['contact_stop_cm'] = round(float(z_meas) * 100, 2)
                 self.say(f'    contact stop at {z_meas * 100:.1f} cm (plan {z_plan[k] * 100:.1f})')
             if stuck is not None:
                 goal = np.append(stuck[:5], goal[5])
             safe, _, _ = arm.send(goal)
-            rows.append((round(t0 - t_start, 3), ph, round(z_plan[k] * 100, 2), round(float(kin.fk(safe)[0][2]) * 100, 2),
+            z_cmd.append(float(kin.fk(safe)[0][2]))
+            rows.append((round(t0 - t_start, 3), ph, round(z_plan[k] * 100, 2), round(z_cmd[-1] * 100, 2),
                          round(float(z_meas) * 100, 2)))
             arm.sleep(max(0.0, 1 / C.FPS - (time.monotonic() - t0)))
         if stuck is None and not self.a.offline:  # let the trailing arm arrive at the bottom before the jaws close
@@ -576,9 +584,9 @@ class Mover:
         info['jaws_stopped_at'] = self.settle_close()
         shut = self.grip_ticks(GRIP_SHUT)
         z_stuck = kin.fk(stuck)[0][2] if stuck is not None else None
-        for k in lift:
+        for j, k in enumerate(lift):
             t0 = time.monotonic()
-            goal = plan['ticks'][k] + sag
+            goal = plan['ticks'][k] + sag * min(1.0, (j + 1) / max(len(lift), 1))
             if stuck is not None and z_plan[k] < z_stuck - 0.001:
                 goal = stuck.copy()
             goal[5] = shut
