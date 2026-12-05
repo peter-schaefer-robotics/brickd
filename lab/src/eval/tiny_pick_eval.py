@@ -21,9 +21,14 @@ SUCCESS_M = 0.03
 MAX_FRAMES = 300
 
 
-def scenes(env, seed, n, max_bricks=3):
+def scenes(env, seed, n, max_bricks=3, seeds=None):
     from src.sim.geometry import exposed, unsorted
+    pool = iter(seeds) if seeds is not None else None
     while n:
+        if pool is not None:
+            seed = next(pool, None)
+            if seed is None:
+                return
         env.cfg["brick"]["kinds"] = dict(NORMAL)
         env.reset(seed=seed, options={"task": 2, "brick_count": 1 + seed % max_bricks})
         cands = [b for b in exposed(env, unsorted(env)) if b.kind in NORMAL]
@@ -32,13 +37,15 @@ def scenes(env, seed, n, max_bricks=3):
         if prompt:
             yield seed, target, prompt
             n -= 1
-        seed += 1
+        if pool is None:
+            seed += 1
 
 
-def evaluate(policy, env, *, episodes, seed, horizon, steps=None, video_dir=None, videos=2, max_frames=MAX_FRAMES):
+def evaluate(policy, env, *, episodes, seed, horizon, steps=None, video_dir=None, videos=2, max_frames=MAX_FRAMES,
+             seeds=None, blank=()):
     import cv2
     results = []
-    for i, (s, target, prompt) in enumerate(scenes(env, seed, episodes)):
+    for i, (s, target, prompt) in enumerate(scenes(env, seed, episodes, seeds=seeds)):
         from src.sim.geometry import unsorted
         z0 = {b.name: float(env.brick_position(b.name)[2]) for b in unsorted(env)}  # table bricks only; prefilled bin bricks settle
         best = {k: 0.0 for k in z0}
@@ -52,6 +59,8 @@ def evaluate(policy, env, *, episodes, seed, horizon, steps=None, video_dir=None
             for cam in ("top", "wrist"):
                 env.renderer.update_scene(env.data, camera=cam)
                 imgs[cam] = env.renderer.render().copy()
+                if cam in blank:  # camera ablation: the policy sees a black frame for this camera
+                    imgs[cam][:] = 0
             t0 = time.perf_counter()
             raw = policy(imgs, prompt, to_model(env.q, "m100"), steps)
             lat.append(time.perf_counter() - t0)
@@ -64,7 +73,7 @@ def evaluate(policy, env, *, episodes, seed, horizon, steps=None, video_dir=None
                     row = []
                     for cam in ("top", "wrist"):
                         env.renderer.update_scene(env.data, camera=cam)
-                        row.append(env.renderer.render())
+                        row.append(env.renderer.render() * (cam not in blank))
                     writer.write(cv2.cvtColor(np.concatenate(row, 1), cv2.COLOR_RGB2BGR))
                 if best[target.name] >= SUCCESS_M or frames >= max_frames:
                     done = True
@@ -95,15 +104,21 @@ def main():
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--video-dir", type=Path)
+    ap.add_argument("--seeds-file", type=Path, help="jsonl with a 'seed' per line (e.g. the training episodes log)")
+    ap.add_argument("--train-geometry", action="store_true", help="held_out=False, i.e. the training scene geometry")
+    ap.add_argument("--blank", nargs="*", default=[], choices=["top", "wrist"], help="cameras fed as black frames")
     args = ap.parse_args()
     from src.demo.vla_playground import LeRobotPolicy
     from src.sim.env import SO101Env
     policy = LeRobotPolicy(args.checkpoint, args.device)
     horizon = args.horizon or max(1, policy.cfg.chunk_size // 2)
-    env = SO101Env(dr_profile="nominal", held_out=True, wrist_color_mode="rgb", cameras=("top", "wrist"))
+    env = SO101Env(dr_profile="nominal", held_out=not args.train_geometry, wrist_color_mode="rgb", cameras=("top", "wrist"))
     t0 = time.time()
-    res = evaluate(policy, env, episodes=args.episodes, seed=args.seed, horizon=horizon, video_dir=args.video_dir)
-    res.update(checkpoint=str(args.checkpoint), horizon=horizon, eval_seconds=round(time.time() - t0, 1))
+    seeds = [json.loads(l)["seed"] for l in args.seeds_file.read_text().splitlines() if l.strip()] if args.seeds_file else None
+    res = evaluate(policy, env, episodes=args.episodes, seed=args.seed, horizon=horizon, video_dir=args.video_dir,
+                   seeds=seeds, blank=tuple(args.blank))
+    res.update(checkpoint=str(args.checkpoint), horizon=horizon, eval_seconds=round(time.time() - t0, 1),
+               train_geometry=args.train_geometry, seeds_file=str(args.seeds_file or ""), blank=args.blank)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(res, indent=1))
     print("SUMMARY", json.dumps({k: v for k, v in res.items() if k != "per_episode"}), flush=True)

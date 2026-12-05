@@ -30,6 +30,10 @@ from src.sim.real_align import (
     JOINTS_SHORT,
     ROOT,
     annotate_top_source_goal,
+    build68_markers,
+    build68_top_warp,
+    calibrated_top_warp,
+    grasp_release_from_gripper,
     nominal_top_calibration,
     rad_from_m100,
     warp_top_down,
@@ -90,7 +94,7 @@ def _cos_sim(a: np.ndarray, b: np.ndarray, eps: float = 1e-6) -> float | None:
     return float(np.dot(a, b) / (na * nb))
 
 
-def _compute_real_ep_source_goal(dataset_root: Path, model, data, qidx, site_id) -> dict[int, tuple[tuple[int, int] | None, tuple[int, int] | None]]:
+def _compute_real_ep_source_goal(dataset_root: Path, model, data, qidx, site_id, legacy: bool = False) -> dict[int, tuple[tuple[int, int] | None, tuple[int, int] | None]]:
     """For each real 'Pick, Place' episode, derive source grasp & goal release pixels on Top camera via FK."""
     import glob
     import pyarrow.parquet as pq
@@ -109,10 +113,14 @@ def _compute_real_ep_source_goal(dataset_root: Path, model, data, qidx, site_id)
             continue
         se = S[idx]
         ge = se[:, 5]
-        c_idx = np.where((ge[:-1] > 25) & (ge[1:] <= 25))[0]
-        o_idx = np.where((ge[:-1] <= 25) & (ge[1:] > 25))[0]
-        src_i = int(c_idx[0]) if len(c_idx) else len(se) // 3
-        dst_i = int(o_idx[-1]) if len(o_idx) else (2 * len(se)) // 3
+        ev = None if legacy else grasp_release_from_gripper(ge)
+        if ev is not None:
+            src_i, dst_i = ev
+        else:  # legacy (pre 2026-12-05 13:40): fixed threshold, misses most episodes -> 1/3, 2/3 fallback
+            c_idx = np.where((ge[:-1] > 25) & (ge[1:] <= 25))[0]
+            o_idx = np.where((ge[:-1] <= 25) & (ge[1:] > 25))[0]
+            src_i = int(c_idx[0]) if len(c_idx) else len(se) // 3
+            dst_i = int(o_idx[-1]) if len(o_idx) else (2 * len(se)) // 3
         src_xyz = _fk_tcp(model, data, qidx, site_id, rad_from_m100(se[src_i]))
         dst_xyz = _fk_tcp(model, data, qidx, site_id, rad_from_m100(se[dst_i]))
         ep_markers[int(ep)] = (
@@ -128,6 +136,8 @@ def evaluate_real(
     *,
     samples: int = 180,
     horizon_delta: int = 10,
+    episodes: list[int] | None = None,
+    legacy_inputs: bool = False,
 ) -> dict:
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
@@ -137,7 +147,12 @@ def evaluate_real(
     site_id = model.site("gripperframe").id
 
     # Filter strictly to 'Pick, Place' episodes (never trained on) and annotate source/goal on top view
-    ep_markers = _compute_real_ep_source_goal(dataset_root, model, data, qidx, site_id)
+    ep_markers = _compute_real_ep_source_goal(dataset_root, model, data, qidx, site_id, legacy=legacy_inputs)
+    if not legacy_inputs:  # corrected camera registration + image-detected markers (configs/calibration/real_build68_top_correction.json)
+        corr = build68_markers()
+        ep_markers = {e: corr[e] for e in ep_markers if e in corr}
+    if episodes:
+        ep_markers = {e: v for e, v in ep_markers.items() if e in set(episodes)}
     ds = LeRobotDataset(repo_id="IntelHack/so101-real-build-68", root=dataset_root, video_backend="pyav")
     ep_col = np.asarray(ds.hf_dataset["episode_index"])
     valid_idxs = np.where(np.isin(ep_col, list(ep_markers.keys())))[0]
@@ -168,8 +183,11 @@ def evaluate_real(
         for cam in ("top", "side", "hand"):
             t = item[f"observation.images.{cam}"]  # (C, H, W) float [0, 1]
             imgs[cam] = (t.permute(1, 2, 0).numpy() * 255.0).clip(0, 255).astype(np.uint8)
-        K_top, T_top = nominal_top_calibration()
-        imgs["top"] = warp_top_down(imgs["top"], K_top, T_top)
+        if legacy_inputs:
+            K_top, T_top = nominal_top_calibration()
+            imgs["top"] = warp_top_down(imgs["top"], K_top, T_top)
+        else:
+            imgs["top"] = build68_top_warp(imgs["top"])
         src_uv, dst_uv = ep_markers[ep_id]
         imgs["top"] = annotate_top_source_goal(imgs["top"], src_uv=src_uv, dst_uv=dst_uv)
 
@@ -245,12 +263,18 @@ def main():
     ap.add_argument("--horizon-delta", type=int, default=10)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--episodes", default="", help="comma list of real episode ids (e.g. the held-out split)")
+    ap.add_argument("--legacy-inputs", action="store_true", help="old nominal top warp + threshold markers (pre 2026-12-05 13:40)")
     args = ap.parse_args()
 
     t0 = time.time()
     policy = AlignedLeRobotPolicy(args.checkpoint, args.device)
-    res = evaluate_real(policy, args.dataset_root, samples=args.samples, horizon_delta=args.horizon_delta)
+    eps = [int(x) for x in args.episodes.split(",") if x.strip()] or None
+    res = evaluate_real(policy, args.dataset_root, samples=args.samples, horizon_delta=args.horizon_delta,
+                        episodes=eps, legacy_inputs=args.legacy_inputs)
     res["checkpoint"] = str(args.checkpoint)
+    res["episodes"] = eps
+    res["inputs"] = "legacy" if args.legacy_inputs else "calibrated"
     res["eval_seconds"] = round(time.time() - t0, 1)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(res, indent=2))
