@@ -39,6 +39,9 @@ Files under --out (default ~/so101-data/station_capture), real photos: they stay
   region where the held brick shows, margin 1.3 as Inspector.crop, 256x256), the input of both models. Use the same
   side_crop at the demo. --review moves crops in which a defect cannot be seen to crops_hidden/<label>/.
 - sheets/<label>/<run>_b<NN>.jpg: the brick's crops on one sheet; runs/<run>.log and runs/<run>.json; index.csv.
+- runs/<run>_top.mp4: the top camera as a video (1280x720, 30 fps, mp4v) from the Enter at the start to the park at
+  the end; runs/<run>_top.csv: one line per video frame (video_frame, cam_frame, unix_time, monotonic). Every picture's
+  <stem>.json names the video and the camera frame of its top picture (top_video, top_cam_frame).
 
 Safety as in ik_teacher_collect.py and smolvla_grasp_test.py: the runner's servo driver, safety filter and
 calibration (latest_follower_arm.json), torque --torque-pct, every step clamped to --max-step-deg and the calibrated
@@ -50,6 +53,7 @@ import argparse
 import csv
 import json
 import os
+import queue as queue_mod
 import re
 import signal
 import subprocess
@@ -236,10 +240,119 @@ class RealSense:
             pass
 
 
+class TopStream:
+    """The top D415 read all the time in a thread, so that it can be recorded as a video (we, 6.12. 00:40: video
+    of the top camera). frame() waits for the second frame that arrives after the call, as RealSense.frame did.
+    start(path) writes every frame to <path> (mp4v: this OpenCV has no H.264; ~4 ms per 1280x720 frame) and one line per
+    frame to <path>.csv (video frame, camera frame number, unix time, monotonic time). Encoding runs in its own thread
+    behind a queue, so it never delays frame(); a full queue drops video frames (counted), never camera frames."""
+
+    def __init__(self, cam, fps=30):
+        self.cam, self.fps = cam, fps
+        self.cond = threading.Condition()
+        self.latest, self.n, self.last_n, self.error, self.running = None, 0, 0, None, True
+        self.queue = self.writer = self.vw = self.csvf = self.path = None
+        self.written = self.dropped = 0
+        self.thread = threading.Thread(target=self._read, daemon=True)
+        self.thread.start()
+
+    def _read(self):
+        fails = 0
+        while self.running:
+            try:
+                img = np.asanyarray(self.cam.pipe.wait_for_frames(3000).get_color_frame().get_data()).copy()
+                fails = 0
+            except RuntimeError as ex:
+                fails += 1
+                print(f'  (top camera: {ex}; {"restarting its stream" if fails == 2 else "waiting again"})', flush=True)
+                if fails == 2:
+                    try:
+                        self.cam.pipe.stop()
+                    except RuntimeError:
+                        pass
+                    time.sleep(1.0)
+                    try:
+                        self.cam.pipe.start(self.cam.cfg)
+                    except RuntimeError:
+                        pass
+                elif fails >= 3:
+                    with self.cond:
+                        self.error = 'the top camera gives no picture (waited twice, restarted once): check its cable'
+                        self.cond.notify_all()
+                    return
+                continue
+            stamp = (time.time(), time.monotonic())
+            with self.cond:
+                self.n += 1
+                self.latest = img
+                q = self.queue
+                self.cond.notify_all()
+            if q is not None:
+                try:
+                    q.put_nowait((self.n, stamp, img))
+                except queue_mod.Full:
+                    self.dropped += 1
+
+    def frame(self, timeout=12.0):
+        with self.cond:
+            n0 = self.n
+            ok = self.cond.wait_for(lambda: self.n >= n0 + 2 or self.error, timeout)
+            if self.error:
+                raise RuntimeError(self.error)
+            if not ok:
+                raise RuntimeError('the top camera gives no picture')
+            self.last_n = self.n
+            return self.latest.copy()
+
+    def start(self, path):
+        """Record from now on into path (an .mp4); returns False if the writer does not open."""
+        self.stop()
+        vw = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*'mp4v'), self.fps, (1280, 720))
+        if not vw.isOpened():
+            return False
+        self.vw, self.path, self.written, self.dropped = vw, Path(path), 0, 0
+        self.csvf = open(self.path.with_suffix('.csv'), 'w')
+        self.csvf.write('video_frame,cam_frame,unix_time,monotonic\n')
+        q = queue_mod.Queue(maxsize=120)  # ~4 s at 30 fps, ~330 MB at most
+        self.writer = threading.Thread(target=self._write, args=(q,), daemon=True)
+        self.writer.start()
+        with self.cond:
+            self.queue = q
+        return True
+
+    def _write(self, q):
+        while True:
+            item = q.get()
+            if item is None:
+                return
+            n, (tu, tm), img = item
+            self.vw.write(cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
+            self.csvf.write(f'{self.written},{n},{tu:.3f},{tm:.3f}\n')
+            self.written += 1
+
+    def stop(self):
+        """Stop recording; returns (path, frames written, frames dropped) or None if nothing was recorded."""
+        with self.cond:
+            q, self.queue = self.queue, None
+        if q is None:
+            return None
+        q.put(None)
+        self.writer.join(timeout=60)
+        self.vw.release()
+        self.csvf.close()
+        return self.path, self.written, self.dropped
+
+    def close(self):
+        self.stop()
+        self.running = False
+        self.thread.join(timeout=4.0)
+
+
 class Cameras:
     """Top D415 (RGB, for finding the bricks), side D415 (BGR, the station) and the hand camera (BGR, MJPG 640x480).
     The hand camera is read all the time in a thread; hand() waits for a frame read after it was called (reading it
-    on demand returned what the V4L2 queue had kept: station_shots.py's hand frame at -140 deg was an old one)."""
+    on demand returned what the V4L2 queue had kept: station_shots.py's hand frame at -140 deg was an old one).
+    The top camera too (TopStream), for its video: start_video(path) / stop_video()."""
 
     def __init__(self):
         self.top_cam = RealSense(L.TOP_SERIAL, 'rgb8', 'top')
@@ -258,6 +371,7 @@ class Cameras:
             self.top_cam.frame()
             self.side_cam.frame()
         self.hand()
+        self.top_stream = TopStream(self.top_cam)  # from here on only this thread reads the top camera
 
     def _read(self):
         while self.running:
@@ -270,7 +384,17 @@ class Cameras:
                 self.cond.notify_all()
 
     def top(self):
-        return self.top_cam.frame()
+        return self.top_stream.frame()
+
+    def top_frame_no(self):
+        """The camera frame number of the last top() picture (the cam_frame column of the video's .csv)."""
+        return self.top_stream.last_n
+
+    def start_video(self, path):
+        return self.top_stream.start(path)
+
+    def stop_video(self):
+        return self.top_stream.stop()
 
     def side(self):
         return self.side_cam.frame()
@@ -287,6 +411,7 @@ class Cameras:
     def close(self):
         self.running = False
         self.reader.join(timeout=1.0)
+        self.top_stream.close()
         self.top_cam.close()
         self.side_cam.close()
         self.cap.release()
@@ -305,6 +430,15 @@ class StillCameras:
 
     def top(self):
         return self.top_rgb.copy()
+
+    def top_frame_no(self):  # no top video offline
+        return None
+
+    def start_video(self, path):
+        return False
+
+    def stop_video(self):
+        return None
 
     def side(self):
         if not self.pairs:
@@ -694,9 +828,7 @@ class Mover:
             z_now = float(kin.fk(arm.present())[0][2]) * 100
         info.update(predictions=chunks, closed_at_cm=None if z_close is None else round(z_close, 2),
                     jaws_stopped_at=settled, gripper_after_lift=round(gr, 1), z_after_cm=round(z_now, 1))
-        # held: the jaws closed and stopped on a brick. No height test: far out (x 30.6 at 00:21) s4 and the scripted lift
-        # got only 2.5 cm up with the brick held at 17.8, and it was counted as a miss; rise() takes it up anyway
-        return closed_at is not None and HOLD_MIN <= gr <= HOLD_MAX, gr, info
+        return closed_at is not None and HOLD_MIN <= gr <= HOLD_MAX and z_now > 2.5, gr, info
 
     def plate_spot(self, plate, rng, z_list=(0.08, 0.07, 0.06, 0.05)):
         """Where to drop the brick into the plate: a random spot at least 3 cm inside it (else its middle), the
@@ -1041,6 +1173,13 @@ def run(a):
                         f'{est:.0f} min. Enter = start, q = stop: ').strip().lower()
             if ans == 'q':
                 return
+        video = a.out / 'runs' / f'{run_id}_top.mp4'
+        if not a.offline:
+            if cams.start_video(video):
+                a.top_video = video.name
+                say(f'top camera video: {video}')
+            else:
+                say(f'(the top camera video does not open: {video}; the run goes on without it)')
         say(f'[{run_id}] start: {len(usable)} bricks, about {est:.0f} min; Ctrl+C parks the arm any time')
         fails, n_done, t_run = 0, 0, time.time()
         stop_file = a.out / 'STOP'  # touched during a run: stop after the brick in hand (removed then); present at the start: no run
@@ -1169,6 +1308,13 @@ def run(a):
         if arm.torque:
             mv.park()
         if cams is not None:
+            try:
+                rec = cams.stop_video()
+                if rec:
+                    say(f'top camera video: {rec[0]}, {rec[1]} frames ({rec[1] / 30:.0f} s at 30 fps)'
+                        + (f', {rec[2]} frames dropped (encoder behind)' if rec[2] else ''))
+            except Exception as ex:
+                say(f'(top camera video: {type(ex).__name__}: {ex})')
             cams.close()
         try:
             bus.ser.close()
@@ -1180,7 +1326,8 @@ def run(a):
                 f'{a.out}/crops/{a.label}; sheets in {a.out}/sheets/{a.label}')
             (a.out / 'runs' / f'{run_id}.json').write_text(json.dumps(
                 {'run': run_id, 'label': a.label, 'offline': bool(a.offline), 'bricks': results,
-                 'rolls': parse_list(a.rolls), 'tilts': parse_list(a.tilts), 'settle_s': a.settle}, indent=1))
+                 'rolls': parse_list(a.rolls), 'tilts': parse_list(a.tilts), 'settle_s': a.settle,
+                 'top_video': getattr(a, 'top_video', None)}, indent=1))
         logf.close()
 
 
@@ -1257,6 +1404,8 @@ def capture(a, arm, kin, cams, mv, groups, run_id, idx, b, g_grasp, say):
                     'pose_m100': np.round(kin.ticks_to_m100(meas), 2).tolist(),
                     'jaw_tips_cm': np.round(kin.fk(meas)[0] * 100, 2).tolist(),
                     'time': datetime.now().isoformat(timespec='milliseconds'), 'settle_s': a.settle, 'offline': bool(a.offline)}
+            meta['top_video'] = getattr(a, 'top_video', None)  # runs/<run>_top.mp4; its .csv maps cam_frame -> video frame
+            meta['top_cam_frame'] = cams.top_frame_no()
             meta['_top'] = top
             out.append((tilt, roll, stem, side, hand, meta))
     if home is None:

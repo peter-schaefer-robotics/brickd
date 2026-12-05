@@ -131,6 +131,8 @@ Alles liegt unter `~/so101-data/station_capture/`. Das sind echte Fotos: Sie ble
 | `crops_hidden/<klasse>/` | bei der Sichtung aussortiert |
 | `sheets/<klasse>/<lauf>_bNN.jpg` | alle Crops eines Steins auf einem Blatt, zum schnellen Prüfen |
 | `runs/<lauf>.log`, `.json`, `_top.jpg` | Protokoll, Zusammenfassung und Übersichtsbild mit den erkannten Steinen |
+| `runs/<lauf>_top.mp4` | Top-Kamera als Video (seit 6.12., 00:45): 1280×720, 30 fps, mp4v, vom Enter bis zum Parken; ~37 MB/min |
+| `runs/<lauf>_top.csv` | eine Zeile pro Videoframe: `video_frame, cam_frame, unix_time, monotonic`. Jede `<stem>.json` nennt `top_video` und `top_cam_frame` ihres Top-Bilds |
 | `index.csv` | eine Zeile pro Bild |
 
 - `<stem>` = `<MMDD_HHMMSS>_b<NN>-<farbe><form>_t<neigung>_r<drehwinkel>`, z. B.
