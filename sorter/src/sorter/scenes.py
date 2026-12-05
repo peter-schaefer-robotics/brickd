@@ -60,6 +60,9 @@ class LabScene(Randomizer):
     extra_marks = 0.
     pips = 0.
     palette = ()
+    offcentre = False  # marks shrunk and shifted anywhere on their face (evaluation and training option)
+    near_boxes = 0     # evaluation: this many bricks lie against a receptacle's outer wall
+    in_box = 0         # evaluation: this many bricks start inside a receptacle (fell in unnoticed)
 
     def build(self, path, task, **kw):
         root = ET.fromstring(super().build(path, task, **kw))
@@ -89,7 +92,7 @@ class LabScene(Randomizer):
             marks = [g for g in body.findall('geom') if g.get('name', '').startswith(b.name + '_mark')]
             if marks:
                 b.mark_face = str(rng.choice(FACES))
-                self.move_marks(marks, b, shell, b.mark_face)
+                self.move_marks(marks, b, shell, b.mark_face, rng if self.offcentre else None)
             poses = PLATE_POSES if b.kind.startswith('plate') else POSES
             b.pose = str(rng.choice(list(poses), p=list(poses.values())))
             if b.pose == 'side' and b.kind == 'brick_2x4':
@@ -105,7 +108,63 @@ class LabScene(Randomizer):
                 b.pos = tilt.apply([p[0], p[1], half + .0008])
                 body.set('pos', _f(b.pos))
                 body.set('quat', _f(np.roll(rot.as_quat(), 1)))
+        for b in self.bricks:
+            b.placed = None
+        if self.near_boxes or self.in_box:
+            self.place_by_boxes(world, np.random.default_rng([self.seed, 2028]), tilt)
         return ET.tostring(root, encoding='unicode')
+
+    def place_by_boxes(self, world, rng, tilt):
+        """Evaluation scenes: `in_box` bricks start inside a receptacle (one that fell in unnoticed) and `near_boxes`
+        bricks lie against a receptacle's outer wall, touching it or up to 8 mm off, along the wall or end-on. Each
+        moved brick keeps its resting pose; the spot must be within reach (12-31 cm) and 5 cm from other bricks,
+        other receptacles and the station camera. A brick with no such spot stays where it was."""
+        half_in, t = np.array(self.c['bins']['inner_half']), .004
+        movable = [b for b in self.bricks if not b.fused and world.find(f"body[@name='{b.name}']") is not None]
+        order = rng.permutation(len(movable))
+        jobs = ['in'] * min(self.in_box, len(movable)) + ['near'] * self.near_boxes
+        for job, k in zip(jobs, order):
+            b = movable[k]
+            body = world.find(f"body[@name='{b.name}']")
+            old = Rotation.from_quat(np.roll(_vec(body, 'quat'), -1)) if body.get('quat') else tilt * Rotation.from_euler('z', b.yaw)
+            local = Rotation.from_euler('z', b.yaw).inv() * tilt.inv() * old  # the resting pose without the yaw
+            z = tilt.inv().apply(_vec(body, 'pos'))[2]
+            for _ in range(40):
+                name = str(rng.choice(sorted(self.bins)))
+                c, bowl = np.asarray(self.bins[name], float), self.bin_specs[name]['kind'] == 'bowl'
+                if job == 'in':
+                    yaw = float(rng.uniform(-np.pi, np.pi))
+                    ext = np.abs((Rotation.from_euler('z', yaw) * local).as_matrix()) @ (np.asarray(b.size) / 2)
+                    if bowl:
+                        a, rad = rng.uniform(0, 2 * np.pi), rng.uniform(0, max(self.bin_specs[name]['radius'] - np.linalg.norm(ext[:2]) - .005, 0))
+                        xy = c + rad * np.array([np.cos(a), np.sin(a)])
+                    else:
+                        xy = c + rng.uniform(-1, 1, 2) * np.maximum(half_in - ext[:2] - .005, 0)
+                    height = z + .0045
+                else:
+                    if bowl:
+                        a = rng.uniform(0, 2 * np.pi)
+                        normal, outer = np.array([np.cos(a), np.sin(a)]), self.bin_specs[name]['radius'] + t
+                    else:
+                        axis, sign = int(rng.integers(2)), float(rng.choice([-1., 1.]))
+                        normal = np.eye(2)[axis] * sign
+                        outer = half_in[axis] + t
+                    tangent = np.array([-normal[1], normal[0]])
+                    yaw = float(np.arctan2(tangent[1], tangent[0]) + rng.choice([0., np.pi / 2]) + rng.uniform(-.25, .25))
+                    R = (Rotation.from_euler('z', yaw) * local).as_matrix()
+                    reach = float(np.sum(np.abs(R.T @ np.r_[normal, 0.]) * np.asarray(b.size) / 2))  # half extent along the normal
+                    along = 0. if bowl else rng.uniform(-1, 1) * max(half_in[1 - axis] - .02, 0)
+                    xy = c + normal * (outer + reach + rng.uniform(0, .008)) + tangent * along
+                    height = z
+                others = [tilt.inv().apply(o.pos)[:2] for o in self.bricks if o is not b]
+                clear = (.12 < np.linalg.norm(xy) < .31 and np.linalg.norm(xy - STATION_CAMERA[:2]) > .06
+                         and all(np.linalg.norm(xy - o) > .05 for o in others)
+                         and all(np.linalg.norm(xy - np.asarray(v)) > (.075 if self.bin_specs[n]['kind'] == 'bowl' else .11) for n, v in self.bins.items() if n != name))
+                if clear:
+                    b.pos, b.yaw, b.placed = tilt.apply([xy[0], xy[1], height]), yaw, f'{job} {name}'
+                    body.set('pos', _f(b.pos))
+                    body.set('quat', _f(np.roll((tilt * Rotation.from_euler('z', yaw) * local).as_quat(), 1)))
+                    break
 
     @staticmethod
     def jaw_friction(root):
@@ -205,11 +264,13 @@ class LabScene(Randomizer):
         b.defective, b.side = True, False
 
     @staticmethod
-    def move_marks(marks, b, shell, face):
+    def move_marks(marks, b, shell, face, rng=None):
         """Redraw the lab's mark (its strokes, in face coordinates) on another face. Bottom marks go on the ceiling
-        of the hollow underside."""
+        of the hollow underside. With rng, the mark is also shrunk to 55-100 % and shifted to a random spot that
+        keeps it on the face (off-centre marks; the lab draws them centred)."""
         hx, hy, hz = _vec(shell, 'size')
         cz = _vec(shell, 'pos')[2]
+        strokes = []
         for g in marks:
             a = _vec(g, 'fromto').reshape(2, 3)
             if b.side:  # the lab's side marks: [u, +y face, v * .65 - .002]
@@ -218,10 +279,30 @@ class LabScene(Randomizer):
                 uv = a[:, :2]
             u, v = uv[:, 0], uv[:, 1]
             side_v = v * .65 - .002
-            pts = {'top': np.c_[u, v, np.full(2, cz + hz + .0002)],
-                   'bottom': np.c_[u * .9, v * .9, np.full(2, cz + hz - WALL - .0002)],
-                   '+y': np.c_[u, np.full(2, hy + .0002), side_v], '-y': np.c_[-u, np.full(2, -hy - .0002), side_v],
-                   '+x': np.c_[np.full(2, hx + .0002), -u, side_v], '-x': np.c_[np.full(2, -hx - .0002), u, side_v]}[face]
+            strokes.append({'top': np.c_[u, v, np.full(2, cz + hz + .0002)],
+                            'bottom': np.c_[u * .9, v * .9, np.full(2, cz + hz - WALL - .0002)],
+                            '+y': np.c_[u, np.full(2, hy + .0002), side_v], '-y': np.c_[-u, np.full(2, -hy - .0002), side_v],
+                            '+x': np.c_[np.full(2, hx + .0002), -u, side_v], '-x': np.c_[np.full(2, -hx - .0002), u, side_v]}[face])
+        if rng is not None:
+            free = [k for k in range(3) if np.ptp(np.concatenate(strokes)[:, k]) > 1e-6]  # the face's two in-plane axes
+            m = .0015
+            lo_face = np.array([-hx + m, -hy + m, cz - hz + m])
+            hi_face = np.array([hx - m, hy - m, cz + hz - m])
+            if face == 'bottom':
+                lo_face[:2] += WALL
+                hi_face[:2] -= WALL
+            pts = np.concatenate(strokes)
+            centre = (pts.min(0) + pts.max(0)) / 2
+            scale = rng.uniform(.55, 1.)
+            shift = np.zeros(3)
+            for k in free:
+                half = (pts[:, k].max() - pts[:, k].min()) / 2 * scale
+                shift[k] = rng.uniform(lo_face[k] + half, hi_face[k] - half) - centre[k] if hi_face[k] - lo_face[k] > 2 * half else 0.
+            for i, s in enumerate(strokes):
+                s = s.copy()
+                s[:, free] = centre[free] + (s[:, free] - centre[free]) * scale + shift[free]
+                strokes[i] = s
+        for g, pts in zip(marks, strokes):
             g.set('fromto', _f(pts))
 
 

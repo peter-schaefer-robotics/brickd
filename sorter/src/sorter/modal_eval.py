@@ -3,6 +3,7 @@
     modal run src/sorter/modal_eval.py::main --models vision_v5 --out runs/sorter_v5
     modal run src/sorter/modal_eval.py::main --models vision_v5 --first-seed 94000 --scenes 6 --disturb pull --out runs/sorter_v5_pull
     modal run src/sorter/modal_eval.py::main --models vision_v5 --variant A --policy grasp_release_smolvla_v2 --out runs/sorter_v5_A
+    modal run src/sorter/modal_eval.py::main --models vision_v5b --disturb drop --near-boxes 2 --in-box 1 --out runs/sorter_boxes
 
 The vision models (runs/<models>/) and SmolVLA checkpoints (runs/policies/<policy>/) are read from the volume
 "so101-vision"; rendering uses software OpenGL. Each container sorts one scene with src.sorter.run.run_scene and
@@ -31,7 +32,7 @@ image = (modal.Image.debian_slim(python_version='3.12')
 
 @app.function(image=image, cpu=4.0, memory=6144, volumes={'/vol': volume}, timeout=3 * 3600, max_containers=12)
 def scene(seed: int, models: str, bricks: int, disturb: str, station: bool, variant: str, policy: str, video: bool,
-          extra_marks: float = 0., tag: str = ''):
+          extra_marks: float = 0., tag: str = '', offcentre: bool = False, near_boxes: int = 0, in_box: int = 0):
     """One scene; returns (result, latency samples per model, video bytes or None)."""
     import os
     os.chdir('/root/lab')
@@ -42,7 +43,8 @@ def scene(seed: int, models: str, bricks: int, disturb: str, station: bool, vari
     skills = load_skills(variant, '/vol/runs/policies', 'cpu', policy)
     path = Path(f'/tmp/seed{seed}.mp4') if video else None
     result = run_scene(seed, insp, skills, bricks, 'nominal', disturb.split(',') if disturb else None, station, path,
-                       log=lambda *m: print(*m, flush=True), extra_marks=extra_marks)
+                       log=lambda *m: print(*m, flush=True), extra_marks=extra_marks, offcentre=offcentre,
+                       near_boxes=near_boxes, in_box=in_box)
     clip = path.read_bytes() if path and path.exists() else None
     if tag:  # kept on the volume too: a dropped laptop connection cancels the scenes still running, not finished ones
         keep = Path(f'/vol/evals/{tag}')
@@ -57,14 +59,16 @@ def scene(seed: int, models: str, bricks: int, disturb: str, station: bool, vari
 @app.local_entrypoint()
 def main(models: str = 'vision_v5', out: str = 'runs/sorter', scenes: int = 10, first_seed: int = 93000, bricks: int = 4,
          disturb: str = '', station: bool = True, variant: str = 'scripted', policy: str = 'grasp_release_smolvla',
-         extra_marks: float = 0., video: bool = True):
+         extra_marks: float = 0., video: bool = True, offcentre: bool = False, near_boxes: int = 0, in_box: int = 0,
+         videos: int = 1):
     sys.path.insert(0, str(LAB))
     from src.sorter.run import summarize
     out_dir = LAB / out
     out_dir.mkdir(parents=True, exist_ok=True)
     seeds = list(range(first_seed, first_seed + scenes))
     tag = Path(out).name
-    jobs = [(s, models, bricks, disturb, station, variant, policy, video and k == 0, extra_marks, tag) for k, s in enumerate(seeds)]
+    jobs = [(s, models, bricks, disturb, station, variant, policy, video and k < videos, extra_marks, tag, offcentre, near_boxes, in_box)
+            for k, s in enumerate(seeds)]
     results, ms = [], {}
     for result, latency, clip in scene.starmap(jobs, order_outputs=False):
         results.append(result)
@@ -176,3 +180,83 @@ def fetch_main(out: str = 'runs/sorter'):
         elif entry.path.endswith('.mp4'):
             (out_dir / Path(entry.path).name).write_bytes(data)
     print(json.dumps(summarize(sorted(results, key=lambda r: r['seed']), ms, out_dir), indent=1))
+
+
+@app.function(image=image, cpu=2.0, memory=4096, volumes={'/vol': volume}, timeout=1800, max_containers=40)
+def grasp_trial(kind: str, pose: str, seed: int, models: str = 'vision_v5b', video: bool = False):
+    """One brick of one kind and resting pose alone on the table: survey, grasp and carry it to the green box with
+    the scripted skills, station off. Returns what happened, the measured footprint against the truth, and a video
+    (overhead and wrist) if asked."""
+    import copy
+    import os
+    os.chdir('/root/lab')
+    sys.path.insert(0, '/root/lab')
+    import numpy as np
+    from src.common import config
+    import src.sorter.scenes as scenes
+    from src.sorter.pipeline import Sorter, lying_on_side
+    from src.sorter.run import Video, final_place, paint_special_box
+    from src.vision.train import Inspector
+    scenes.POSES = {pose: 1.0}
+    scenes.PLATE_POSES = {pose: 1.0} if pose in ('upright', 'upside_down') else scenes.PLATE_POSES
+    cfg = copy.deepcopy(config())
+    cfg['brick']['kinds'] = {kind: 1.0}
+    env = scenes.SceneEnv(cfg=cfg, dr_profile='nominal', wrist_color_mode='rgb', cameras=('wrist',))
+    clip, out = None, {'kind': kind, 'pose': pose, 'seed': seed}
+    try:
+        env.reset(seed=seed, options={'task': 0, 'brick_count': 1})
+        paint_special_box(env)
+        b = env.rnd.bricks[0]
+        s = Sorter(env, Inspector(Path(f'/vol/runs/{models}'), 'CPU'), log=lambda *_: None, station=False)
+        s.arm.obs = env.observe()
+        recorder = Video(env, Path('/tmp/trial.mp4'), s) if video else None
+        if recorder:
+            s.arm.hooks.append((3, recorder.frame))
+        s.calibrate_gripper()
+        nodes = s.survey()
+        if not nodes:
+            out['result'] = 'not detected'
+            return out, None
+        n = nodes[0]
+        R = env.data.body(b.name).xmat.reshape(3, 3)
+        true_yaw = float(np.arctan2(R[1, 0], R[0, 0]))
+        out.update(measured_size=np.round(n['size_3d'], 4).tolist(), measured_yaw=round(float(n['yaw']), 3),
+                   true_yaw=round(true_yaw, 3), on_side=bool(lying_on_side(n)), oriented=n.get('symmetry') == 2)
+        t0 = env.data.time
+        decision, role = s.sort_one(n, 'good', [])
+        out.update(result=final_place(env, b), role=role, seconds=round(float(env.data.time - t0), 1),
+                   jaw=round(float(env.q[5]), 3), events=[f'{e[0]}: {e[1]}' for e in s.events if e[0] not in ('image check',)])
+        if recorder:
+            recorder.close()
+            clip = Path('/tmp/trial.mp4').read_bytes()
+    except Exception as exc:
+        out['result'] = f'error: {exc!r}'
+    finally:
+        env.close()
+    return out, clip
+
+
+@app.local_entrypoint()
+def grasp_main(kinds: str = 'slope_2x2,curved_2x2,curved_2x3,curved_2x4,brick_2x4,plate_2x4', poses: str = 'upright',
+               trials: int = 20, first_seed: int = 96000, videos: int = 2, out: str = 'runs/grasp_trials', seeds: str = ''):
+    """modal run src/sorter/modal_eval.py::grasp_main --kinds slope_2x2,curved_2x2 --trials 20
+    --seeds 96008,96014 replays exactly these seeds (with video)."""
+    out_dir = LAB / out
+    out_dir.mkdir(parents=True, exist_ok=True)
+    picked = [int(s) for s in seeds.split(',')] if seeds else [first_seed + i for i in range(trials)]
+    jobs = [(k, p, s, 'vision_v5b', bool(seeds) or i < videos) for k in kinds.split(',') for p in poses.split(',') for i, s in enumerate(picked)]
+    rows = []
+    for row, clip in grasp_trial.starmap(jobs, order_outputs=False):
+        rows.append(row)
+        if clip:
+            (out_dir / f'{row["kind"]}_{row["pose"]}_{row["seed"]}.mp4').write_bytes(clip)
+    (out_dir / 'trials.json').write_text(json.dumps(rows, indent=1, default=str))
+    table = {}
+    for r in rows:
+        key = f'{r["kind"]} {r["pose"]}'
+        t = table.setdefault(key, {'n': 0, 'green box': 0, 'table': 0, 'failed grasps': 0})
+        t['n'] += 1
+        t['green box'] += r.get('result') == 'bin_good'
+        t['table'] += r.get('result') == 'table'
+        t['failed grasps'] += sum(e.startswith(('grasp failed', 'narrow grip')) for e in r.get('events', []))
+    print(json.dumps(table, indent=1))

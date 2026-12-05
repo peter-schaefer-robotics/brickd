@@ -12,6 +12,9 @@ one gets a second look from another angle. Bricks still unsure are rejected.
 Checks: about every 250 ms while the brick is held, the jaw opening and the wrist image confirm it is still there.
 Above the box the overhead camera confirms the box is there. A failed check triggers a recovery: find and regrasp
 the dropped brick, or survey the boxes again. Bricks are dropped on a free spot of the box, just above its rim.
+Ledger: every brick released into a box, or seen falling into one, is written down. A brick that fell into a box it
+does not belong in (or before its check was done) is picked back out of a low tray; in a bowl it is flagged for a
+person, as is a box holding more bricks than the ledger knows of.
 """
 import numpy as np
 import cv2
@@ -25,6 +28,9 @@ from src.vision.approach import project, remove_jaws, robot_mask
 from src.vision.train import Inspector
 
 HOVER = 0.05                 # m between brick top and gripper frame while inspecting (higher is out of reach)
+# Where the arm waits while the overhead camera looks: raised over the station side, it hides none of the table
+# (the lab's home pose hung over the box on the -y side and hid 7.5 % of the sorting area, bricks in that box too).
+SURVEY_POSE = (1.35, -0.95, 0.53, 0.01, 0.0)
 ROLLS = (0.0, np.pi / 2, -np.pi / 2, np.pi)   # wrist turns that orbit the wrist camera around the brick
 CONF, TRIAGE_CONF, STRONG = 0.8, 0.97, 0.9   # classifier confidence: a defect view, overhead triage, decisive alone
 GOOD_MEAN, DEFECT_MAX = 0.7, 0.6   # good: mean 'good' over the views, and no single view leaning to a defect
@@ -42,7 +48,14 @@ GRASP_OFFSETS = (0.0, 0.0, 0.004)   # second try: the other axis; third: 4 mm hi
 JAW_GAP = (0.0177, 0.071)    # m between the jaw pads at gripper angle 0, and m per rad (measured on the model)
 NARROW = 0.06                # rad: closed this much further than the brick's measured width allows: an edge or a stud
 ON_SIDE = (0.029, 0.028)     # m: taller than an upright brick and narrower than one: a brick lying on a side
+SQUARE, PROFILE_RISE = 1.3, 0.006   # square footprint (aspect below this); a top rising this much more one way is a slope
+WIDE_OPEN = 0.6              # rad, 55 mm between the jaws: used when both fingers stay clear of neighbours and walls
+FIXED_FINGER = (-.026, .0121, .020)    # the fixed finger up to 42 mm above its tip: offset along the jaw axis, thickness, width (m)
+MOUNT = (-.013, .042, .065, .0475, .0446)  # the wrist camera mount: jaw-axis offset, thickness, width, sideways offset, height above the tips (m)
 SHORT = (0.027, 0.04)        # m: lying on a side with a footprint this long (a 2x2): hold it by its flat end faces
+SIDE_WIDTH = 0.026           # m: a brick on its side is held across studs and underside, 24 mm plus the studs
+LOW_BOX = 0.035              # m: receptacles with a lower rim (trays, 25 mm) can be picked out of; bowls (50 mm) not
+PICK_OUTS = 2                # bricks picked back out of a box per scene, at most
 BIN_FOR = {'good': 'bin_good', 'circle': 'bin_structural'}   # every other defect goes to bin_reject
 HUES = {'bin_good': 125, 'bin_reject': 0, 'bin_structural': 220}   # receptacle colours (degrees)
 
@@ -78,6 +91,38 @@ class Arm(Teacher):
     def reachable(self, xyz, yaw, vertical, tol=.006):
         q, cost = self.solve(xyz, yaw, vertical_weight=vertical)
         return cost < .03 and self.position_error(q, xyz) < tol and not self.self_collides(q)
+
+    def servo(self, xyz, yaw, grip, vertical_weight, tol=.0015, rounds=3):
+        """Hold the gripper frame over xy although the joints sag under the arm's weight (at 29 cm reach and 8 cm
+        height the gripper hung 6-13 mm too far out): aim past the target by the remaining error and settle, a few
+        times. Horizontal only (lower down the sag is smaller, so a height correction from above overshoots: the
+        jaws then held a plate 3 mm too high), and only for errors a sag explains (under 15 mm). Returns the aim
+        offset that holds it there, to carry on along a line with."""
+        xyz = np.asarray(xyz, float)
+        aim = xyz.copy()
+        for _ in range(rounds):
+            err = np.r_[xyz[:2] - self.e.xyz[:2], 0.]
+            if not tol < np.linalg.norm(err) < .015:
+                break
+            aim = aim + err
+            q, _ = self.solve(aim, yaw, vertical_weight=vertical_weight, seed=self.command(), lock_roll=yaw is None)
+            q[-1] = grip
+            self.settle(q, xyz, tol, True, cap=20)
+        return aim - xyz
+
+    def follow_line_from(self, start, xyz, yaw, grip, vertical_weight=.10, speed=.2, tolerance=.007):
+        """The teacher's follow_line, with the commanded line starting at `start` (a servoed aim) instead of where
+        the gripper is: otherwise the arm sags back at the start of the line and swings over during it."""
+        e, start, xyz = self.e, np.asarray(start, float), np.asarray(xyz, float)
+        duration = max(e.cfg['teacher'].get('min_move_s', .2), 1.875 * float(np.linalg.norm(xyz - start)) / speed)
+        q = self.command()
+        grip_start = float(q[-1])
+        for s in min_jerk(max(1, int(np.ceil(duration * e.fps)))):
+            q = self.solve(start + s * (xyz - start), yaw, seed=q, iterations=30, vertical_weight=vertical_weight,
+                           max_error=.004, lock_roll=yaw is None)[0]
+            q[-1] = grip_start + s * (grip - grip_start)
+            self.tick(q, True)
+        return self.settle(q, xyz, tolerance, True)
 
     def solve_tool(self, xyz, forward, roll, seed, w=.3, iters=200):
         """IK for the gripper frame at xyz with the tool axis along `forward` (a 5-joint arm reaches directions in the
@@ -150,6 +195,9 @@ class Sorter:
         self.diagnose = None  # evaluation hook: after a loss, how far the true brick is from the jaws
         self.jaw_trace = []   # gripper angle at each grasp check of the current hold
         self.identify = None  # evaluation hook: world point -> name of the true brick there (for the log)
+        self.ledger = []      # bricks released into a box or seen falling into one: dict(box, decision, xy, how)
+        self.flags = []       # boxes a person should look into: dict(box, why)
+        self.audited, self.picked_out = {}, 0
 
     def calibrate_gripper(self):
         """Close the empty gripper once: where it stalls is the 'holding nothing' reference."""
@@ -185,12 +233,15 @@ class Sorter:
     def survey(self, boxes_only=False):
         """Park, look from above: brick nodes (3D) with their overhead crops; receptacles by role. With a brick in the
         gripper (boxes only), the arm parks slowly."""
-        park = np.array(self.e.cfg['robot']['home'], float)
-        park[5] = self.arm.command()[5]  # the parked pose opens the gripper; a held brick must stay held
+        park = np.r_[SURVEY_POSE, self.arm.command()[5]]  # a held brick stays held
         self.arm.move_joints(park, speed=.6 if boxes_only else 1.5)
-        rgb, depth, _, K, T = self.e.camera('top', noise=False)
+        rgb, depth, seg, K, T = self.e.camera('top', noise=False)
+        # The arm's own pixels (pose and camera are known) are never part of a brick or a box. (Parked in the lab's
+        # home pose, it hung over a bowl, whose rim then came out at 13 cm and its centre 3.4 cm off.)
+        arm = robot_mask(self.e, seg)
         dets = []
         for label, conf, box, mask in self.detect(rgb):
+            mask = mask & ~arm
             role = self.box_role(rgb, mask) if label == 'bin' else 'brick'
             if role:
                 dets.append(Detection(role, mask, conf))
@@ -215,6 +266,7 @@ class Sorter:
                     b['pos_3d'] = np.r_[cx, cy, b['pos_3d'][2]]
                     b['size_3d'] = np.r_[w, h, b['size_3d'][2]]
                     b['yaw'] = float(np.deg2rad(angle))
+                    b['round'] = bool(max(w, h) < 1.15 * min(w, h))  # a bowl: its outline is the square around it
         self.bins.update(graph.bins)
         if boxes_only:
             return []
@@ -222,7 +274,9 @@ class Sorter:
         for n in nodes:
             ys, xs = np.nonzero(n['mask'])
             n['top_box'], n['top_rgb'] = np.array([xs.min(), ys.min(), xs.max(), ys.max()], float), rgb
+            n['points'] = unproject(n['mask'], depth, K, T)  # the top surface in 3D, for the grasp axis
             n['in_bin'] = n.get('in_bin') or inside_box(n, self.bins)
+            n['box'] = self.box_at(n['pos_3d']) if n['in_bin'] else None
         self.nodes = nodes
         return nodes
 
@@ -274,12 +328,17 @@ class Sorter:
     # ------------------------------------------------------------------ skills
     def approach(self, node, height, grip, vertical=.1):
         """Above the brick at `height` over its top: first high (clear of the neighbours) when the arm reaches that
-        high, then straight down; a direct joint move from the parked pose can sweep the jaws through bricks."""
+        high, then straight down; a direct joint move from the parked pose can sweep the jaws through bricks. At the
+        far edge of the table (29 cm) a tool pointing down does not reach that high: there the hover is up to 3 cm
+        lower, reached from high above a point further in along a line out and down. (The direct move swept the
+        moving jaw through such a brick at 2.5 cm and pushed it 4 cm.)"""
         p, yaw = node['pos_3d'], node['yaw']
-        goal = np.r_[p[:2], node['top_z'] + height]
-        for clear in (.10, .08):
-            above = np.r_[p[:2], node['top_z'] + clear]
-            if clear > height and self.arm.reachable(above, yaw, .025):
+        r = max(float(np.linalg.norm(p[:2])), 1e-6)
+        goal = next((np.r_[p[:2], node['top_z'] + h] for h in (height, height - .01, height - .02, height - .03)
+                     if self.arm.reachable(np.r_[p[:2], node['top_z'] + h], yaw, vertical)), np.r_[p[:2], node['top_z'] + height])
+        for clear, inward in ((.10, 0.), (.08, 0.), (.10, .06), (.08, .06), (.065, .06), (.065, .09)):
+            above = np.r_[p[:2] * max(r - inward, .05) / r, node['top_z'] + clear]
+            if clear > goal[2] - node['top_z'] and self.arm.reachable(above, yaw, .025):
                 self.arm.move(above, yaw, grip, vertical_weight=.025)
                 return self.arm.follow_line(goal, yaw, grip, vertical_weight=vertical, speed=.2)
         return self.arm.move(goal, yaw, grip, vertical_weight=vertical)
@@ -325,10 +384,10 @@ class Sorter:
         """Hold the brick above the inspection station and look at it with the station camera (10 cm away, 45 degrees
         below, outside the station). Upright, the wrist alone turns it once around: four views, each with the
         underside and one side face head-on (the brick circles 12 mm around the roll axis; the crop follows the
-        detector). Then the tool tilts 15 degrees towards the camera, which shows the inside of the hollow underside
-        that the upright views see only at a grazing angle. The brick never turns sideways (that is where it used to
-        slip). Returns [(view, name)]; a view that did not clearly detect the
-        brick is None (not seen)."""
+        detector). Then the tool tilts 15 degrees towards the camera, twice (turned 0 and 180 degrees), which shows
+        the inside of the hollow underside from both sides; the upright views see it only at a grazing angle. The
+        brick never turns sideways (that is where it used to slip). Returns [(view, name)]; a view that did not
+        clearly detect the brick is None (not seen)."""
         lo, hi = self.e.limits[4]
         cam = self.e.data.cam_xpos[self.e.model.camera('inspect').id]
         toward = (cam - STATION)[:2] / np.linalg.norm((cam - STATION)[:2])
@@ -350,14 +409,15 @@ class Sorter:
                 out[i] = (again, out[i][1] + ' again')  # that angle's false alarm (a glint, a stud edge)
             else:
                 out.append((again, out[i][1] + ' again'))
-        q, err = self.arm.solve_tool(STATION, np.r_[np.sin(TILT) * toward, -np.cos(TILT)], rolls[0], q0, iters=400)
-        if err < .015:  # the tilted pose sits ~7 mm off the station point; the crop follows the detector
-            q[-1] = self.closed
-            self.arm.move_joints(q, speed=STATION_SPEED)
-            self.arm.hold(q, 20)
-            out.append((self.judge_at('inspect', self.e.xyz, min_area=MIN_VIEW), 'tilted'))
-        else:
-            out.append((None, 'tilted'))
+        for k in (0, 2):  # tilted towards the camera, from two sides: each wall shades the other half of the cavity
+            q, err = self.arm.solve_tool(STATION, np.r_[np.sin(TILT) * toward, -np.cos(TILT)], rolls[k], q0, iters=400)
+            if err < .015:  # the tilted pose sits ~7 mm off the station point; the crop follows the detector
+                q[-1] = self.closed
+                self.arm.move_joints(q, speed=STATION_SPEED)
+                self.arm.hold(q, 20)
+                out.append((self.judge_at('inspect', self.e.xyz, min_area=MIN_VIEW), f'tilted {k * 90}'))
+            else:
+                out.append((None, f'tilted {k * 90}'))
         self.arm.move_joints(q0, speed=STATION_SPEED)
         self.arm.follow_line(np.r_[STATION[:2], CARRY_HEIGHT], None, self.closed, vertical_weight=.1, speed=.2)
         return out
@@ -383,13 +443,75 @@ class Sorter:
         if approach:
             self.approach(node, .055, self.grasp_open, vertical=.025)  # the lab teacher's approach weights
         self.held = (node['top_z'] - (node['pos_3d'][2] - node['size_3d'][2] / 2), node['top_z'] - grasp_height(node) - offset)
-        self.arm.follow_line(np.r_[p[:2], grasp_height(node) + offset], node['yaw'], self.grasp_open, vertical_weight=.055, speed=.2)
+        # The SO-101 has one fixed and one moving jaw, so the gripper frame is not in the middle of the open jaws:
+        # aimed at the brick's centre, the fixed jaw passed 4 mm from it and often landed on its edge. Aim the middle
+        # of the jaw opening at the brick instead, and open wider where the fingers stay clear of the neighbours.
+        opening, jaw, side = self.grasp_opening(node)
+        target = np.r_[p[:2] - window_centre(opening) * jaw, grasp_height(node) + offset]
+        # At full stretch the joints sag: stop 3 cm above the grasp point, servo there, come down by the same offset.
+        self.arm.follow_line(target + [0, 0, .03], node['yaw'], opening, vertical_weight=.055, speed=.2)
+        sag = self.arm.servo(target + [0, 0, .03], node['yaw'], opening, .055)
+        self.arm.follow_line_from(target + [0, 0, .03] + sag, target + sag, node['yaw'], opening, vertical_weight=.055,
+                                  tolerance=.007 + float(np.linalg.norm(sag)))
         q = self.arm.command()
         q[-1] = self.closed
         self.close_jaws(q)
         self.arm.follow_line(self.e.xyz + [0, 0, .056], None, self.closed, vertical_weight=.012)
         self.close_jaws(self.arm.command())
         return self.holding()
+
+    def grasp_opening(self, node):
+        """(jaw opening, unit vector towards the moving jaw, unit vector along the fingers' width), with the gripper
+        above the brick. Aimed so the brick sits mid-way between the open jaws, both fingers must keep 3 mm from every
+        other brick and receptacle in the survey: the wide opening if it fits, else the lab teacher's. If neither
+        fits (a brick against a box wall or a neighbour), the jaws turn 90 degrees and close across the brick's other
+        side if those fingers fit, as wide as that side needs. With nothing clear, the teacher's opening is tried."""
+        R = self.e.data.site_xmat[self.e.site].reshape(3, 3)
+        jaw, side = R[:2, 2] / np.linalg.norm(R[:2, 2]), R[:2, 1] / np.linalg.norm(R[:2, 1])
+        home = node.get('box') if node['in_bin'] else None  # picking it out of a tray: that tray's walls count
+        others = [n for n in self.nodes if n is not node and (not n['in_bin'] or (home and n.get('box') == home))]
+        others += [w for role, b in self.bins.items() for w in (walls(b) if role == home else [b])]
+        # the wrist camera mount passes 45 mm above the jaw tips: low enough to hit a bowl's rim
+        # (the measured rim lies ~4 mm above the real one: the 98th percentile of its depth points)
+        mount_low = grasp_height(node) + MOUNT[4] < max([b['rim_z'] for b in self.bins.values() if b.get('round')], default=0) - .004
+
+        def clear(opening, jaw, side):
+            centre = node['pos_3d'][:2] - window_centre(opening) * jaw
+            fingers = [finger_box(centre, jaw, side, *FIXED_FINGER), finger_box(centre, jaw, side, *moving_finger(opening))]
+            ok = all(gap(f, o) >= (.001 if 'rim_z' in o else .003) for f in fingers for o in others)
+            if ok and mount_low:
+                mount = finger_box(centre, jaw, side, *MOUNT[:4])
+                ok = all(gap(mount, b) >= .001 for b in self.bins.values() if b.get('round'))
+            return ok
+
+        # Either way round: the wrist turned half round puts the fixed jaw and the camera mount on the other side
+        # (the roll joint's range allows that from most angles).
+        q = self.arm.command()
+        flips = [0.] + [f for f in (np.pi, -np.pi) if self.e.limits[4][0] + .4 < q[4] + f < self.e.limits[4][1] - .4][:1]
+        for opening in (WIDE_OPEN, self.grasp_open):
+            for f in flips:
+                if clear(opening, -jaw if f else jaw, -side if f else side):
+                    if f:
+                        self.events.append(('grasp flipped', 'the wrist turned half round for room'))
+                        self.arm.move_joints(np.r_[q[:4], q[4] + f, q[5]], speed=2.)
+                        R = self.e.data.site_xmat[self.e.site].reshape(3, 3)
+                        jaw, side = R[:2, 2] / np.linalg.norm(R[:2, 2]), R[:2, 1] / np.linalg.norm(R[:2, 1])
+                    return opening, jaw, side
+        # the other side of the brick: the jaws then close along the former finger width (either jaw may end up on
+        # either side after the wrist turns, so both placements must fit)
+        opening = min(jaw_angle(max(node['size_3d'][:2])) + .25, self.open)
+        # Only box bricks: turned, a slope or curved brick (its top rises along one axis) is held on its sloped faces
+        # and slipped (6 failed grasps in 20 trials), a plate by its ends.
+        thin = node['top_z'] - (node['pos_3d'][2] - node['size_3d'][2] / 2) < THIN
+        if not thin and not profiled(node) and all(clear(opening, s * side, -s * jaw) for s in (1, -1)):
+            node['yaw'] += np.pi / 2
+            node['across'] = max(node['size_3d'][:2])
+            self.events.append(('grasp turned', 'the usual side has no room for the fingers'))
+            self.approach(node, .055, self.grasp_open, vertical=.025)
+            R = self.e.data.site_xmat[self.e.site].reshape(3, 3)
+            return opening, R[:2, 2] / np.linalg.norm(R[:2, 2]), R[:2, 1] / np.linalg.norm(R[:2, 1])
+        self.events.append(('grasp crowded', 'no opening keeps the fingers clear'))
+        return self.grasp_open, jaw, side
 
     def demo_start(self, node):
         """Where the demonstrations started a learned skill: parked, then straight to 5.5 cm above the brick. (The
@@ -530,10 +652,93 @@ class Sorter:
         self.arm.hold(q, 15)
         self.arm.follow_line([*xy, CARRY_HEIGHT], None, self.grasp_open, vertical_weight=.008)
 
-    def find_again(self, near, others, radius):
-        """Survey and return the brick near `near` that is none of the other known bricks (by position), or None."""
-        free = [n for n in self.survey() if not n['in_bin'] and all(np.linalg.norm(n['pos_3d'][:2] - o) > .02 for o in others)]
+    def find_again(self, near, others, radius, box=None):
+        """Survey and return the brick near `near` that is none of the other known bricks (by position), or None.
+        box: also look inside this receptacle (a brick being picked back out of it)."""
+        free = [n for n in self.survey() if (not n['in_bin'] or (box and n.get('box') == box))
+                and all(np.linalg.norm(n['pos_3d'][:2] - o) > .02 for o in others)]
         return nearest(free, near, radius)
+
+    # ------------------------------------------------------------------ what went into which box
+    def box_at(self, xy, margin=0.):
+        """The receptacle whose measured outline (grown by margin) contains the point, or None."""
+        for role, b in self.bins.items():
+            c, s = np.cos(b['yaw']), np.sin(b['yaw'])
+            d = np.array([[c, s], [-s, c]]) @ (np.asarray(xy)[:2] - b['pos_3d'][:2])
+            if np.all(abs(d) < b['size_3d'][:2] / 2 + margin):
+                return role
+        return None
+
+    def box_contents(self):
+        """role -> the bricks the last survey saw inside that receptacle."""
+        out = {role: [] for role in self.bins}
+        for n in self.nodes:
+            if n['in_bin'] and n.get('box') in out:
+                out[n['box']].append(n)
+        return out
+
+    def low(self, role):
+        """A tray the jaws can reach into (25 mm walls); not a bowl (50 mm)."""
+        b = self.bins[role]
+        return not b.get('round') and b['rim_z'] < LOW_BOX
+
+    def fell_into(self, where, before, decision, final, others):
+        """After a loss, with the brick not near the point of loss: the box it fell into. A brick that appeared in a
+        box since the survey before the loss is the one. With none seen there, a brick on the table that is none of
+        the known ones is it (bounced further away; the next round picks it up); with none of those either, the box
+        under the point of loss. Written to the ledger. Returns (the brick to pick back out of a tray it does not
+        belong in, or None; the box when it is the one the brick's final verdict sends it to, else None)."""
+        new = [(role, n) for role, ns in self.box_contents().items() for n in ns
+               if all(np.linalg.norm(n['pos_3d'][:2] - m['pos_3d'][:2]) > .025 for m in before.get(role, []))]
+        if new:
+            role, n = min(new, key=lambda rn: np.linalg.norm(rn[1]['pos_3d'][:2] - where[:2]))
+        elif any(not m['in_bin'] and all(np.linalg.norm(m['pos_3d'][:2] - o) > .02 for o in others) for m in self.nodes):
+            self.events.append(('lost', 'bounced further away on the table'))
+            return None, None
+        else:
+            role, n = self.box_at(where, .03), None
+        if role is None:
+            return None, None
+        belongs = final and BIN_FOR.get(decision, 'bin_reject') == role
+        self.events.append(('fell into', role + (' (its box)' if belongs else '') + ('' if n is not None else ' (not seen there)')))
+        if belongs:
+            self.ledger.append(dict(box=role, decision=decision, xy=(n['pos_3d'][:2] if n is not None else where[:2]).copy(), how='fell'))
+            return None, role
+        if n is not None and self.low(role) and self.picked_out < PICK_OUTS:
+            self.picked_out += 1
+            self.events.append(('pick out', role))
+            return n, None
+        self.ledger.append(dict(box=role, decision=decision, xy=(n['pos_3d'][:2] if n is not None else where[:2]).copy(), how='fell'))
+        self.flags.append(dict(box=role, why=f'a brick fell in ({decision}, {"final" if final else "not yet checked"})'))
+        return None, None
+
+    def left_in(self, box):
+        """A brick could not be picked back out of a box it does not belong in."""
+        if box:
+            self.audited[box] = self.audited.get(box, 0) + 1
+            self.flags.append(dict(box=box, why='a brick that does not belong there could not be picked back out'))
+
+    def audit(self):
+        """Bricks seen in each box against the ledger. More than that got in unnoticed (pushed in by the jaws, a fall
+        the checks missed). Returns the surplus bricks in trays (those farthest from where the ledger put bricks)
+        to pick back out; the others are flagged."""
+        extra = []
+        for role, ns in self.box_contents().items():
+            known = [entry['xy'] for entry in self.ledger if entry['box'] == role]
+            surplus = len(ns) - len(known) - self.audited.get(role, 0)
+            if surplus <= 0:
+                continue
+            for n in sorted(ns, key=lambda n: -min([np.linalg.norm(n['pos_3d'][:2] - k) for k in known], default=1.))[:surplus]:
+                self.audited[role] = self.audited.get(role, 0) + 1
+                pick = self.low(role) and self.picked_out < PICK_OUTS
+                self.events.append(('box audit', f'{role}: a brick more than were put there' + (', picking it out' if pick else '')))
+                if pick:
+                    self.picked_out += 1
+                    n['extra'] = True
+                    extra.append(n)
+                else:
+                    self.flags.append(dict(box=role, why='a brick got in unnoticed'))
+        return extra
 
     # ------------------------------------------------------------------ the loop
     def sort_one(self, node, decision, views=()):
@@ -556,29 +761,36 @@ class Sorter:
         if not self.arm.reachable(np.r_[node['pos_3d'][:2], grasp_height(node)], node['yaw'], .055, tol=.012):
             self.events.append(('out of reach', str(np.round(node['pos_3d'][:2], 3))))
             return decision, 'out of reach'
+        if max(node['size_3d'][:2]) < SQUARE * min(node['size_3d'][:2]):
+            node['yaw'] = profile_yaw(node)  # a slope or curved 2x2: the jaws go on its flat side faces
         across = node['size_3d'][1]  # the jaws close across the narrower side of the footprint
-        if lying_on_side(node) and SHORT[0] < node['size_3d'][0] < SHORT[1]:
-            node['yaw'] += np.pi / 2  # a 2x2 on a side: hold its flat end faces, not the studs against the underside
-            across = node['size_3d'][0]
+        if lying_on_side(node):
+            across = min(across, SIDE_WIDTH)  # whatever the mask's edge says: the jaws close between the studs
+            if SHORT[0] < node['size_3d'][0] < SHORT[1]:
+                node['yaw'] += np.pi / 2  # a 2x2 on a side: hold its flat end faces, not the studs against the underside
+                across = node['size_3d'][0]
         # A brick already found defective goes straight to its box; every other one is shown to the station. Plates
         # are the exception: the jaws hold only ~3 mm of their shell, and in the station's moves they slipped 51 times
         # in 21 scenes (72 % of all losses), so they keep the verdict from above (logged).
         thin = node['top_z'] - (node['pos_3d'][2] - node['size_3d'][2] / 2) < THIN
         attempt, slips, shown = 0, 0, decision not in ('good', 'unsure') or not self.station or thin
+        inbox = node.get('box') if node['in_bin'] else None  # being picked back out of this box
         if thin and self.station and decision in ('good', 'unsure'):
             self.events.append(('station skipped', 'plate'))
         while attempt < len(GRASP_OFFSETS) and slips < LOSSES:
             tried = node['yaw']
             ok = self.grasp(node, GRASP_OFFSETS[attempt])
             # caught by an edge or a stud, not across the brick: the jaws closed well past the measured width
-            narrow = ok and self.e.q[5] < jaw_angle(across) - NARROW
+            narrow = ok and self.e.q[5] < jaw_angle(node.get('across', across)) - NARROW
             if not ok or narrow:
                 self.events.append(('narrow grip' if narrow else 'grasp failed', attempt))
                 attempt += 1
                 self.let_go()
-                node = self.find_again(node['pos_3d'][:2], others, .05)
+                node = self.find_again(node['pos_3d'][:2], others, .05, inbox)
                 if node is None:
+                    self.left_in(inbox)
                     return decision, None
+                inbox = node.get('box') if node['in_bin'] else None
                 turned = False
                 if attempt == 1:  # the second try uses the other grasp axis: the measured yaw can be 90° off
                     off = lambda y: abs((y - tried + np.pi / 2) % np.pi - np.pi / 2)
@@ -586,6 +798,10 @@ class Sorter:
                     node['yaw'] += np.pi / 2 if turned else 0.
                 across = node['size_3d'][0 if turned else 1]  # the yaw is the long axis: the jaws close across it
                 continue
+            if inbox:
+                self.events.append(('picked out', inbox))
+                self.audited[inbox] = max(0, self.audited.get(inbox, 0) - 1)
+                inbox = None
             self.start_watch()
             try:
                 if not shown:
@@ -600,6 +816,7 @@ class Sorter:
                 for _ in range(3):
                     try:
                         self.carry(role)
+                        self.ledger.append(dict(box=role, decision=decision, xy=self.e.xyz[:2].copy(), how='released'))
                         return decision, role
                     except BoxMissing as exc:  # look again from above, with the brick still in the gripper
                         self.events.append(('box missing', str(exc)))
@@ -611,13 +828,17 @@ class Sorter:
                     self.events.append(('lost truth', self.diagnose()))
                 self.stop_watch()
                 slips += 1
-                where = self.e.xyz.copy()
+                where, before = self.e.xyz.copy(), self.box_contents()
                 self.let_go()
                 node = self.find_again(where, others, .15)
-                if node is None:  # it fell into a box, or out of reach
-                    return decision, None
+                if node is None:  # not on the table: into a box?
+                    node, role = self.fell_into(where, before, decision, shown, others)
+                    if node is None:
+                        return decision, role
+                    inbox = node['box']
             finally:
                 self.stop_watch()
+        self.left_in(inbox)
         return decision, None
 
     def singulate(self, node, gt_bricks):
@@ -644,11 +865,12 @@ class Sorter:
         log = []
         self.calibrate_gripper()
         nodes = self.triage(self.survey())
+        nodes = self.audit() + nodes
         cycles, failures, pushed = 0, {}, set()
         while nodes and cycles < max_cycles:
             cycles += 1
-            crowded = {id(n): any(xy_gap(n, o) < SINGULATE_GAP for o in nodes if o is not n) for n in nodes}
-            node = min(nodes, key=lambda n: (n.get('triage') is None, crowded[id(n)], np.linalg.norm(n['pos_3d'][:2])))
+            crowded = {id(n): not n['in_bin'] and any(xy_gap(n, o) < SINGULATE_GAP for o in nodes if o is not n) for n in nodes}
+            node = min(nodes, key=lambda n: (not n.get('extra'), n.get('triage') is None, crowded[id(n)], np.linalg.norm(n['pos_3d'][:2])))
             key = tuple(np.round(node['pos_3d'][:2] / .02).astype(int))  # 2 cm cells: the same brick again
             if failures.get(key, 0) >= 2:
                 self.events.append(('skipped', str(key)))
@@ -675,11 +897,88 @@ class Sorter:
                             slips=sum(e[0] == 'lost' for e in self.events[first_event:]), seconds=round(float(self.e.data.time - t0), 1)))
             self.log(f"  brick at {np.round(node['pos_3d'][:2], 3)}: {final} -> {role} ({log[-1]['seconds']} s)")
             nodes = self.triage(self.survey())
+            nodes = self.audit() + nodes
         return log
 
 
 def confident_defect(view):
     return view is not None and view[0] != 'good' and view[1] >= CONF
+
+
+def top_profile(node, yaw):
+    """How much the measured top height changes along the direction yaw across the brick (m): the 90th percentile
+    height in six bins along it, their range. Studs give a few mm, slopes and curves 2-3 cm."""
+    pts = node.get('points')
+    if pts is None or len(pts) < 40:
+        return 0.
+    s = (pts[:, :2] - node['pos_3d'][:2]) @ np.array([np.cos(yaw), np.sin(yaw)])
+    edges = np.linspace(np.percentile(s, 3), np.percentile(s, 97), 7)
+    k = np.digitize(s, edges)
+    tops = [np.percentile(pts[k == i, 2], 90) for i in range(1, len(edges)) if (k == i).sum() >= 5]
+    return float(np.ptp(tops)) if len(tops) >= 3 else 0.
+
+
+def profiled(node):
+    """A slope or a curved brick: its top rises by more than 12 mm along one of its axes (box bricks: studs only)."""
+    return max(top_profile(node, node['yaw']), top_profile(node, node['yaw'] + np.pi / 2)) > .012
+
+
+def profile_yaw(node):
+    """For a square footprint: which way the jaws close. A slope or curved brick is a profile extruded sideways; its
+    flat extruded faces are where the jaws hold, and along the profile the top height changes by 2-3 cm, across it
+    only by the studs (5 mm). The yaw (the axis the jaws close across) is the one along which the measured top height
+    changes most. The overhead scene graph often picks the wrong one of the two (its slope test misses many), and
+    jaws closing on the sloped face slip off. Box bricks are flat both ways and keep their yaw."""
+    pts = node.get('points')
+    if pts is None or len(pts) < 40:
+        return node['yaw']
+    spread = []
+    for yaw in (node['yaw'], node['yaw'] + np.pi / 2):
+        s = (pts[:, :2] - node['pos_3d'][:2]) @ np.array([np.cos(yaw), np.sin(yaw)])
+        edges = np.linspace(np.percentile(s, 3), np.percentile(s, 97), 7)
+        k = np.digitize(s, edges)
+        tops = [np.percentile(pts[k == i, 2], 90) for i in range(1, len(edges)) if (k == i).sum() >= 5]
+        spread.append(np.ptp(tops) if len(tops) >= 3 else 0.)
+    return node['yaw'] + np.pi / 2 if spread[1] > spread[0] + PROFILE_RISE else node['yaw']
+
+
+def window_centre(opening):
+    """Where the middle of the open jaws lies from the gripper frame, along the jaw axis (m; measured on the model,
+    near the tips: the fixed jaw's face stays at -19.9 mm, the moving one opens from -0.1 to +54 mm)."""
+    return float(np.interp(opening, [0, .17, .45, .6, .85], [-.012, -.0058, .003, .0074, .0171]))
+
+
+def moving_finger(opening):
+    """(offset of the moving finger's middle along the jaw axis, its thickness, its width) for this opening: from its
+    inner face to its outer side up to 42 mm above the tip, 11-13 mm (measured on the model's meshes)."""
+    face = float(np.interp(opening, [0, .17, .45, .6, .85], [-.0001, .0083, .0259, .0347, .0542]))
+    return face + .006, .012, .020
+
+
+def finger_box(centre, jaw, side, offset, thick, width, along=0.):
+    """A footprint of the gripper (a finger, the camera mount) as a scene-graph node (for xy_gap), the gripper frame
+    at `centre`; along: its offset in the fingers' width direction."""
+    return {'pos_3d': np.r_[centre + offset * jaw + along * side, 0.], 'size_3d': np.r_[width, thick, 0.],
+            'yaw': float(np.arctan2(side[1], side[0]))}
+
+
+def gap(a, b):
+    """Clearance between a gripper footprint and an obstacle; a bowl (b['round']) as the circle it is, not as the
+    square outline around it (its corners stick out 2.6 cm)."""
+    if not b.get('round'):
+        return xy_gap(a, b)
+    c, s = np.cos(a['yaw']), np.sin(a['yaw'])
+    d = np.array([[c, s], [-s, c]]) @ (b['pos_3d'][:2] - a['pos_3d'][:2])
+    return float(np.linalg.norm(np.maximum(abs(d) - a['size_3d'][:2] / 2, 0)) - max(b['size_3d'][:2]) / 2)
+
+
+def walls(b, thick=.008):
+    """A tray's four walls as footprints, along the inside of its measured outline (picking a brick out of it)."""
+    c, s = np.cos(b['yaw']), np.sin(b['yaw'])
+    ax, ay = np.array([c, s]), np.array([-s, c])
+    hx, hy = b['size_3d'][:2] / 2
+    return [{'pos_3d': np.r_[b['pos_3d'][:2] + k * (h - thick / 2) * a, 0.], 'size_3d': np.r_[size, 0.], 'yaw': b['yaw']}
+            for a, h, size in ((ax, hx, (thick, 2 * hy)), (ay, hy, (2 * hx, thick))) for k in (1, -1)]
 
 
 def jaw_angle(width):
@@ -688,9 +987,11 @@ def jaw_angle(width):
 
 
 def lying_on_side(node):
-    """Taller than an upright brick (23.7 mm) and narrower than one (31.8 mm): a brick lying on one of its sides."""
+    """Taller than an upright brick (23.7 mm) and narrower than one (31.8 mm), or long and narrow (a 2x4 whose mask
+    the side face widened to 29 mm): a brick lying on one of its sides. Slopes and curved 2x2s are tall but square."""
     height = node['top_z'] - (node['pos_3d'][2] - node['size_3d'][2] / 2)
-    return height > ON_SIDE[0] and node['size_3d'][1] < ON_SIDE[1]
+    w, l = min(node['size_3d'][:2]), max(node['size_3d'][:2])
+    return height > ON_SIDE[0] and (node['size_3d'][1] < ON_SIDE[1] or l > 1.8 * w)
 
 
 def box_centre(b):
