@@ -2,8 +2,21 @@
 
 Stand: 5.12.2026, abends. Skript: `scripts/station_capture.py`, auf dem Roboter-Laptop `~/station_capture`.
 
+**Stand 6.12., 00:15 (am Arm erprobt):**
+- **Griff:** Gegriffen wird mit dem s4-SmolVLA der Sortier-Demo (`~/sort-fallback`, `--grasp s4`, Standard). Der Griff
+  des IK-Teachers blieb am Arm ~1 cm zu hoch.
+- **Ergebnis:** 5 gute Steine aufgenommen, 4×2×2 und 1×1×2, jeweils beim ersten oder zweiten Versuch, je ~70 s bei
+  voller Geschwindigkeit.
+- **Wiederholungen:** Bis zu 3 Versuche pro Stein (`--tries`). Nach zwei s4-Fehlgriffen an derselben Stelle folgen
+  zwei Versuche mit dem IK-Griff (`--grasp ik`). Den Rückfallweg gibt es seit 00:15; er ist nur offline getestet.
+- **Grenze:** Am Rand (|y| > 7 cm) und bei liegenden 1×2 scheitert s4. Diese Steine in die Mitte legen.
+- **Bilder:** Zu jeder Aufnahme wird jetzt auch die Top-Kamera gespeichert (`<stem>_top.png`). Die Ausschnitte sind
+  variabel (Rand 1,8, mindestens 400 px) und schneiden den Stein nie ab.
+- **Prüfungen:** Die zusätzlichen Prüfungen sind auf Wunsch entfernt. Es bleiben Bodenschutz, Drehmoment 60 % und
+  die Schrittbegrenzung des Treibers.
+
 Du legst mehrere Steine **einer** Klasse auf den Tisch und startest einmal. Der Arm arbeitet sie dann allein ab:
-- Er greift jeden Stein mit dem IK-Teacher-Griff.
+- Er greift jeden Stein mit dem s4-SmolVLA der Sortier-Demo (früher: IK-Teacher-Griff).
 - Er zeigt ihn der Seitenkamera an der Station: 9 Drehwinkel × 2 Neigungen, also 18 Bilder pro Stein.
 - Danach wirft er ihn in einen Teller. Steine in Tellern übersieht die Suche.
 

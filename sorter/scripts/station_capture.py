@@ -1091,8 +1091,18 @@ def run(a):
             say(f'[brick {idx}] {describe(b)}')
             t_b = time.time()
             mv.survey_to_load()
-            if a.grasp == 's4':
-                n_miss = int(sum(np.linalg.norm(np.asarray(b['xy']) - m) < 0.03 for m in misses))
+            n_miss = int(sum(np.linalg.norm(np.asarray(b['xy']) - m) < 0.03 for m in misses))
+            ik_plan = None
+            if a.grasp == 's4' and n_miss in (2, 3):  # s4 missed twice here: the IK teacher's grasp for tries 3 and 4
+                ik_plan, why_ik = plan_for(teacher, mv, b, rng)
+                if ik_plan is None:
+                    say(f'  (no IK grasp for it: {why_ik}; s4 again)')
+            if ik_plan is not None:
+                say(f'  try {n_miss + 1}: the IK teacher\'s grasp')
+                teacher.go_above(arm, ik_plan['start_xyz'], ik_plan['start_yaw'], ik_plan['grip_open'], ik_plan['q0'],
+                                 final=ik_plan['ticks'][0], path=ik_plan['approach'])
+                held, g, ginfo = mv.grasp(ik_plan)
+            elif a.grasp == 's4':
                 held, g, ginfo = mv.grasp_s4(b, pol, g4, cams, n_miss)
             else:
                 teacher.go_above(arm, plan['start_xyz'], plan['start_yaw'], plan['grip_open'], plan['q0'],
