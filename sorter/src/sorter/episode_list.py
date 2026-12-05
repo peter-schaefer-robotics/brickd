@@ -18,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 
-SHAPES = ['2x2 brick', '2x4 brick', '2x4 plate', 'slope', 'small curved brick', 'curved 2x3 brick', 'long curved brick']
+SHAPES = ['1x2 brick', '2x2 brick', '2x4 brick', '2x4 plate', 'slope', 'small curved brick', 'curved 2x3 brick', 'long curved brick']
 COLOURS = ['red', 'blue', 'yellow', 'green']
 REJECT_MARKS = ['cross', 'line', 'zigzag', 'stars', 'tape', 'stain']
 BOWL = {'good': 'green bin', 'circle': 'pink bin', 'reject': 'blue bin'}

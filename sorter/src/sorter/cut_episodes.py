@@ -49,7 +49,7 @@ MARKS = [('above_brick', 'above the brick'), ('lifted', 'lifted'), ('place_start
          ('above_bin', 'above the bowl'), ('released', 'released')]
 VOCAB = {
     'colour': ['red', 'orange', 'yellow', 'green', 'blue', 'pink', 'purple', 'white', 'black', 'grey', 'brown'],
-    'shape': ['2x2 brick', '2x4 brick', '2x4 plate', 'slope', 'small curved brick', 'curved 2x3 brick',
+    'shape': ['1x2 brick', '2x2 brick', '2x4 brick', '2x4 plate', 'slope', 'small curved brick', 'curved 2x3 brick',
               'long curved brick'],
     'mark': ['none', 'circle', 'cross', 'line', 'zigzag', 'stars', 'tape', 'stain'],
     'side': ['top', 'side', 'bottom'],
