@@ -31,7 +31,8 @@ failures in a row, the floor guard or Ctrl+C: up, through LOAD back to the rest 
 ssh connection (SIGHUP) or SIGTERM parks the same way.
 
 Files under --out (default ~/so101-data/station_capture), real photos: they stay on the robot laptop and out of git.
-- raw/<label>/<stem>_side.png and <stem>_hand.png, full frames; <stem>.json beside them (label, run, brick number,
+- raw/<label>/<stem>_side.png, <stem>_hand.png and <stem>_top.png (the top camera, RGB 1280x720, from 23:58 on), full
+  frames; <stem>.json beside them (label, run, brick number,
   colour, shape, where it lay, gripper reading, tilt, roll, measured joints, time, crop box, ok);
   <stem> = <run>_b<NN>-<colour><shape>_t<tilt>_r<roll>, run = MMDD_HHMMSS of the start.
 - crops/<label>/<stem>.jpg: the side picture's square crop around the brick (side_crop: the brick's colour blob in the
@@ -1218,6 +1219,7 @@ def capture(a, arm, kin, cams, mv, groups, run_id, idx, b, g_grasp, say):
             arm.sleep(a.settle)
             side = cams.side()
             hand = cams.hand()
+            top = cams.top()  # we (23:58): the top camera's view too, for every picture
             meas = arm.present()
             if tilt == 0 and roll == 0:
                 ref_mask = brick_mask(side, b['colour'], a.side_roi)[0]
@@ -1230,6 +1232,7 @@ def capture(a, arm, kin, cams, mv, groups, run_id, idx, b, g_grasp, say):
                     'pose_m100': np.round(kin.ticks_to_m100(meas), 2).tolist(),
                     'jaw_tips_cm': np.round(kin.fk(meas)[0] * 100, 2).tolist(),
                     'time': datetime.now().isoformat(timespec='milliseconds'), 'settle_s': a.settle, 'offline': bool(a.offline)}
+            meta['_top'] = top
             out.append((tilt, roll, stem, side, hand, meta))
     if home is None:
         home = np.append(kin.m100_to_ticks(np.r_[STATION, 0])[:5], arm.cmd[5])
@@ -1257,6 +1260,9 @@ def finish_brick(a, run_id, idx, b, shots, slipped, g0, g1, turned, say):
         for tilt, roll, stem, side, hand, meta in shots:
             cv2.imwrite(str(raw / f'{stem}_side.png'), side)
             cv2.imwrite(str(raw / f'{stem}_hand.png'), hand)
+            top = meta.pop('_top', None)
+            if top is not None:
+                cv2.imwrite(str(raw / f'{stem}_top.png'), cv2.cvtColor(top, cv2.COLOR_RGB2BGR))
             crop, box, how = side_crop(side, b['colour'], a.side_roi)
             ok = True  # crops always; moved_in_jaws and crop_how are in the metadata
             if ok:
@@ -1264,6 +1270,7 @@ def finish_brick(a, run_id, idx, b, shots, slipped, g0, g1, turned, say):
             meta.update(ok=ok, crop_box_xys=list(box), crop_how=how, gripper_before_after_sweep=[round(g0, 1), round(g1, 1)],
                         moved_in_jaws=bool(slipped), blob_iou_after_sweep=None if turned is None else round(turned, 3),
                         files={'side': f'{stem}_side.png', 'hand': f'{stem}_hand.png',
+                               'top': f'{stem}_top.png' if top is not None else None,
                                'crop': f'../../crops/{a.label}/{stem}.jpg' if ok else None})
             (raw / f'{stem}.json').write_text(json.dumps(meta, indent=1))
             w.writerow([stem, a.label, run_id, idx, b['colour'], b['shape'], tilt, roll, int(ok),
