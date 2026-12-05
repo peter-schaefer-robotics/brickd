@@ -77,15 +77,27 @@ SURVEY = np.array([60.0, -60.0, 40.0, 0.0, -2.1])
 TRAIN_AREA = 'x 23-33 cm from the base\'s turning axis, at most 6 cm to the side'
 SIM_GRIP = (-0.17, 1.745)  # the simulator's gripper joint range (rad), laid linearly onto the real 0..100:
 #                            the operators' open 32-35 -> 0.45-0.50 rad (the sim's grasp opening 0.45), closed 0-2 -> -0.13
+# Tick of the simulator's joint zero: the runner's FK convention (the same menagerie so101.xml; its gripper lies on the
+# real jaws, and the IK start solves in it). The middle of the calibrated range ('mid', --sim-zero mid), used before,
+# is 6.5 deg (pan), 6.7 deg (elbow), 3.8 deg (wrist flex) off and put every target of the simulation policy
+# (+2.6, -1.9, +1.4) cm off (the sim-smolvla-test session, offline on the 20:53 trials).
+SIM_ZERO = 2047.0
+SIM_CLOSE = 22.0       # the simulation counts a gripper command under grasp_open - 0.2 rad (21.9 here) as gripping,
+#                        then closes fully (pipeline.py); s4 commands only 14-22 at the bottom
+SIM_GRIP_START = 32.0  # the simulation's start opening, 0.45 rad
+
+
+def sim_zero(lo, hi):
+    return (lo + hi) / 2 if SIM_ZERO == 'mid' else SIM_ZERO
 
 
 def m100_to_sim(m, cal):
-    """Real normalised units -> the simulator's radians: ticks from the calibration, zero at the middle of each
-    joint's calibrated range (LeRobot's convention); the gripper laid linearly onto its joint range."""
+    """Real normalised units -> the simulator's radians: ticks from the calibration, zero at SIM_ZERO; the gripper
+    laid linearly onto its joint range."""
     out = np.zeros(6, np.float32)
     for i, j in enumerate(JOINTS[:5]):
         lo, hi = float(cal[j]['range_min']), float(cal[j]['range_max'])
-        out[i] = ((m[i] + 100) / 200 * (hi - lo) + lo - (lo + hi) / 2) * 2 * np.pi / 4096
+        out[i] = ((m[i] + 100) / 200 * (hi - lo) + lo - sim_zero(lo, hi)) * 2 * np.pi / 4096
     out[5] = SIM_GRIP[0] + m[5] / 100 * (SIM_GRIP[1] - SIM_GRIP[0])
     return out
 
@@ -94,7 +106,7 @@ def sim_to_m100(r, cal):
     out = np.zeros(6, np.float32)
     for i, j in enumerate(JOINTS[:5]):
         lo, hi = float(cal[j]['range_min']), float(cal[j]['range_max'])
-        out[i] = ((r[i] * 4096 / (2 * np.pi) + (lo + hi) / 2) - lo) / (hi - lo) * 200 - 100
+        out[i] = ((r[i] * 4096 / (2 * np.pi) + sim_zero(lo, hi)) - lo) / (hi - lo) * 200 - 100
     out[5] = (r[5] - SIM_GRIP[0]) / (SIM_GRIP[1] - SIM_GRIP[0]) * 100
     return out
 
@@ -291,6 +303,8 @@ def main():
                    help='top camera -> table: fitted = to the 78 recorded grasps (ik_teacher, 6 mm; default), refit = the '
                         '09:46 homography in today\'s joint readings, old = the 09:46 homography as it is (53 mm off)')
     p.add_argument('--view-port', type=int, default=8790, help='web view port on the laptop (0 = none)')
+    p.add_argument('--sim-zero', default='2047', choices=('2047', 'mid'),
+                   help='joint zero handed to a simulation-trained policy: tick 2047 (default, the FK convention) or the middle of the calibrated range')
     p.add_argument('--no-survey', action='store_true',
                    help='look for the brick from the rest pose (its lying gripper hides some table) instead of the survey pose')
     p.add_argument('--no-centre', action='store_true',
@@ -298,6 +312,8 @@ def main():
     p.add_argument('--xml', type=Path, default=Path.home() / 'so101-lab/assets/so101/menagerie/so101.xml')
     p.add_argument('--log', type=Path, default=Path.home() / f'so101-data/grasp_tests/{datetime.now():%Y-%m-%d}.csv')
     a = p.parse_args()
+    global SIM_ZERO
+    SIM_ZERO = 'mid' if a.sim_zero == 'mid' else 2047.0
 
     a.checkpoint = checkpoint_path(a.checkpoint)
     prompt = prompt_for(a.brick) if a.brick else ''
@@ -360,6 +376,8 @@ def main():
     survey = not a.teleop and not a.no_survey  # look for the brick from the survey pose, not from rest
     centre = not a.teleop and not a.no_centre and not pol.sim  # centre the start on the hand picture
     at_survey = False
+    close_thr = SIM_CLOSE if pol.sim else 10.0  # gripper command that counts as closing
+    g0 = SIM_GRIP_START if pol.sim else GRIP_START  # opening at the start
     now = arm.kin.ticks_to_m100(arm.present())
     if np.abs(now[:5] - ss.REST[:5]).max() > 15:
         sys.exit(f'Start from the rest pose (now {np.round(now, 1)}): park the arm first, e.g. with station_shots.py q.')
@@ -373,8 +391,8 @@ def main():
             trial += 1
             arm.torque_on()  # holds where it is (rest, or the survey pose between trials)
             if survey and not at_survey:  # out of the rest pose through the loading pose, then turned away and high
-                arm.move(arm.ticks(ss.LOAD, GRIP_START), 3.0)
-                arm.move(arm.ticks(SURVEY, GRIP_START), 2.5)
+                arm.move(arm.ticks(ss.LOAD, g0), 3.0)
+                arm.move(arm.ticks(SURVEY, g0), 2.5)
                 at_survey = True
             stamp = f'{datetime.now():%H%M%S}'
             tdir = a.log.parent / a.log.stem / f'{stamp}_t{trial}'  # this trial's pictures and logs
@@ -416,7 +434,7 @@ def main():
                 if a.offset_cm:
                     ang = rng.uniform(0, 2 * np.pi)
                     offset = a.offset_cm / 100 * np.array([np.cos(ang), np.sin(ang)])
-                plan = iks.plan_start(solver, bricks[0], pol.sim, arm.ticks(ss.LOAD, GRIP_START), offset,
+                plan = iks.plan_start(solver, bricks[0], pol.sim, arm.ticks(ss.LOAD, g0), offset,
                                       np.array(a.shift_cm) / 100, a.brick_height_mm / 1000) if bricks else None
                 cv2.imwrite(str(tdir / 'detect.jpg'), iks.draw(top, view, bricks, td, plan))
                 if vs:
@@ -454,7 +472,7 @@ def main():
                 if input('  Enter = move above it, s = skip (Ctrl+C stops the arm): ').strip() == 's':
                     trial -= 1
                     continue
-                arm.move(arm.ticks(ss.LOAD, GRIP_START), 3.0 if not at_survey else 2.5)  # up in front first
+                arm.move(arm.ticks(ss.LOAD, g0), 3.0 if not at_survey else 2.5)  # up in front first
                 at_survey = False
                 arm.move(plan['high'], 2.0)
                 arm.move(plan['start'], 1.5)
@@ -500,7 +518,7 @@ def main():
                       f'\nlast    {np.round(acts[-1], 1)}\ngripper height now / after 25 / after 50: {z[0]:.1f} / {z[1]:.1f} / '
                       f'{z[2]:.1f} cm; gripper command first/last {acts[0][5]:.0f}/{acts[-1][5]:.0f}; prediction {dt:.2f} s')
                 if vs:
-                    close = next((i for i, x in enumerate(acts) if x[5] < 10), None)
+                    close = next((i for i, x in enumerate(acts) if x[5] < close_thr), None)
                     path = fk_path(acts)
                     vs.update(top=top, hand=hand, path=path, close_index=close, gripper=arm.kin.fk_xyz(arm.present()),
                               lines=[f'trial {trial}: dry run, the plan of one prediction (cyan)'])
@@ -511,8 +529,8 @@ def main():
                 if not again:
                     break
                 if survey:  # back up to the survey pose for the next brick
-                    arm.move(arm.ticks(ss.LOAD, GRIP_START), 2.0)
-                    arm.move(arm.ticks(SURVEY, GRIP_START), 2.5)
+                    arm.move(arm.ticks(ss.LOAD, g0), 2.0)
+                    arm.move(arm.ticks(SURVEY, g0), 2.5)
                     at_survey = True
                 else:
                     arm.park_and_release()  # slowly back to rest, torque off there
@@ -536,13 +554,16 @@ def main():
                 acts = pol.chunk(top, hand, state, prompt)
                 lat.append(time.time() - t)
                 if vs:
-                    close = next((i for i, x in enumerate(acts) if x[5] < 10), None)
+                    close = next((i for i, x in enumerate(acts) if x[5] < close_thr), None)
                     vs.update(top=top, hand=hand, path=fk_path(acts), close_index=close,
                               lines=[f'trial {trial}: prediction {chunks}'])
                     vs.note(phase=f'running, prediction {chunks}',
                             **{'policy plan': f'closes at step {close}' if close is not None else 'no close in this chunk'})
                 for i, x in enumerate(acts[:a.horizon]):
                     tick0 = time.time()
+                    if pol.sim and closed_at is not None:  # as the simulation's pipeline: once it grips, close fully
+                        x = x.copy()
+                        x[5] = ss.GRIP_CLOSED
                     safe, floor = arm.kin.filter_safe_ticks(arm.cmd, arm.kin.m100_to_ticks(x), a.max_step_deg)
                     arm.bus.write_goal_positions_ticks(safe)
                     arm.cmd = safe
@@ -553,7 +574,7 @@ def main():
                     sw.writerow([round(tick0 - start, 3), chunks, i, cams.hand_age_ms if i == 0 else '',
                                  *np.round(x, 2), *np.round(arm.kin.ticks_to_m100(safe), 2),
                                  *np.round(arm.kin.ticks_to_m100(meas), 2), int(bool(floor)), round(z_sent, 2), round(z_meas, 2)])
-                    if x[5] < 10 and closed_at is None:
+                    if x[5] < close_thr and closed_at is None:
                         closed_at, z_close = time.time(), z_meas
                     if vs and i % 6 == 0:
                         vs.update(gripper=arm.kin.fk_xyz(meas))
@@ -580,7 +601,7 @@ def main():
             input('  At the loading pose. Hold the brick, Enter opens the gripper: ')
             arm.move(arm.ticks(ss.LOAD, ss.GRIP_OPEN), 1.0)
             if survey:  # up and away again: the next brick can be laid and seen
-                arm.move(arm.ticks(SURVEY, GRIP_START), 2.5)
+                arm.move(arm.ticks(SURVEY, g0), 2.5)
                 at_survey = True
                 ask = '  At the survey pose. Lay the next brick (only that one), hands out of the picture, then Enter; q = quit: '
             else:
