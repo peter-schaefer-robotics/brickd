@@ -2,7 +2,7 @@ fps: 30
 width: 640
 height: 480
 physics_dt: 0.002
-workspace: [[0.10, -0.22, 0.004], [0.43, 0.22, 0.37]]
+workspace: [[0.10, -0.22, -0.012], [0.43, 0.22, 0.37]]  # z floor: teacher demos reach -1 mm TCP (commands -8 mm) on a tilted table (guard_audit); was 0.004
 robot:
   # Park the arm to one side so the overhead camera can see the center at reset.
   home: [0.60, -0.75, 0.95, 0.45, 0.0, 0.85]
@@ -21,6 +21,16 @@ robot:
   backlash_deg: [0.5, 1.5]
   latency_frames: [0, 2]
 brick:
+  # Placement: 'uniform' spreads every target evenly over the reachable area for ALL scene types
+  # (was: 6 fixed slots for scattered scenes and a 2x2.4 cm centre box for single/stack scenes -> centre-biased policy).
+  # 'slots' keeps the legacy layout. edge_bias = share of draws per axis from the outer edge_band (reach limit, bin sides).
+  placement: uniform
+  area_x: [0.160, 0.295]     # reach envelope (folded arm saturates nearer the base; far row = scatter_x_range max)
+  area_y: [-0.057, 0.057]    # old outermost slot reach (+-(.042+.015)); bricks are also rejection-checked against bins
+  edge_band: 0.012
+  edge_bias: 0.0             # owner: evenly. (0.25 per axis piled ~3x density into the 4 corners)
+  double_probability: 0.12   # clicked-together pairs (one rigid piece) in every pick task
+  uniform_max_bricks: 5      # 6 full-yaw bricks don't pack without slots (10% fallback); 5 always fit
   scatter_x: [0.162, 0.225, 0.288]
   scatter_y: [-0.042, 0.042]
   # Per-slot xy jitter (m) and yaw policy; layouts are rejection-sampled to keep
@@ -46,11 +56,20 @@ brick:
   height_reject: 0.036        # top above this = possible hidden stack (1.5-brick slopes reach 33.5 mm)
   colors: [[0.8,0.07,0.07], [0.06,0.38,0.85], [0.95,0.75,0.06], [0.07,0.65,0.2]]
 bins:
+  # bins at random positions along the reachable workspace edge (left side, far edge, right side),
+  # never at known spots; bricks that would spawn under a bin are dropped (target re-drawn). 'fixed' = legacy centres.
+  placement: edge
+  edge: {x: [0.12, 0.33], y_max: 0.17, r_max: 0.36, inward: 0.03, separation: 0.21}
+  prefill_probability: 0.3     # bins don't always start empty: one loose brick already inside
+  invisible_probability: 0.2   # destination is only the blue circle on the table, no receptacle
   inner_half: [0.078, 0.055]
   wall_height: 0.025
   bowl_rim_height: 0.05
   bowl_radius: 0.063
-  bowl_probability: 0.5
+  bowl_probability: 0.5        # of non-plate bins (bowl vs walled box)
+  plate_probability: 0.5       # flat plates first (owner: real bins are probably plates); then bowl/box 50/50
+  plate_radius: [0.055, 0.066]  # capped: inner edge |y| >= .165-.012-.066 = .087 ~ scatter reach (.042+.015+.032); 10 cm would overlap bricks
+  plate_rim_height: 0.010
   structural_bin: false
   random_colors: true         # per-episode random bin hue: the VLA must follow the blue circle, not bin color
   structural_center: [0.395, 0.0]
@@ -59,17 +78,14 @@ bins:
   jitter: 0.012
   perimeter_x: [0.205, 0.255]
   swap_probability: 0.5
+background: {random: true, wall_probability: 0.6}   # random skybox/floor/wall (was a black void)
 canonical_view: {center: [0.24, 0.0], span: 0.40, pixels: 256}
 cameras:
   # top/inspect: the real kit's camera calibration, robot-base frame.
   # top = D415 fitted pose (joe_cal2 + factory intrinsics, fy 603.8 -> vfov 43.4); inspect = ChArUco-measured
   # pose (~1 mm spread over 134 views, fy 604.4). Previous sim values: top (0.24,0,0.68) straight down fovy 52;
   # inspect (0.43,-0.34,0.19) -> wrong side of the robot.
-  # top since 2026-12-05 = the Zurich rig as set up (src/sorter/camera_guide.py): pose from a 2x2 ArUco sheet, robot
-  # frame fitted to the base and the three bowls (residual ~1 cm), scale from that fit (marker 45.6 mm, check with a
-  # ruler), f 615 px assumed. Before: pos [0.5373, -0.2100, 0.6162], xyaxes [0.2313, 0.9725, 0.0282, -0.8763, 0.1957,
-  # 0.4403], fovy 43.4 (real kit).
-  top: {pos: [0.4444, -0.4525, 0.8816], xyaxes: [0.9963, 0.0721, -0.0471, -0.0294, 0.7989, 0.6007], fovy: 42.6}
+  top: {pos: [0.5373, -0.2100, 0.6162], xyaxes: [0.2313, 0.9725, 0.0282, -0.8763, 0.1957, 0.4403], fovy: 43.4}
   inspect: {pos: [0.3794, 0.1803, 0.0998], xyaxes: [-0.9764, 0.2149, -0.0186, -0.0470, -0.1275, 0.9907], fovy: 43.3}
   wrist: {fovy: 70.1}
   jitter_m: 0.006
@@ -86,12 +102,14 @@ randomization:
   telemetry_delay: 1
 safety:
   tracking_error: 0.42
-  load_residual: 1.6
+  # Per joint (pan, lift, elbow, wrist_flex, wrist_roll): 1.15x the max 8-tick sustained residual of 124 successful
+  # full_dr+flex teacher demos (src/eval/guard_audit.py). 1.6 stopped 21/124 good demos. Real robot: recalibrate.
+  load_residual: [2.7, 3.6, 2.3, 2.7, 1.2]
   stall_ticks: 8
   empty_closed: -0.10
   max_observation_age: 0.15
 gripper:
-  model: rigid               # rigid | flex (compliant TPU fin-ray style pads, src/sim/gripper.py)
+  model: rigid               # prod passes --gripper flex explicitly (prod_shards.py, prod_eval.py); default kept for old tests | rigid | flex (compliant TPU fin-ray style pads, src/sim/gripper.py)
   flex:
     proud_m: 0.0015          # pad sits this far inward of the rigid finger; TPU compression limit
     slide_stiffness: 4000.0  # N/m normal compliance (~2 mm at a 8 N squeeze)
@@ -106,6 +124,7 @@ gripper:
     solref: [0.012, 1]
     solimp: [0.85, 0.95, 0.003]
 teacher:
+  random_destination: true   # the VLA places at the blue circle; the circled bin is random, never implied by the brick
   scan_waypoints: [[0.20, -0.075, 0.085], [0.25, 0.0, 0.085], [0.20, 0.075, 0.085]]
   position_tolerance: 0.013
   waypoint_timeout_frames: 120
@@ -123,6 +142,8 @@ teacher:
   settle_cap_frames: 45       # convergence frames allowed after a trajectory ends (torque-limited lag)
   approach_height: 0.055
   approach_clearance: 0.10    # first hover height above the target (clears neighbours)
+  approach_ease_bias: 0.14   # advance the smooth transfer to acquire the brick earlier
+  approach_joint_speed: 2.4  # rad/s peak for the camera-aware hover transfer
   grasp_open: 0.45            # pre-shaped jaw opening for grasps (~55 mm gap; robot.open is ~87 mm)
   transport_height: 0.115
   singulation_push: 0.035
@@ -132,9 +153,16 @@ teacher:
   # Scripted inspection for phase_mode=vla (VLA picks, script inspects, VLA places).
   inspection_point: [0.346, 0.025, 0.108]  # 16 cm in front of the (measured) inspect camera, 3 cm above its axis; IK err <1 mm
   inspection_jitter_m: [0.02, 0.02, 0.008] # vary the in-hand pose the PLACE skill resumes from
+  # Runtime phased inspection, after a VLA pick.
+  inspection_joint_speed: 1.6  # rad/s peak, min-jerk transfer
+  inspection_transfer_min_lift_m: 0.025  # clearance above the pre-pick brick height while in transit
+  inspection_roll_rad: 0.5     # each side of the grasp's wrist roll
+  inspection_roll_speed: 1.65  # rad/s peak, min-jerk sweep
+  inspection_settle_frames: 4  # settle at the transfer and sweep endpoints
+  inspection_contact_loss_frames: 3  # abort on sustained loss during motion
   pick_boundary_hold_frames: 10            # recorded hold at the lifted pose ending each PICK segment
 dataset:
-  cameras: [top, wrist]       # inspect is not a policy input for pick-and-place skills
+  cameras: [top, wrist, inspect]  # SmolVLA gets all cameras (was [top, wrist])
   wrist_size: 256             # stored square wrist resolution (null keeps 480x640)
 oracle_gate:                  # classical-IK teacher on held-out seeds 91000-91009 (60 episodes)
   min_cell: 0.6               # per scatter slot; far row is hardest (measured: 0.6-1.0)

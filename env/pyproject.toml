@@ -3,7 +3,7 @@ name = "intelhack"
 version = "0.1.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "lerobot[dataset,training,viz,core-scripts,feetech,kinematics,smolvla,diffusion]==0.6.0",
+    "lerobot[dataset,training,viz,core-scripts,feetech,kinematics,smolvla,diffusion]==0.7.0",
     "mujoco==3.3.7",  # Pinned by the upstream SO-101 tabletop scene.
     "gymnasium",
     "placo==0.9.15",
@@ -40,7 +40,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-molmoact2 = ["lerobot[molmoact2]==0.6.0"]
+molmoact2 = ["lerobot[molmoact2]==0.7.0"]
 
 [dependency-groups]
 dev = ["pytest", "ruff"]
