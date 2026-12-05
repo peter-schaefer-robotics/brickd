@@ -236,6 +236,29 @@ class Console:
                 pass
 
 
+class AutoStop(Exception):
+    """--auto: a situation that needs a person; the run ends (and the arm parks)."""
+
+
+class AutoConsole:
+    """--auto (no person at the keyboard): never reads the terminal. ask() ends the run with the reason; the file
+    STOP next to this script (touch ~/ik_teacher/STOP) ends it after the running cycle."""
+
+    def __init__(self, stop_file):
+        self.stop_file, self.stop = Path(stop_file), threading.Event()
+        threading.Thread(target=self._watch, daemon=True).start()
+
+    def _watch(self):
+        while not self.stop.is_set():
+            if self.stop_file.exists():
+                print(f'  {self.stop_file} found: stopping after this cycle', flush=True)
+                self.stop.set()
+            time.sleep(1.0)
+
+    def ask(self, prompt):
+        raise AutoStop(prompt.strip().rstrip(':'))
+
+
 class Arm:
     """Moves through the runner's safety filter; the last command is the base for the next step."""
 
@@ -760,6 +783,8 @@ def main():
     p.add_argument('--loop', type=int, default=0, help='cycles to run')
     p.add_argument('--until', default='', help='stop starting cycles at this time, HH:MM')
     p.add_argument('--offline', default='', help='no hardware: <stem> of a top still (<stem>_color.png), simulated arm')
+    p.add_argument('--auto', action='store_true', help='unattended: no prompts; a situation that needs a person ends the '
+                   'run (parked); touch ~/ik_teacher/STOP to end it after the cycle')
     p.add_argument('--offline-hand', default='', help='--offline: a hand picture')
     p.add_argument('--centred', action='store_true', help='no start offsets (the sorter\'s own hand-over pose)')
     p.add_argument('--max-offset', type=float, default=0.03, help='largest sideways start offset, m')
@@ -866,8 +891,11 @@ def main():
             print('--go needs --check, --single or --loop N.', flush=True)
             return
 
-        con = Console() if not a.offline else None
+        if a.auto:
+            (HERE / 'STOP').unlink(missing_ok=True)
+        con = AutoConsole(HERE / 'STOP') if a.auto else (Console() if not a.offline else None)
         stop = con.stop if con else threading.Event()
+        ask = (lambda text: None) if a.auto else (lambda text: con.ask(text))  # prompts of --single
 
         arm.torque_on()
         # the empty-closed gripper value, at rest (nothing in the jaws)
@@ -881,7 +909,7 @@ def main():
         rec = Recorder()
         teacher.speed = a.single_speed if a.single else 1.0
         n_cycles = 1 if a.single else a.loop
-        counts, fails, done, tries = {}, 0, 0, []
+        counts, fails, done, tries, view_fails = {}, 0, 0, [], 0
         for prev in sorted(a.out.glob('[0-9]*/ep_*/meta.json')):  # all earlier sessions on the robot
             m = json.loads(prev.read_text())
             counts[m['brick']] = counts.get(m['brick'], 0) + int(m['success'] and not m.get('slow'))
@@ -896,8 +924,16 @@ def main():
             except RuntimeError as ex:  # a hand or something else in the top view
                 if a.offline:
                     raise
+                if a.auto:
+                    view_fails += 1
+                    if view_fails > 3:
+                        raise AutoStop(f'{ex} (4 times in a row)')
+                    print(f'  {ex}; again in 5 s', flush=True)
+                    time.sleep(5)
+                    continue
                 con.ask(f'{ex}\nClear the view (hands away), Enter: ')
                 continue
+            view_fails = 0
             usable = [b for b in bricks if b['why'] is None]
             usable.sort(key=lambda b: (counts.get(b['name'], 0), rng.random()))
             plan = None
@@ -922,17 +958,17 @@ def main():
             print(f"[{ep}] {plan['brick']}: offset {plan['offset_cm']:.1f} cm, turn {plan['dyaw_deg']:.0f} deg, start "
                   f"{plan['z0'] * 100:.1f} cm", flush=True)
             if a.single:
-                con.ask('  Enter: move above the start pose (high first, then straight down): ')
+                ask('  Enter: move above the start pose (high first, then straight down): ')
             teacher.go_above(arm, plan['start_xyz'], plan['start_yaw'], plan['grip_open'], plan['q0'], final=plan['ticks'][0],
                              path=plan['approach'])
             if a.single:
-                con.ask('  At the start pose. Enter: record the grasp (correct, down, close, lift): ')
+                ask('  At the start pose. Enter: record the grasp (correct, down, close, lift): ')
             rec.start(folder)
             t_ep = time.time()
             def pause(text):
                 if con.ask(text).strip().lower() == 'a':
                     raise KeyboardInterrupt
-            stats = teacher.record_piece(arm, cams, rec, plan, pause if a.single else None)
+            stats = teacher.record_piece(arm, cams, rec, plan, pause if (a.single and not a.auto) else None)
             ok, grip = teacher.holding(arm, empty)
             if ok:
                 teacher.relax_grip(arm)
@@ -952,7 +988,7 @@ def main():
                 con.ask(f'Gripper servo at {temp} C (over {a.max_temp}): let it cool, Enter goes on: ')
             if ok:
                 if a.single:
-                    con.ask('  Enter: set the brick down at a free spot: ')
+                    ask('  Enter: set the brick down at a free spot: ')
                 xy, yaw = teacher.set_down(arm, bricks, plate_xy, rng, plan['yaw'])
                 print(f'  set down at {np.round(xy * 100, 1)} cm', flush=True)
                 fails = 0
@@ -970,6 +1006,8 @@ def main():
               f'raw episodes in {session}', flush=True)
     except KeyboardInterrupt:
         print('\nStopped: up and back to the rest pose.', flush=True)
+    except AutoStop as ex:
+        print(f'\nStopped (needs a person): {ex}', flush=True)
     finally:
         arm.park(kin)
         cams.close()

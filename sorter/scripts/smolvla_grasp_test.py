@@ -90,6 +90,9 @@ SIM_CLOSE_Z = 2.0      # cm: close fully only this low (the simulation grips at 
 SIM_HORIZON = 20       # actions per chunk in the simulation (its PolicyRunner: n_action_steps 20)
 GRIP_HOLDING = 6.0     # measured gripper (m100) above this after the lift: a brick is in the jaws (2x2 ~17, 1x2 ~9.5)
 GRIP_ON_BRICK = 25.0   # ... and below this (open jaws read 30-40)
+MAX_TRIES = 3          # grasps per brick (counted by where it lies) before it is skipped
+RESCUE_Z, RESCUE_S = 2.0, 1.5   # cm, s: the policy has held the jaws this low this long without closing: close by script
+SCRIPT_GRASP_Z = 0.007  # m: --scripted closes the gripper frame here (the simulation's teacher: 12 mm under a brick's top)
 # Sorting (--sort): carry the brick to a plate and release it there with the policy's own release skill
 SIM_RELEASE_PROMPT = 'release the brick into the box'   # the simulation's release prompt
 SIM_CARRY, REAL_CARRY = 0.14, 0.10   # m: the simulation releases from its carry height (CARRY_HEIGHT 0.14)
@@ -337,6 +340,12 @@ def main():
     p.add_argument('--no-survey', action='store_true',
                    help='look for the brick from the rest pose (its lying gripper hides some table) instead of the survey pose')
     p.add_argument('--trials', type=int, default=10, help='IK mode: stop after this many trials (Ctrl+C any time)')
+    p.add_argument('--scripted', action='store_true',
+                   help='fallback without a policy: IK straight down, close, up; scripted release (same loop, same sorting)')
+    p.add_argument('--release', default='policy', choices=('policy', 'script'),
+                   help='--sort: release by the policy (falls back to script after 2 failures) or always by script')
+    p.add_argument('--no-rescue-close', action='store_true',
+                   help='never close by script when the policy hovers low without closing (for comparing policies)')
     p.add_argument('--sort', action='store_true',
                    help='after a grasp carry the brick to a plate and release it there with the policy (end to end)')
     p.add_argument('--bin', default='colour', choices=('colour', 'pink', 'cyan', 'green'),
@@ -409,9 +418,11 @@ def main():
     rng = np.random.default_rng()
     a.log.parent.mkdir(parents=True, exist_ok=True)
     new = not a.log.exists()
-    trial, missed = 0, []
+    trial, missed, records = 0, [], []
+    release_state = {'mode': 'script' if a.scripted else a.release, 'policy_fails': 0}
+    exhausted_said = False
     survey = not a.teleop and not a.no_survey  # look for the brick from the survey pose, not from rest
-    centre = not a.teleop and not a.no_centre and not pol.sim  # centre the start on the hand picture
+    centre = not a.teleop and not a.no_centre and (not pol.sim or a.scripted)  # centre the start on the hand picture
     at_survey = False
     close_thr = SIM_CLOSE if pol.sim else 10.0  # gripper command that counts as closing
     g0 = SIM_GRIP_START if pol.sim else GRIP_START  # opening at the start
@@ -420,6 +431,7 @@ def main():
         sys.exit(f'Start from the rest pose (now {np.round(now, 1)}): park the arm first, e.g. with station_shots.py q.')
 
     settle = not a.no_settle
+    rescue = not a.no_rescue_close and not a.scripted
     settle_thr = SIM_CLOSE if pol.sim else 20.0  # the jaws start closing (real data: open ~26-34, closed ~1)
     settle_z = SIM_CLOSE_Z if pol.sim else 3.0   # cm: only this low, never in the air
 
@@ -503,6 +515,45 @@ def main():
         arm.move(lo, 0.4)
         arm.move(hi, 0.6)
 
+    def scripted_grasp(plan_):
+        """--scripted (the fallback without a policy): from the start straight down to SCRIPT_GRASP_Z, close held still,
+        up to 6 cm. Returns the gripper frame's height (cm) where it closed."""
+        xy, jaw, q = plan_['target'][:2], plan_['jaw'], arm.cmd.copy()
+        for z in np.linspace(float(arm.kin.fk_xyz(q)[2]), SCRIPT_GRASP_Z, 5)[1:]:
+            nq, _ = solver.solve(np.r_[xy, z], jaw, q)
+            nq[5] = q[5]
+            arm.move(nq, 0.35)
+            q = nq
+        arm.hold_at(q, tries=2)
+        g = grip_settle()
+        zc = float(arm.kin.fk_xyz(arm.present())[2]) * 100
+        up, _ = solver.solve(np.r_[xy, 0.06], jaw, arm.cmd)
+        up[5] = arm.cmd[5]
+        arm.move(up, 0.8)
+        print(f'    scripted grasp: closed at {zc:.1f} cm, jaws at {g:.0f}', flush=True)
+        return zc
+
+    def summary():
+        if not records:
+            return
+        n_ok = sum(r['got'] for r in records)
+        bricks_ = {}
+        for r in records:  # one brick per spot (2 cm)
+            key = next((k for k in bricks_ if np.linalg.norm(np.subtract(k, r['xy_cm'])) < 2.0), tuple(r['xy_cm']))
+            bricks_.setdefault(key, []).append(r)
+        done = sum(any(r['got'] for r in rs) for rs in bricks_.values())
+        rel = [r['sorted'] for r in records if r['sorted'] and ' plate, ' in r['sorted']]
+        print(f"\nSummary: {len(records)} grasps, {n_ok} held ({n_ok / len(records):.0%} per try); {done} of {len(bricks_)} "
+              f"bricks taken within {MAX_TRIES} tries; rescue closes {sum(r['rescued'] for r in records)}; "
+              f"releases {len(rel)} ({sum('policy' in x for x in rel)} by the policy, {sum('script' in x for x in rel)} by script)")
+        for r in records:
+            print(f"  {r['trial']:>2} {r['brick']:<11} at {r['xy_cm']} cm: {'held' if r['got'] else 'missed':<6} "
+                  f"{'(rescue close) ' if r['rescued'] else ''}{r['sorted'] or ''}")
+        out = a.log.parent / f"{a.log.stem}_summary_{datetime.now():%H%M%S}.json"
+        out.write_text(json.dumps(dict(checkpoint=Path(a.checkpoint).name, sort=a.sort, scripted=a.scripted,
+                                       release=release_state, records=records), indent=1))
+        print(f'  saved {out}', flush=True)
+
     def carry_and_release(brick, plates_):
         """--sort: carry the held brick to its plate at carry height (up, in to x 22.5 cm, over the plate's centre),
         then the policy's release skill as in the simulation (prompt; done when the jaws are open and it is back up);
@@ -514,16 +565,28 @@ def main():
             set_down(brick['xy'], None)
             return 'no plate'
         plate = min(cands, key=lambda pl: np.linalg.norm(pl['xy'] - brick['xy']))
-        carry = SIM_CARRY if pol.sim else REAL_CARRY
-        for c in (carry, carry - 0.02, carry - 0.04, carry - 0.06):  # far out the stretched arm cannot go as high
-            if solver.solve(np.r_[plate['xy'], c], None, arm.cmd, vertical=0.008)[1]['err_mm'] < 12:
-                carry = c
+        top_carry = SIM_CARRY if pol.sim else REAL_CARRY
+        # where to let go: the plate's centre, else (a far plate) its part nearest the base, 3.5 cm inside the rim
+        poly = plate['poly'].reshape(-1, 1, 2)
+        grid = [(x, y) for x in np.arange(poly[..., 0].min(), poly[..., 0].max(), 0.01)
+                for y in np.arange(poly[..., 1].min(), poly[..., 1].max(), 0.01)
+                if cv2.pointPolygonTest(poly, (float(x), float(y)), True) >= 0.035]
+        spots = [plate['xy']] + [np.array(p_) for p_ in sorted(grid, key=lambda p_: np.hypot(*p_))[:20]]
+        found = None
+        for spot in spots:
+            for c in (top_carry, top_carry - 0.02, top_carry - 0.04, top_carry - 0.06):  # lower where it cannot reach high
+                if solver.solve(np.r_[spot, c], None, arm.cmd, vertical=0.008)[1]['err_mm'] < 12:
+                    found = (np.asarray(spot, float), c)
+                    break
+            if found:
                 break
-        else:
+        if found is None:
             print(f"  the {plate['colour']} plate at {np.round(plate['xy'] * 100, 1)} cm is out of reach: putting the brick back",
                   flush=True)
             set_down(brick['xy'], None)
             return 'plate out of reach'
+        drop, carry = found
+        plate = dict(plate, xy=drop)  # the release targets this spot
         rprompt = SIM_RELEASE_PROMPT if pol.sim else f"put the brick in the {PLATE_BIN.get(plate['colour'], plate['colour'])} bin"
         q = arm.cmd.copy()
         here = arm.kin.fk_xyz(q)
@@ -537,7 +600,7 @@ def main():
             vs.note(phase=f"releasing over the {plate['colour']} plate")
         t0, how = time.time(), 'script'
         open_thr = (0.45 - 0.1 - SIM_GRIP[0]) / (SIM_GRIP[1] - SIM_GRIP[0]) * 100 if pol.sim else 25.0
-        while time.time() - t0 < 5.0 and how == 'script':
+        while time.time() - t0 < 5.0 and how == 'script' and release_state['mode'] == 'policy':
             top_, hand_ = cams.grab()
             acts = pol.chunk(top_, hand_, arm.kin.ticks_to_m100(arm.present()), rprompt)
             for x in acts[:a.horizon]:
@@ -556,6 +619,11 @@ def main():
             else:
                 continue
             break
+        if how == 'script' and release_state['mode'] == 'policy':
+            release_state['policy_fails'] += 1
+            if release_state['policy_fails'] >= 2:
+                release_state['mode'] = 'script'
+                print('  the learned release failed twice: releasing by script from now on', flush=True)
         if how == 'script':  # open over the plate's centre
             nq, _ = solver.solve(np.r_[plate['xy'], carry], None, arm.cmd, vertical=0.008)
             nq[5] = arm.cmd[5]
@@ -610,9 +678,18 @@ def main():
                     offset = a.offset_cm / 100 * np.array([np.cos(ang), np.sin(ang)])
                 plan = None
                 tried = lambda c: sum(np.linalg.norm(c['xy'] - f) < 0.02 for f in missed)  # misses at this spot
-                bricks = sorted(bricks, key=lambda c: tried(c) >= 2)  # two misses on one brick: the others first
+                left = [c for c in bricks if tried(c) < MAX_TRIES]
+                if not left:
+                    if not exhausted_said:
+                        print(f'  every brick left had {MAX_TRIES} tries: they stay; lay new ones (Ctrl+C ends)', flush=True)
+                        exhausted_said = True
+                    time.sleep(3.0)
+                    trial -= 1
+                    continue
+                exhausted_said = False
+                bricks = sorted(left, key=tried)  # fewest misses first, then nearest the middle
                 for i_b, cand in enumerate(bricks):  # the brick nearest the middle that the arm can start over
-                    plan = iks.plan_start(solver, cand, pol.sim, arm.ticks(ss.LOAD, g0), offset,
+                    plan = iks.plan_start(solver, cand, pol.sim and not a.scripted, arm.ticks(ss.LOAD, g0), offset,
                                           np.array(a.shift_cm) / 100, a.brick_height_mm / 1000)
                     if plan['err_mm'] <= 10:
                         bricks = [cand] + bricks[:i_b] + bricks[i_b + 1:]
@@ -721,8 +798,12 @@ def main():
                          'floor_hold', 'z_sent_cm', 'z_measured_cm'])
             start, closed_at, chunks, lat = time.time(), None, 0, []
             holds, n_steps, z_low, z_close, lag, z_first = 0, 0, 99.0, None, [], None
+            if a.scripted:  # fallback without a policy: straight down, close (held still), up
+                z_close = scripted_grasp(plan)
+                closed_at, z_low, lat = time.time(), z_close, [0.0]
             settled_in = None  # the prediction in which the jaws were closed and held
-            while time.time() - start < a.max_seconds:
+            low_since, rescued = None, False
+            while time.time() - start < a.max_seconds and not a.scripted:
                 top, hand = cams.grab()
                 state = arm.kin.ticks_to_m100(arm.present())
                 cv2.imwrite(str(tdir / f'p{chunks:02d}_hand.jpg'), cv2.cvtColor(hand, cv2.COLOR_RGB2BGR))
@@ -740,7 +821,7 @@ def main():
                             **{'policy plan': f'closes at step {close}' if close is not None else 'no close in this chunk'})
                 for i, x in enumerate(acts[:a.horizon]):
                     tick0 = time.time()
-                    if (pol.sim and closed_at is not None) or settled_in == chunks:
+                    if (pol.sim and closed_at is not None) or settled_in == chunks or rescued:
                         x = x.copy()  # closed stays closed: the simulation's pipeline; or the rest of this chunk after the settle
                         x[5] = ss.GRIP_CLOSED
                     safe, floor = arm.kin.filter_safe_ticks(arm.cmd, arm.kin.m100_to_ticks(x), a.max_step_deg)
@@ -762,6 +843,13 @@ def main():
                         if closed_at is None:
                             closed_at, z_close = time.time(), z_meas
                         print(f'    gripping at {z_meas:.1f} cm: held still, jaws stopped at {g_set:.0f}', flush=True)
+                    if rescue and closed_at is None:  # low and not closing: close by script (late/no-close misses)
+                        low_since = (low_since or time.time()) if z_meas <= RESCUE_Z else None
+                        if low_since and time.time() - low_since >= RESCUE_S:
+                            g_set, settled_in, rescued = grip_settle(), chunks, True
+                            closed_at, z_close = time.time(), z_meas
+                            print(f'    no close from the policy {RESCUE_S:.1f} s below {RESCUE_Z:.0f} cm: closed by script '
+                                  f'(jaws at {g_set:.0f})', flush=True)
                     if vs and i % 6 == 0:
                         vs.update(gripper=arm.kin.fk_xyz(meas))
                     time.sleep(max(0.0, 1.0 / a.hz - (time.time() - tick0)))
@@ -779,6 +867,15 @@ def main():
                   f'  log: {tdir}', flush=True)
             g_now = float(arm.kin.ticks_to_m100(arm.present())[5])
             z_now = float(arm.kin.fk_xyz(arm.present())[2]) * 100
+            if not a.teleop and closed_at is not None and GRIP_HOLDING <= g_now <= GRIP_ON_BRICK and z_now <= 2.5:
+                # the jaws hold something but the policy did not lift: lift by script, then judge
+                here = arm.kin.fk_xyz(arm.cmd)
+                up, _ = solver.solve(np.r_[here[:2], 0.06], solver.pose(arm.cmd)[1][:, 2], arm.cmd, vertical=0.02)
+                up[5] = arm.cmd[5]
+                arm.move(up, 0.8)
+                g_now = float(arm.kin.ticks_to_m100(arm.present())[5])
+                z_now = float(arm.kin.fk_xyz(arm.present())[2]) * 100
+                print(f'    lifted by script: gripper {g_now:.0f}, {z_now:.1f} cm up', flush=True)
             # the jaws were closed (an open gripper reads 30-40, also above GRIP_HOLDING) and stopped on a brick, lifted
             got = closed_at is not None and GRIP_HOLDING <= g_now <= GRIP_ON_BRICK and z_now > 2.5
             if a.teleop:
@@ -795,8 +892,12 @@ def main():
                 w.writerow([datetime.now().isoformat(timespec='seconds'), Path(a.checkpoint).name, prompt, trial, ok == 'y',
                             round(took, 1), chunks, round(float(np.mean(lat)), 2)])
             if not a.teleop:  # no hands needed: put a held brick back where it lay, then look again
+                sorted_ = None
                 if not got:
                     missed.append(np.asarray(b['xy'], float))
+                    q_open = arm.cmd.copy()  # let go of whatever is half held before going up
+                    q_open[5] = arm.ticks(ss.LOAD, ss.GRIP_OPEN)[5]
+                    arm.move(q_open, 0.4)
                 if got and a.sort:
                     sorted_ = carry_and_release(b, plates)
                     with open(a.log.parent / f'{a.log.stem}_sort.csv', 'a', newline='') as f:
@@ -804,6 +905,10 @@ def main():
                                                 trial, f"{b['colour']} {b['shape']}", sorted_])
                 elif got:
                     set_down(b['xy'], z_close)
+                records.append(dict(trial=trial, brick=f"{b['colour']} {b['shape']}", xy_cm=np.round(np.asarray(b['xy']) * 100, 1).tolist(),
+                                    got=bool(got), rescued=bool(not a.scripted and rescued), scripted=bool(a.scripted),
+                                    close_cm=None if z_close is None else round(float(z_close), 1), sorted=sorted_,
+                                    seconds=round(time.time() - start, 1)))
                 arm.move(arm.ticks(ss.LOAD, g0), 1.5)
                 arm.move(arm.ticks(SURVEY, g0) if survey else arm.ticks(ss.LOAD, g0), 1.8)
                 at_survey = survey
@@ -827,6 +932,10 @@ def main():
     except KeyboardInterrupt:
         print('\nStopped.')
     finally:
+        try:
+            summary()
+        except Exception as ex:  # the summary must never keep the arm from parking
+            print(f'(no summary: {ex})')
         arm.park_and_release()
         cams.close()
         arm.bus.ser.close()
