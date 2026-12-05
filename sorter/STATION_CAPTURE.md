@@ -22,6 +22,14 @@ Pro Lauf gibt es genau eine Bestätigung (Enter) zu Beginn. Ctrl+C parkt den Arm
    - Nach etwa 8 Steinen den Teller leeren, sonst springen Steine heraus.
 3. **Arm in die Ruhepose** der Aufnahmen. Studio, `~/grasp`, IK-Teacher und alle anderen Skripte müssen beendet sein.
    Das Skript prüft das mit `fuser` und startet sonst nicht.
+   - Achtung: Der Wächter des IK-Teachers startet unbeaufsichtigte Läufe, sobald Arm und Kameras 60 s frei sind.
+     Er könnte also zwischen zwei Aufnahme-Läufen anspringen, während du Steine umlegst.
+   - Für eine Aufnahme-Session pausieren:
+     ```bash
+     touch ~/ik_teacher/PAUSE     # vor dem ersten Lauf
+     rm ~/ik_teacher/PAUSE        # nach dem letzten Lauf, damit der IK-Teacher wieder darf
+     ```
+     Ohne die Datei warnt `station_capture` beim Start.
 
 ## Steine hinlegen
 
@@ -113,8 +121,12 @@ Alles liegt unter `~/so101-data/station_capture/`. Das sind echte Fotos: Sie ble
 
 - `<stem>` = `<MMDD_HHMMSS>_b<NN>-<farbe><form>_t<neigung>_r<drehwinkel>`, z. B.
   `1205_231502_b03-red2x2_t-15_r+070`.
-- Dreht sich ein Stein während der Drehungen in den Backen, ändert sich der Greiferwert. Dann bleiben die Rohbilder
-  erhalten, aber es entstehen keine Crops (`ok: false`).
+- **Keine Crops** (`ok: false`, die Rohbilder bleiben) in zwei Fällen:
+  - **Der Stein hat sich in den Backen bewegt.** Dann hat sich der Greiferwert um mehr als 2 geändert. Oder der
+    Fleck des Steins im Seitenbild sieht nach den Drehungen anders aus als vorher an derselben Pose
+    (Überlappung < 0,6). Der Greiferwert allein sieht nur eine Änderung der Breite; ein 2×2, der sich dreht, behält
+    sie.
+  - **Im Bild fand sich kein Fleck in der Farbe des Steins.**
 
 **Ausschnitt:**
 - `side_crop` im Skript sucht den größten Fleck in der Farbe des Steins in dem Bereich, in dem der gehaltene Stein
@@ -146,15 +158,26 @@ Defekt-Bilder.
   - Kontakt-Stopp, falls er vorher aufsitzt.
   - Unten: stillhalten, Greifer ganz zu, warten bis die Backen stehen, dann +0,25 s, erst dann heben.
   - Gehalten heißt: Greifer nach dem Heben bei 6–25 (2×2 ~17, 1×2 ~9,5, offen 30–40, leer ~2).
+  - An der Station muss der Wert höchstens 2 unter dem Wert nach dem Heben liegen. Das Ziel steht dort 3 unter dem
+    Messwert; ein verlorener Stein ließe die Backen also nur um 3 zugehen, und der Wert läge immer noch bei 6–25.
 - **Tragen:** Danach steht das Greifer-Ziel 3 Einheiten unter dem Messwert, damit der Servo nicht 30 s mit voller
   Kraft drückt.
   - Über 55 °C am Greifer-Servo wartet das Skript mit offenem Greifer.
 - **Station:** Pose aus `station_shots.py` (Episode 65), das Durchhängen wird korrigiert.
   - Drehwinkel −140 … +140° in 35°-Schritten, 10° vor den Anschlägen geklippt, höchstens 90°/s.
   - Vor jedem Bild 0,5 s stillstehen.
-  - Zweite Neigung −15°: Die Backenspitzen gehen 4 cm hoch, nie Richtung Tisch. Tiefster Punkt an der Station
-    9,9 cm.
-- **Fahrten prüfen:** Gelenk-Fahrten zwischen festen Posen prüfen vorher per FK ihren tiefsten Punkt (mit Stein ≥ 5,2 cm).
+  - Zweite Neigung −15° (Werkzeug flacher):
+    - Per IK über Schulter, Ellbogen und Handgelenk. Die Backenspitzen und damit der Stein bleiben an derselben Stelle
+      im Seitenbild.
+    - Nur das Handgelenk zu kippen hätte den Stein um ~4 cm (~300 px) aus dem Bild geschoben.
+    - Positive Neigungen gehen Richtung Tisch: +25° allein am Handgelenk brächte die Spitzen auf 5,5 cm.
+- **Fahrten prüfen:** Gelenk-Fahrten zwischen festen Posen prüfen vorher per FK ihren tiefsten Punkt.
+  - Mit Stein gelten ≥ 5,8 cm für die Backenspitzen. Der Stein hängt ~1,2 cm tiefer, der Ellbogen sackt beim Fahren
+    bis ~1,1 cm ab; damit bleibt ~1 cm Luft über einem stehenden Stein.
+  - Während der Fahrt liest das Skript die Gelenke. Liegen die gemessenen Spitzen 1,5 cm unter dem geplanten
+    tiefsten Punkt, stoppt es und parkt.
+- **Ablegen:** Nach den Bildern fährt der Arm immer über den Teller und öffnet. Ein in den Backen verrutschter
+  Stein kann noch drin sein.
 - **Grenzen:** Bodenschutz −1 cm, Drehmoment 60 %, Schritte über `filter_safe_ticks`.
   - Der IK-Teacher hat am Arm gesehen, dass der Ellbogen beim Fahren ~2,7° hinterherhängt. Der Griff hier ist
     zentriert, es gibt also kein seitliches Korrigieren knapp über dem Stein.
@@ -179,7 +202,8 @@ Simulierter Arm (`FakeBus` des IK-Teachers), Top-Standbild, alte Stationsbilder.
 - Stationswege;
 - drei Steine hintereinander (zwei davon synthetisch verschoben);
 - Fehlgriffe mit Abbruch nach 3;
-- ein in den Backen gedrehter Stein;
+- ein in den Backen verrutschter Stein und ein nach dem Lockern verlorener Stein;
+- ein absackender Arm (Fahrt stoppt, Arm parkt);
 - Ctrl+C mitten in der Station;
 - ein zu weit entfernter Teller (wird verweigert);
 - die Sichtungs-Seite.
@@ -188,7 +212,8 @@ Simulierter Arm (`FakeBus` des IK-Teachers), Top-Standbild, alte Stationsbilder.
 
 - Der Bereich, in dem der gehaltene Stein im Seitenbild liegt (`--side-roi`, Standard x 300–1020, ganze Höhe), ist
   aus den alten Bildern geschätzt. Nach dem ersten echten Lauf das Kontaktblatt prüfen.
-- Die Neigung −15° verschiebt den Stein im Bild um etwa 4 cm nach oben. Der Ausschnitt folgt dem Farbfleck.
+- Die IK-Neigung ist nur offline geprüft (Spitzen bleiben auf wenige mm). Am Arm hängt sie vom Durchhang ab; der
+  Ausschnitt folgt ohnehin dem Farbfleck.
 - Die alten 42 Dateien unter `stills/station_2026-12-05/good/g2x2a*` sind der orange 2×2 **mit Kreuz**.
   - Vorschlag: nur nach Rückfrage nach `cross/` verschieben, die alten Handbilder verwerfen (zum Teil veraltete
     Frames) und die Seitenbilder nur als Testsatz ohne Hintergrund-Karton nutzen.

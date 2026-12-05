@@ -48,6 +48,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -86,11 +87,18 @@ GRIP_SHUT = 0.0          # m100: fully closed command (the jaws stop on the bric
 GRIP_RELEASE = 35.0      # m100: open to let go
 HOLD_MIN, HOLD_MAX = 6.0, 25.0   # a brick is held: the jaws closed and stopped between these (open reads 30-40)
 BRICK_HANG = 0.012       # m: a held brick reaches this far below the jaw tips (gripped ~8 mm over the table)
-TRANSIT_MIN_Z = 0.04     # m: jaw tips on the joint moves with a brick (it hangs ~1 cm lower; bricks stand 2.4 cm)
-SIDE_ROI = (300, 0, 1020, 720)    # x0, y0, x1, y1 in the 1280x720 side picture: where the held brick shows
+TRANSIT_MIN_Z = 0.046    # m: jaw tips on the joint moves with a brick (+ BRICK_HANG = 5.8 cm planned). The IK teacher
+#                          measured the tips up to 11 mm under the plan while moving (the elbow trails at 60 % torque):
+#                          then the brick's bottom still clears a standing brick (2.4 cm) by ~1 cm
+SAG_ALLOWED = 0.015      # m: a joint move stops if the measured tips fall this far under its planned lowest point
+GRIP_DROP = 2.0          # m100: the held reading may fall this much (the relaxed goal is 3 under it: a lost brick
+#                          lets the jaws close those 3 and still reads 6-25, so held = near the reading after the lift)
+SIDE_ROI = (300, 0, 1020, 640)    # x0, y0, x1, y1 in the 1280x720 side picture: where the held brick shows (the
+#                                   plates and other bricks on the table lie lower, from y ~550)
+SIDE_CENTRE = (680.0, 400.0)      # where the held brick's centre showed in the 21 old side pictures (px)
 # Side camera hue ranges (OpenCV H 0..179) per brick colour, with the saturation and value the brick needs
-SIDE_HUES = {'red': [(0, 8), (166, 179)], 'orange': [(4, 22)], 'yellow': [(18, 35)], 'green': [(35, 90)],
-             'blue': [(88, 130)], 'purple': [(125, 166)]}
+SIDE_HUES = {'red': [(0, 10), (163, 179)], 'orange': [(4, 22)], 'yellow': [(18, 35)], 'green': [(35, 90)],
+             'blue': [(88, 130)], 'purple': [(125, 163)]}
 DROP_MAX_R, DROP_MAX_TILT = 0.34, 35.0   # m from the base, deg off vertical: no drop with the arm stretched flat
 CROP_MARGIN, CROP_SIZE = 1.3, 256   # as Inspector.crop (src/vision/train.py): square, background kept, PatchCore 256
 
@@ -102,10 +110,11 @@ def stem_of(run, idx, colour, shape, tilt, roll):
 # ---------------------------------------------------------------------------------------------------------------
 # The side picture's crop (also for the demo: import station_capture; side_crop(bgr, colour))
 # ---------------------------------------------------------------------------------------------------------------
-def side_crop(bgr, colour=None, roi=SIDE_ROI, margin=CROP_MARGIN, size=CROP_SIZE, min_area=2500):
-    """Square crop around the held brick in the side picture (BGR 1280x720): the largest blob of the brick's colour
-    (any saturated colour if that finds nothing) inside roi, squared with `margin` as Inspector.crop does, resized to
-    size x size. Returns (crop BGR, (x0, y0, side) in the picture, how: 'colour' | 'saturated' | 'roi')."""
+def brick_mask(bgr, colour=None, roi=SIDE_ROI, min_area=2500, centre=SIDE_CENTRE):
+    """The held brick in the side picture: (mask in picture coordinates, bounding box x0, y0, x1, y1, how), how =
+    'colour' (a blob of the brick's colour) | 'saturated' (any saturated blob) | None (nothing). The blob is chosen by
+    area and nearness to where the held brick shows (a same-coloured brick on the table must not win), and pieces of
+    the same colour next to it are added (the jaws can cut the brick in two)."""
     x0, y0, x1, y1 = roi
     hsv = cv2.cvtColor(bgr[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
     h, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
@@ -118,19 +127,45 @@ def side_crop(bgr, colour=None, roi=SIDE_ROI, margin=CROP_MARGIN, size=CROP_SIZE
         masks.append(('colour', m & sat))
     masks.append(('saturated', sat))
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-    H, W = bgr.shape[:2]
     for how, m in masks:
         m = cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_OPEN, k)
         m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, k)
-        n, lab, st, _ = cv2.connectedComponentsWithStats(m, 8)
+        n, lab, st, cen = cv2.connectedComponentsWithStats(m, 8)
         cands = [i for i in range(1, n) if st[i, cv2.CC_STAT_AREA] >= min_area]
         if not cands:
             continue
-        i = max(cands, key=lambda j: st[j, cv2.CC_STAT_AREA])
-        bx, by, bw, bh = (int(st[i, c]) for c in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT))
-        box = (x0 + bx, y0 + by, x0 + bx + bw, y0 + by + bh)
-        break
-    else:
+        d = lambda j: np.hypot(cen[j][0] + x0 - centre[0], cen[j][1] + y0 - centre[1])
+        i = max(cands, key=lambda j: st[j, cv2.CC_STAT_AREA] / (1.0 + (d(j) / 250.0) ** 2))
+        box = np.array([st[i, 0], st[i, 1], st[i, 0] + st[i, 2], st[i, 1] + st[i, 3]], float)
+        keep = [i]
+        for j in range(1, n):  # pieces cut off by a jaw: same mask, at least 800 px, within 60 px of the blob's box
+            if j != i and st[j, cv2.CC_STAT_AREA] >= 800:
+                bj = np.array([st[j, 0], st[j, 1], st[j, 0] + st[j, 2], st[j, 1] + st[j, 3]], float)
+                if bj[0] < box[2] + 60 and bj[2] > box[0] - 60 and bj[1] < box[3] + 60 and bj[3] > box[1] - 60:
+                    keep.append(j)
+        for j in keep:
+            box = np.r_[np.minimum(box[:2], [st[j, 0], st[j, 1]]),
+                        np.maximum(box[2:], [st[j, 0] + st[j, 2], st[j, 1] + st[j, 3]])]
+        full = np.zeros(bgr.shape[:2], bool)
+        full[y0:y1, x0:x1] = np.isin(lab, keep)
+        return full, (int(box[0]) + x0, int(box[1]) + y0, int(box[2]) + x0, int(box[3]) + y0), how
+    return None, None, None
+
+
+def mask_iou(a, b):
+    if a is None or b is None:
+        return 0.0
+    return float((a & b).sum()) / max(float((a | b).sum()), 1.0)
+
+
+def side_crop(bgr, colour=None, roi=SIDE_ROI, margin=CROP_MARGIN, size=CROP_SIZE, min_area=2500):
+    """Square crop around the held brick in the side picture (BGR 1280x720): its blob (brick_mask: the brick's colour,
+    else any saturated colour, inside roi), squared with `margin` as Inspector.crop does, resized to size x size.
+    Returns (crop BGR, (x0, y0, side) in the picture, how: 'colour' | 'saturated' | 'roi')."""
+    x0, y0, x1, y1 = roi
+    H, W = bgr.shape[:2]
+    _, box, how = brick_mask(bgr, colour, roi, min_area)
+    if box is None:
         how, box = 'roi', (x0, y0, x1, y1)
     side = int(min(max(box[2] - box[0], box[3] - box[1]) * (margin if how != 'roi' else 1.0), H, W))
     cx0 = int(np.clip((box[0] + box[2]) / 2 - side / 2, 0, W - side))
@@ -250,13 +285,15 @@ class Cameras:
 
 
 class StillCameras:
-    """--offline: a top still, and the side and hand pictures of an earlier station run (cycled), instead of cameras."""
+    """--offline: a top still, and the side and hand pictures of an earlier station run instead of cameras: the one
+    whose roll (_r<deg>_ in its name) is nearest to the roll the arm stands at (roll_now, set by run())."""
 
     def __init__(self, top_path, side_dir=None):
         self.top_rgb = cv2.cvtColor(cv2.imread(str(top_path)), cv2.COLOR_BGR2RGB)
         sides = sorted(Path(side_dir).glob('*_side.png')) if side_dir else []
         self.pairs = [(s, s.with_name(s.name.replace('_side.png', '_hand.png'))) for s in sides]
-        self.k = 0
+        self.rolls = [float(m.group(1)) if (m := re.search(r'_r([+-]?\d+)_side', s.name)) else 0.0 for s in sides]
+        self.k, self.roll_now = 0, None
 
     def top(self):
         return self.top_rgb.copy()
@@ -266,7 +303,11 @@ class StillCameras:
             img = np.full((720, 1280, 3), 128, np.uint8)
             cv2.rectangle(img, (560, 300), (720, 460), (0, 110, 230), -1)  # an orange square where the brick would be
             return img
-        self.k += 1
+        if self.roll_now is not None:
+            r = self.roll_now()
+            self.k = 1 + min(range(len(self.pairs)), key=lambda i: abs(self.rolls[i] - r))
+        else:
+            self.k += 1
         return cv2.imread(str(self.pairs[(self.k - 1) % len(self.pairs)][0]))
 
     def hand(self):
@@ -385,14 +426,31 @@ class Mover:
     def path_min_z(self, a_ticks, b_ticks, n=41):
         return min(self.kin.fk(a_ticks + s * (np.asarray(b_ticks) - a_ticks))[0][2] for s in np.linspace(0, 1, n))
 
-    def joint_move(self, target, seconds, min_z, what):
-        """A joint-space move from the last command, refused if its lowest point (jaw tips, forward kinematics) is
-        under min_z."""
+    def joint_move(self, target, seconds, min_z, what, max_step_deg=None):
+        """A min-jerk joint-space move from the last command (as C.Arm.move), refused if its lowest point (jaw tips,
+        forward kinematics) is under min_z. While it runs, the measured joints are read every 4th step: it stops (an
+        error: the run parks) if the measured tips fall SAG_ALLOWED under the plan's lowest point."""
+        target = np.asarray(target, float)
         z = self.path_min_z(self.arm.cmd, target)
         if z < min_z:
             raise RuntimeError(f'{what}: the joint move would take the jaw tips down to {z * 100:.1f} cm (limit '
                                f'{min_z * 100:.1f}): not moving')
-        self.arm.move(np.asarray(target, float), seconds / self.a.speed)
+        floor = z - SAG_ALLOWED
+        start, n = self.arm.cmd.copy(), max(2, int(seconds / self.a.speed * C.FPS))
+        for i, s in enumerate(L.min_jerk(n)):
+            t0 = time.monotonic()
+            self.arm.send(start + (target - start) * s, max_step_deg)
+            if i % 4 == 3:
+                zm = self.kin.fk(self.arm.present())[0][2]
+                if zm < floor:
+                    raise RuntimeError(f'{what}: the jaw tips measured at {zm * 100:.1f} cm, {SAG_ALLOWED * 100:.1f} cm '
+                                       f'under the planned lowest point ({z * 100:.1f}): stopped')
+            self.arm.sleep(max(0.0, 1 / C.FPS - (time.monotonic() - t0)))
+        for _ in range(int(0.8 * C.FPS)):  # let clamped steps catch up with the target
+            if np.abs(self.arm.cmd - target).max() < 1:
+                break
+            self.arm.send(target, max_step_deg)
+            self.arm.sleep(1 / C.FPS)
 
     def gripper(self):
         return float(self.kin.ticks_to_m100(self.arm.present())[5])
@@ -570,20 +628,61 @@ def parse_list(text):
     return [float(x) for x in text.split(',') if x.strip()]
 
 
-def station_poses(kin, a):
-    """The capture poses (tilt, roll, ticks) at the station: the wrist kept 10 deg off its calibrated end stops."""
+def tilted(kin, base, tilt_deg):
+    """The station pose with the tool axis tilted by tilt_deg in its vertical plane (negative: nearer horizontal),
+    the jaw tips where they are: IK on pan, lift, elbow and wrist flex, the roll kept. Tilting the wrist alone would
+    move the brick ~4 cm in the side picture (about 300 px for 15 deg) and out of it. Returns (ticks, info) or
+    (None, why)."""
+    p0, R0 = kin.fk(base)
+    f0 = R0[:, 0]
+    hz = np.r_[f0[:2], 0.0] / max(np.linalg.norm(f0[:2]), 1e-9)
+    dep = np.arctan2(-f0[2], np.linalg.norm(f0[:2])) + np.radians(tilt_deg)  # angle under the horizontal
+    f1 = np.r_[hz[:2] * np.cos(dep), -np.sin(dep)]
+    q, _, err = kin.ik(p0, None, seed=kin.ticks_to_rad(base)[:5], forward=f1, vertical_weight=0.10, iterations=400,
+                       lock_roll=True)
+    t = np.append(kin.rad_to_ticks(q), base[5])
+    t[4] = base[4]
+    p1, R1 = kin.fk(t)
+    ang = float(np.degrees(np.arccos(np.clip(R1[:, 0] @ f1, -1, 1))))
+    moved = float(np.linalg.norm(p1 - p0))
+    if moved > 0.004 or ang > 3.0:
+        return None, f'tilt {tilt_deg:+.0f} deg not reachable with the jaw tips kept (tips {moved * 1000:.0f} mm off, axis {ang:.1f} deg off)'
+    return t, dict(tips_moved_mm=round(moved * 1000, 1), axis_off_deg=round(ang, 1),
+                   joints_deg=np.round((t[:4] - base[:4]) / TPD, 1).tolist())
+
+
+def station_poses(kin, a, say=print):
+    """The capture poses at the station, grouped per tilt: [(tilt, base ticks of that tilt, [rolls in order])], the wrist
+    kept 10 deg off its calibrated end stops; the tilts keep the jaw tips (and the brick) in place (tilted)."""
     base = kin.m100_to_ticks(np.r_[STATION, 0])
     lo, hi = kin.cmin + 10 * TPD, kin.cmax - 10 * TPD
     rolls = [r for r in parse_list(a.rolls) if lo[4] <= base[4] + r * TPD <= hi[4]]
-    tilts = [t for t in parse_list(a.tilts) if lo[3] <= base[3] + t * TPD <= hi[3]]
-    out = []
-    for i, t in enumerate(tilts):
-        for r in (rolls if i % 2 == 0 else rolls[::-1]):  # back and forth: no long wrist turn between the tilts
+    groups = []
+    for t in parse_list(a.tilts):
+        if t == 0:
             q = base.copy()
-            q[3] += t * TPD
-            q[4] += r * TPD
-            out.append((t, r, q))
-    return out, rolls, tilts
+        else:
+            q, info = tilted(kin, base, t)
+            if q is None:
+                say(f'  ({info}: left out)')
+                continue
+            if not np.all((q[:5] >= lo) & (q[:5] <= hi)):
+                say(f'  (tilt {t:+.0f} deg needs a joint within 10 deg of its end stop: left out)')
+                continue
+            say(f'  tilt {t:+.0f} deg: jaw tips kept within {info["tips_moved_mm"]} mm, joints moved {info["joints_deg"]} deg')
+        groups.append((t, q, rolls if len(groups) % 2 == 0 else rolls[::-1]))  # back and forth: no long turn between
+    return groups, rolls, [g[0] for g in groups]
+
+
+def pose_list(groups):
+    """[(tilt, roll, ticks)] of every capture pose."""
+    out = []
+    for t, q, rs in groups:
+        for r in rs:
+            qq = q.copy()
+            qq[4] += r * TPD
+            out.append((t, r, qq))
+    return out
 
 
 def main():
@@ -657,6 +756,9 @@ def run(a):
     signal.signal(signal.SIGHUP, hang_up)
     signal.signal(signal.SIGTERM, hang_up)
 
+    if not a.offline and a.go and not (Path.home() / 'ik_teacher/PAUSE').exists():
+        say('Note: ~/ik_teacher/PAUSE is missing. The IK teacher\'s watchdog may take the arm between your runs '
+            '(once arm and cameras are free for 60 s). For a capture session: touch ~/ik_teacher/PAUSE, afterwards rm it.')
     if not a.offline:
         busy = devices_in_use()
         if busy:
@@ -665,7 +767,8 @@ def run(a):
     kin = L.Kin(a.xml, a.calib, floor_z_m=a.floor_cm / 100)
     ta = SimpleNamespace(xy_offset=[0.0, 0.0], ref_top=a.ref_top, max_view_shift=25.0, grasp_above_mm=a.grasp_above_mm,
                          start_z=a.start_z, grip_open=a.grip_open, grip_open_max=a.grip_open + 2.0, max_offset=0.0,
-                         max_yaw_deg=0.0, min_gap=0.06, hold_margin=4.0, max_step_deg=a.max_step_deg)
+                         max_yaw_deg=0.0, min_gap=0.06, hold_margin=4.0, max_step_deg=a.max_step_deg,
+                         low_share=0.0)
     tc = json.loads(a.teacher_calib.read_text())
     teacher = C.Teacher(kin, tc, ta)
     teacher.speed = a.speed
@@ -675,21 +778,29 @@ def run(a):
         bus = C.FakeBus(kin, kin.m100_to_ticks(np.r_[REST]))
         cams = StillCameras(a.offline, a.offline_side or None)
     else:
-        bus = L.SafeSTS3215(L.find_serial_port(L.FOLLOWER_SERIAL, '/dev/ttyACM1'))
+        port = L.find_serial_port(L.FOLLOWER_SERIAL, '/dev/ttyACM1')
+        try:  # a lock that other programs asking for one respect (the IK teacher's driver; older copies lack it)
+            bus = L.SafeSTS3215(port, exclusive=True)
+        except TypeError:
+            bus = L.SafeSTS3215(port)
         cams = None
     arm = C.Arm(kin, bus, SimpleNamespace(offline=bool(a.offline), torque_pct=a.torque_pct, max_step_deg=a.max_step_deg,
                                           body_torque_pct=a.body_torque_pct))
     mv = Mover(arm, kin, teacher, a, say)
+    if a.offline:
+        cams.roll_now = lambda: (arm.cmd[4] - kin.m100_to_ticks(np.r_[STATION, 0])[4]) / TPD if arm.cmd is not None else 0.0
     now = kin.ticks_to_m100(arm.present())
     off = np.abs(now[:5] - REST[:5]).max()
     say(f'[{run_id}] label "{a.label}"; present pose {np.round(now, 1)}, rest pose {REST}, largest difference {off:.1f}')
     if off > a.tolerance:
         sys.exit('The arm is not in the recordings\' rest pose (or the calibration does not fit). Park it first '
                  '(e.g. ~/grasp or ~/station_shots.py quit there) and start again.')
-    poses, rolls, tilts = station_poses(kin, a)
+    groups, rolls, tilts = station_poses(kin, a, say)
+    poses = pose_list(groups)
     st_ticks = kin.m100_to_ticks(np.r_[STATION, 0])
     z_station = [kin.fk(q)[0][2] for _, _, q in poses]
-    z_way = min(mv.path_min_z(kin.m100_to_ticks(np.r_[LOAD, 0]), st_ticks), *z_station)
+    z_tilts = [mv.path_min_z(st_ticks, q) for _, q, _ in groups]  # the station pose -> each tilt
+    z_way = min(mv.path_min_z(kin.m100_to_ticks(np.r_[LOAD, 0]), st_ticks), *z_station, *z_tilts)
     say(f'station: gripper at {np.round(kin.fk(st_ticks)[0] * 100, 1)} cm; {len(poses)} pictures per brick: rolls '
         f'{[int(r) for r in rolls]} deg at tilts {[int(t) for t in tilts]} deg; jaw tips lowest {z_way * 100:.1f} cm on '
         f'LOAD -> station and the turns')
@@ -819,19 +930,23 @@ def run(a):
             teacher.rise(arm)
             mv.joint_move(mv.pose(LOAD), 2.0, TRANSIT_MIN_Z + BRICK_HANG, 'up to the loading pose')
             mv.joint_move(np.append(st_ticks[:5], arm.cmd[5]), 3.0, TRANSIT_MIN_Z + BRICK_HANG, 'to the station')
-            station = arm.hold_at(np.append(st_ticks[:5], arm.cmd[5]))
+            arm.hold_at(np.append(st_ticks[:5], arm.cmd[5]))
             g0 = mv.gripper_median(5)
-            ok_all = HOLD_MIN <= g0 <= HOLD_MAX
-            if not ok_all:
-                say(f'  the brick is gone (gripper {g0:.1f} at the station): no pictures')
-            shots = capture(a, arm, kin, cams, mv, station, poses, run_id, idx, b, g, say) if ok_all else []
+
+            def in_jaws(gg):  # the relaxed goal is 3 under the reading: a lost brick lets the jaws close those 3
+                return HOLD_MIN <= gg <= HOLD_MAX and gg >= g - GRIP_DROP
+            turned = None
+            if in_jaws(g0):
+                shots, turned = capture(a, arm, kin, cams, mv, groups, run_id, idx, b, g, say)
+            else:
+                shots = []
+                say(f'  the brick is gone (gripper {g0:.1f} at the station, {g:.1f} after the lift): no pictures')
             g1 = mv.gripper_median(5)
-            slipped = abs(g1 - g0) > 2.0  # the relaxed grip can close at most 3 more (its goal is 3 under the reading)
+            slipped = bool(shots) and (not in_jaws(g1) or abs(g1 - g0) > GRIP_DROP or (turned is not None and turned < 0.6))
             if shots:
-                finish_brick(a, run_id, idx, b, shots, slipped, g0, g1, say)
-            mv.joint_move(np.append(st_ticks[:5], arm.cmd[5]), 2.0, TRANSIT_MIN_Z, 'back to the station pose')
-            mv.joint_move(mv.pose(LOAD), 3.0, TRANSIT_MIN_Z, 'station -> loading pose')
-            if HOLD_MIN <= g1 <= HOLD_MAX:
+                finish_brick(a, run_id, idx, b, shots, slipped, g0, g1, turned, say)
+            mv.joint_move(mv.pose(LOAD), 3.0, TRANSIT_MIN_Z + BRICK_HANG, 'station -> loading pose')
+            if True:  # always over the plate and open: a brick that moved in the jaws may still be held
                 mv.drop_into(spot)
                 mv.joint_move(mv.pose(LOAD), 2.0, 0.04, 'up to the loading pose')
             done.append(np.asarray(b['xy'], float))
@@ -888,36 +1003,62 @@ def plan_for(teacher, mv, b, rng):
     return plan, None
 
 
-def capture(a, arm, kin, cams, mv, station, poses, run_id, idx, b, g_grasp, say):
-    """The wrist sweep at the station: pictures at every pose. Returns [(tilt, roll, stem, side, hand, meta)]."""
-    out, prev = [], station.copy()
+def capture(a, arm, kin, cams, mv, groups, run_id, idx, b, g_grasp, say):
+    """The wrist sweep at the station, tilt by tilt: the tilt's pose (sag corrected there), then every roll; at each
+    pose it stands still --settle s, then the side and the hand picture. At the end it goes back to the station pose
+    for one more side picture and compares the brick's blob with the one taken there first: a brick that turned in the
+    jaws looks different (the gripper reading only sees a change of width). Returns ([(tilt, roll, stem, side, hand,
+    meta)], blob IoU or None)."""
+    out, ref_mask, home = [], None, None
     fast = max(a.max_step_deg, 2.0 * a.roll_speed / C.FPS)
-    for tilt, roll, q in poses:
-        tgt = station.copy()
-        tgt[3] = station[3] + (q[3] - kin.m100_to_ticks(np.r_[STATION, 0])[3])
-        tgt[4] = q[4]
-        turn = np.abs(tgt[3:5] - prev[3:5]).max() / TPD
-        arm.move(tgt, max(0.3, 1.875 * turn / a.roll_speed) / a.speed, fast)
-        prev = tgt
+    clear = TRANSIT_MIN_Z + BRICK_HANG
+    for tilt, q, rolls in groups:
+        first = q.copy()
+        first[4] = q[4] + rolls[0] * TPD
+        first[5] = arm.cmd[5]
+        turn = np.abs(first[:5] - arm.cmd[:5]).max() / TPD
+        mv.joint_move(first, max(1.0, 1.875 * turn / a.roll_speed), clear, f'to tilt {tilt:+.0f} deg', fast)
+        corr = arm.hold_at(first)  # sag corrected at this tilt
+        if home is None and tilt == 0:
+            home = corr.copy()
+            home[4] = q[4]
+        for roll in rolls:
+            tgt = corr.copy()
+            tgt[4] = q[4] + roll * TPD
+            turn = abs(tgt[4] - arm.cmd[4]) / TPD
+            if turn > 0.5:
+                arm.move(tgt, max(0.3, 1.875 * turn / a.roll_speed) / a.speed, fast)
+            arm.sleep(a.settle)
+            side = cams.side()
+            hand = cams.hand()
+            meas = arm.present()
+            if tilt == 0 and roll == 0:
+                ref_mask = brick_mask(side, b['colour'], a.side_roi)[0]
+            stem = stem_of(run_id, idx, b['colour'], b['shape'], tilt, roll)
+            meta = {'label': a.label, 'run': run_id, 'brick': idx, 'brick_key': f"{a.label}/{b['colour']}{b['shape']}",
+                    'colour': b['colour'], 'shape': b['shape'], 'table_xy_cm': np.round(b['xy'] * 100, 1).tolist(),
+                    'table_yaw_deg': round(float(np.degrees(b['yaw'])), 1), 'top_size_mm': list(b['size_mm']),
+                    'gripper_m100_grasp': round(float(g_grasp), 1),
+                    'gripper_m100': round(float(kin.ticks_to_m100(meas)[5]), 1), 'tilt_deg': tilt, 'roll_deg': roll,
+                    'pose_m100': np.round(kin.ticks_to_m100(meas), 2).tolist(),
+                    'jaw_tips_cm': np.round(kin.fk(meas)[0] * 100, 2).tolist(),
+                    'time': datetime.now().isoformat(timespec='milliseconds'), 'settle_s': a.settle, 'offline': bool(a.offline)}
+            out.append((tilt, roll, stem, side, hand, meta))
+    if home is None:
+        home = np.append(kin.m100_to_ticks(np.r_[STATION, 0])[:5], arm.cmd[5])
+    home[5] = arm.cmd[5]
+    turn = np.abs(home[:5] - arm.cmd[:5]).max() / TPD
+    mv.joint_move(home, max(1.0, 1.875 * turn / a.roll_speed), clear, 'back to the station pose', fast)
+    iou = None
+    if ref_mask is not None:
         arm.sleep(a.settle)
-        side = cams.side()
-        hand = cams.hand()
-        meas = arm.present()
-        stem = stem_of(run_id, idx, b['colour'], b['shape'], tilt, roll)
-        meta = {'label': a.label, 'run': run_id, 'brick': idx, 'brick_key': f"{a.label}/{b['colour']}{b['shape']}",
-                'colour': b['colour'], 'shape': b['shape'], 'table_xy_cm': np.round(b['xy'] * 100, 1).tolist(),
-                'table_yaw_deg': round(float(np.degrees(b['yaw'])), 1), 'top_size_mm': list(b['size_mm']),
-                'gripper_m100_grasp': round(float(g_grasp), 1),
-                'gripper_m100': round(float(kin.ticks_to_m100(meas)[5]), 1), 'tilt_deg': tilt, 'roll_deg': roll,
-                'pose_m100': np.round(kin.ticks_to_m100(meas), 2).tolist(),
-                'jaw_tips_cm': np.round(kin.fk(meas)[0] * 100, 2).tolist(), 'time': datetime.now().isoformat(timespec='milliseconds'),
-                'settle_s': a.settle, 'offline': bool(a.offline)}
-        out.append((tilt, roll, stem, side, hand, meta))
-    return out
+        iou = mask_iou(ref_mask, brick_mask(cams.side(), b['colour'], a.side_roi)[0])
+    return out, iou
 
 
-def finish_brick(a, run_id, idx, b, shots, slipped, g0, g1, say):
-    """Write the brick's pictures, crops, sidecars, index lines and its contact sheet."""
+def finish_brick(a, run_id, idx, b, shots, slipped, g0, g1, turned, say):
+    """Write the brick's pictures, crops, sidecars, index lines and its contact sheet. A crop goes to crops/ only if
+    the brick did not move in the jaws and its blob was found in the brick's own colour."""
     raw = a.out / 'raw' / a.label
     crops = a.out / 'crops' / a.label
     sheets = a.out / 'sheets' / a.label
@@ -930,10 +1071,11 @@ def finish_brick(a, run_id, idx, b, shots, slipped, g0, g1, say):
             cv2.imwrite(str(raw / f'{stem}_side.png'), side)
             cv2.imwrite(str(raw / f'{stem}_hand.png'), hand)
             crop, box, how = side_crop(side, b['colour'], a.side_roi)
-            ok = not slipped
+            ok = not slipped and how == 'colour'
             if ok:
                 cv2.imwrite(str(crops / f'{stem}.jpg'), crop, [cv2.IMWRITE_JPEG_QUALITY, 95])
             meta.update(ok=ok, crop_box_xys=list(box), crop_how=how, gripper_before_after_sweep=[round(g0, 1), round(g1, 1)],
+                        moved_in_jaws=bool(slipped), blob_iou_after_sweep=None if turned is None else round(turned, 3),
                         files={'side': f'{stem}_side.png', 'hand': f'{stem}_hand.png',
                                'crop': f'../../crops/{a.label}/{stem}.jpg' if ok else None})
             (raw / f'{stem}.json').write_text(json.dumps(meta, indent=1))
@@ -945,9 +1087,11 @@ def finish_brick(a, run_id, idx, b, shots, slipped, g0, g1, say):
     sheet = contact_sheet(tiles, cols=len({r for _, r, *_ in shots}) or 9)
     if sheet is not None:
         cv2.imwrite(str(sheets / f'{run_id}_b{idx:02d}.jpg'), sheet, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    say(f"  gripper {g0:.1f} -> {g1:.1f} over the sweep, blob IoU before/after {'-' if turned is None else f'{turned:.2f}'}"
+        + ('  -> MOVED IN THE JAWS: raw pictures only, no crops' if slipped else ''))
     if hows.count('colour') < len(hows):
-        say(f"  {len(hows) - hows.count('colour')} of {len(hows)} crops found no blob of the brick's colour "
-            f"(saturated: {hows.count('saturated')}, fixed region: {hows.count('roi')}): look at the sheet")
+        say(f"  {len(hows) - hows.count('colour')} of {len(hows)} pictures without a blob of the brick's colour "
+            f"(saturated: {hows.count('saturated')}, fixed region: {hows.count('roi')}): no crops for them, look at the sheet")
 
 
 def annotate(top_rgb, view, found, plates, hull):

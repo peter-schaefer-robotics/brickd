@@ -856,7 +856,8 @@ def main():
     p.add_argument('--until', default='', help='stop starting cycles at this time, HH:MM')
     p.add_argument('--offline', default='', help='no hardware: <stem> of a top still (<stem>_color.png), simulated arm')
     p.add_argument('--auto', action='store_true', help='unattended: no prompts; a situation that needs a person ends the '
-                   'run (parked); touch ~/ik_teacher/STOP to end it after the cycle')
+                   'run (parked); touch ~/ik_teacher/STOP to end it after the cycle. ~/ik_teacher/PAUSE (any session may '
+                   'create it while it works at the arm) keeps the teacher from starting and ends a loop after the cycle')
     p.add_argument('--offline-hand', default='', help='--offline: a hand picture')
     p.add_argument('--centred', action='store_true', help='no start offsets (the sorter\'s own hand-over pose)')
     p.add_argument('--max-offset', type=float, default=0.03, help='largest sideways start offset, m')
@@ -905,6 +906,8 @@ def main():
         hand = cv2.imread(a.offline_hand) if a.offline_hand else None
         cams = StillCameras(cv2.imread(f'{a.offline}_color.png'), hand)
     else:
+        if (HERE / 'PAUSE').exists():
+            sys.exit(f'Paused by {HERE / "PAUSE"} (another session works at the arm): nothing started. Remove the file to go on.')
         busy = devices_busy()
         if busy:
             sys.exit(f'The arm or the cameras are in use ({busy}): nothing started. Wait until that program has ended.')
@@ -994,6 +997,9 @@ def main():
             counts[m['brick']] = counts.get(m['brick'], 0) + int(m['success'] and not m.get('slow'))
         ep = len(list(session.glob('ep_*'))) if session.exists() else 0
         while done < n_cycles and not stop.is_set():
+            if (HERE / 'PAUSE').exists() and not a.offline:
+                print(f'{HERE / "PAUSE"} found (another session wants the arm): stopping.', flush=True)
+                break
             if a.until and datetime.now().strftime('%H:%M') >= a.until:
                 print(f'{a.until} reached: stopping.', flush=True)
                 break
