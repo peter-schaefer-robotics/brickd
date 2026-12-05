@@ -76,7 +76,8 @@ def test_validate_state_machine():
     assert any("nothing is held" in e for e in errs)
     assert any("still holds B1" in e for e in errs)
     assert any("ends with B1" in e for e in errs)
-    assert any("already in G1" in e for e in validate(parse_chain("Pick up brick B4\nDrop off at goal object G2"), ids))
+    # B4 lies in G1: it can be picked out of it by its ID (owner 2026-12-05), but not by its quadrant.
+    assert validate(parse_chain("Pick up brick B4\nDrop off at goal object G2"), ids) == []
     assert any("hidden" in e for e in validate(parse_chain("Pick up brick B5\nDrop off at goal object G2"), ids))
     assert any("not a goal" in e for e in validate(parse_chain("Pick up brick B1\nDrop off at goal object G9"), ids))
     # B1 cannot be picked twice in one chain.
@@ -143,7 +144,7 @@ def call(name, **args):
 
 def test_agent_loop_fixes_errors_and_compiles():
     chat = ScriptedChat([
-        call("choose_targets", pairs=[{"pick": "B4", "drop": "G2"}], reasoning="yellow"),          # B4 already in G1
+        call("choose_targets", pairs=[{"pick": "B5", "drop": "G2"}], reasoning="blue"),            # B5 is hidden
         call("choose_targets", pairs=[{"pick": "B1", "drop": "G2"}], reasoning="the red brick goes to the drop circle"),
         call("submit_command_chain", commands=["Pick up brick B1", "Drop off at goal G9"]),  # bad goal
         call("submit_command_chain", commands=["Pick up brick B1", "IK investigate", "Drop off at goal object G2"],
@@ -155,7 +156,7 @@ def test_agent_loop_fixes_errors_and_compiles():
     assert [t["skill"] for t in plan.tasks] == ["pick", "inspect_v1", "place"]
     assert plan.selection["pairs"][0]["brick"] == "B1"
     tool_msgs = [m for m in chat.seen[1] if m["role"] == "tool"]
-    assert "already in G1" in tool_msgs[-1]["content"]
+    assert "hidden" in tool_msgs[-1]["content"]
     assert "not a goal" in [m for m in chat.seen[3] if m["role"] == "tool"][-1]["content"]
 
 
@@ -397,5 +398,217 @@ def test_sim_truth_stub_inspection_matches_ground_truth():
         assert ex.pick({"brick": b.id, "brick_source": b.source_id})["ok"]
         report = ex.investigate(b.id, b.source_id, 1)
         assert report["verdict"] == "defect" and report["model"].startswith("sim-truth stub")
+    finally:
+        env.close()
+
+
+# ---- layouts: arrange bricks in a shape (Gemma gives places + brick -> place index) --------------------------------
+
+def _arrange(ids, shape, places, assignments, **kw):
+    from src.orchestrator.layout import plan_layout
+    return plan_layout(ids, shape, places, [{"brick": b, "place": p} for b, p in assignments], **kw)
+
+
+def test_layout_arc_numbering_radius_and_yaw():
+    ids = scene()
+    ids.bricks = [b for b in ids.bricks if b.id != "B5"]
+    layout, errors, warnings = _arrange(ids, "half circle", 3, [("B1", 1), ("B3", 3)], radius_cm=30, start_deg=15, end_deg=-15)
+    assert not errors and layout.shape == "arc"
+    p1, p2, p3 = layout.places
+    assert p1.xyz[1] > 0 > p3.xyz[1] and abs(p2.xyz[1]) < 1e-9           # P1 image left -> P3 image right
+    assert np.allclose([np.hypot(*p.xyz[:2]) for p in layout.places], .30)
+    assert np.isclose(p1.yaw, np.radians(15))                           # 'across' = long side radial
+    assert (p1.brick, p2.brick, p3.brick) == ("B1", None, "B3")
+    assert warnings == ["P2 stay empty"]
+    from src.orchestrator.layout import chain
+    assert chain(layout) == ["Pick up brick B1", "Drop off at place P1", "Pick up brick B3", "Drop off at place P3"]
+
+
+def test_layout_rejects_unsafe_crowded_or_blocked_places():
+    ids = scene()
+    _, err, _ = _arrange(ids, "arc", 2, [("B1", 1)], radius_cm=45)
+    assert any("outside the robot's safe workspace" in e for e in err)
+    _, err, _ = _arrange(ids, "circle", 3, [("B1", 1)], center="G1", radius_cm=4)
+    assert any("lands on G1" in e for e in err)
+    _, err, _ = _arrange(ids, "arc", 8, [("B1", 1)], radius_cm=25, start_deg=10, end_deg=-10)
+    assert any("too close for the gripper" in e for e in err)
+    _, err, _ = _arrange(ids, "arc", 3, [("B1", 4), ("B4", 1), ("B2", 2), ("B2", 3)], radius_cm=30, start_deg=20, end_deg=-20)
+    assert any("not 1..3" in e for e in err) and any("B4 is not pickable" in e for e in err)
+    assert any("B2 is assigned twice" in e for e in err)
+    _, err, _ = _arrange(ids, "grid", 1, [("B1", 1)], center="B5")          # B5 (hidden) stays on the table there
+    assert any("occupied by B5" in e for e in err)
+    _, err, _ = _arrange(ids, "pentagon", 3, [("B1", 1)])
+    assert "shape must be one of" in err[0]
+
+
+def test_layout_orders_moves_so_no_brick_is_dropped_on_another():
+    ids = scene()
+    ids.bricks = [b for b in ids.bricks if b.id != "B5"]
+    # P2 lies where B3 is now: B3 has to leave before B2 can go there.
+    layout, err, warn = _arrange(ids, "grid", 2, [("B2", 2), ("B3", 1)], center="B2", rows=1, spacing_cm=10)
+    assert not err and layout.order == ["B3", "B2"] and "execution order changed" in warn[0]
+    # Each brick's place is under the other one: no order works.
+    _, err, _ = _arrange(ids, "line", 2, [("B2", 2), ("B3", 1)], start="B2", end="B3")
+    assert any("block each other's places" in e for e in err)
+
+
+def test_place_commands_parse_validate_and_compile_with_yaw():
+    assert (parse_line("Drop off at place P3").op, parse_line("place it at slot 2").ref) == ("drop_place", "P2")
+    ids = scene()
+    ids.bricks = [b for b in ids.bricks if b.id != "B5"]
+    errs = validate(parse_chain(["Pick up brick B1", "Drop off at place P1"]), ids)
+    assert "call arrange first" in errs[0]
+    ids.layout, _, _ = _arrange(ids, "arc", 2, [("B1", 1), ("B3", 2)], radius_cm=30, start_deg=15, end_deg=-15)
+    errs = validate(parse_chain(["Pick up brick B1", "Drop off at place P2"]), ids)
+    assert "P2 is planned for B3; B1 goes to P1" in errs[0]
+    tasks = compile_chain(parse_chain(["Pick up brick B1", "Drop off at place P1"]), ids)
+    assert [t.skill for t in tasks] == ["pick", "place_ik"] and tasks[1].goal == "P1" and tasks[1].goal_source is None
+    assert np.isclose(tasks[1].params["yaw_rad"], np.radians(15), atol=1e-3)
+
+
+def test_agent_arrange_sends_preview_and_compiles_the_chain():
+    ids = scene()
+    ids.bricks = [b for b in ids.bricks if b.id != "B5"]
+    chat = ScriptedChat([
+        call("arrange", shape="arc", places=2, assignments=[{"brick": "B1", "place": 5}], radius_cm=30),  # bad index
+        call("arrange", shape="arc", places=2, assignments=[{"brick": "B3", "place": 1}, {"brick": "B1", "place": 2}],
+             radius_cm=30, start_deg=15, end_deg=-15, reasoning="green left, red right"),
+        call("submit_command_chain", commands=["Pick up brick B3", "Drop off at place P1",   # B1 still lies on P1
+                                               "Pick up brick B1", "Drop off at place P2"]),
+        call("submit_command_chain", commands=["Pick up brick B1", "Drop off at place P2",
+                                               "Pick up brick B3", "Drop off at place P1"]),
+    ])
+    plan = Orchestrator(chat, preview=lambda ids: np.zeros((48, 64, 3), np.uint8)).plan("arc by colour", ids)
+    assert plan.status == "ok" and [t["goal"] for t in plan.tasks if t["goal"]] == ["P2", "P1"]
+    assert "P1 is still occupied by B1" in [m for m in chat.seen[3] if m["role"] == "tool"][-1]["content"]
+    assert plan.layout["chain"] == plan.commands
+    assert "not 1..2" in [m for m in chat.seen[1] if m["role"] == "tool"][-1]["content"]
+    last = chat.seen[2][-1]
+    assert last["role"] == "user" and last["content"][1]["type"] == "image_url"   # preview after the tool reply
+
+
+def test_sim_layout_places_bricks_on_an_arc_with_yaw():
+    pytest.importorskip("mujoco")
+    from src.orchestrator.executor import SimIKExecutor
+    from src.orchestrator.overlay import OverheadView
+    from src.sim.env import SO101Env
+
+    env = SO101Env(dr_profile="nominal", held_out=False, wrist_color_mode="rgb")
+    env.cfg["brick"]["kinds"] = {"brick_2x2": 1.0, "brick_2x4": 1.0}
+    env.reset(seed=91005, options={"task": 4, "brick_count": 4})
+    try:
+        view = OverheadView()
+        ids, raw, _ = view.snapshot(env)
+        ids.layout, err, _ = _arrange(ids, "arc", 4, [("B4", 1), ("B2", 3)], radius_cm=21, start_deg=50, end_deg=-50)
+        assert not err, err
+        assert view.annotate_layout(raw, ids).shape == raw.shape
+        ex = SimIKExecutor(env, None)
+        for task in compile_chain(parse_chain(["Pick up brick B4", "Drop off at place P1",
+                                               "Pick up brick B2", "Drop off at place P3"]), ids):
+            t = task.to_json()
+            result = ex.pick(t) if t["skill"] == "pick" else ex.place(t)
+            assert result["ok"], result
+    finally:
+        env.close()
+
+
+def test_fit_layout_searches_size_and_angles_instead_of_gemma():
+    from src.orchestrator.layout import fit_layout
+    ids = scene()
+    ids.bricks = [b for b in ids.bricks if b.id != "B5"]
+    assign = [{"brick": "B1", "place": 1}, {"brick": "B3", "place": 3}]
+    # Requested arc lands on G2 (and the default span runs out of the workspace): the tool finds a nearby fit.
+    layout, err, _, adjusted = fit_layout(ids, "arc", 3, assign, radius_cm=30, start_deg=30, end_deg=-30)
+    assert layout is not None and not err and adjusted
+    assert [p.brick for p in layout.places] == ["B1", None, "B3"]           # Gemma's assignment is kept
+    # Assignment mistakes are never "fixed" by geometry.
+    _, err, _, adjusted = fit_layout(ids, "arc", 3, [{"brick": "B4", "place": 1}], radius_cm=30)
+    assert any("not pickable" in e for e in err) and not adjusted
+    # A request that fits is left alone.
+    _, err, _, adjusted = fit_layout(ids, "arc", 3, assign, radius_cm=30, start_deg=15, end_deg=-15)
+    assert not err and adjusted == {}
+
+
+# ---- layout drop modes: IK (exact spot + rotation) vs VLA (any rotation) -------------------------------------------
+
+def _layout_scene():
+    ids = scene()
+    ids.bricks = [b for b in ids.bricks if b.id != "B5"]
+    ids.layout, err, _ = _arrange(ids, "arc", 2, [("B1", 1), ("B3", 2)], radius_cm=30, start_deg=15, end_deg=-15)
+    assert not err
+    return ids
+
+
+def test_layout_drop_modes_compile_to_vla_pick_plus_ik_drop_or_one_vla_episode():
+    ids = _layout_scene()
+    chain = parse_chain(["Pick up brick B1", "Drop off at place P1"])
+    pick, drop = compile_chain(chain, ids, layout_drop="ik")
+    assert (pick.kind, pick.skill, pick.prompt) == ("vla", "pick", PROMPT_PICK)
+    assert (drop.kind, drop.skill, drop.prompt, drop.params["rotation"]) == ("ik", "place_ik", None, "exact")
+    assert np.isclose(drop.params["yaw_rad"], np.radians(15), atol=1e-3)
+    (fused,) = compile_chain(chain, ids, layout_drop="vla")
+    assert (fused.kind, fused.skill, fused.prompt, fused.params["rotation"]) == ("vla", "pick_place", PROMPT_COMBINED, "any")
+    assert "yaw_rad" not in fused.params and fused.goal == "P1"
+    # goal-object drops are not affected by the layout mode
+    (goal_task,) = compile_chain(parse_chain(["Pick up brick B1", "Drop off at goal object G2"]), ids, layout_drop="ik")
+    assert goal_task.skill == "pick_place"
+
+
+def test_executor_dispatch_per_layout_mode():
+    from src.orchestrator.executor import ScriptedExecutor
+
+    class FusedExecutor(ScriptedExecutor):
+        def pick_place(self, task):
+            self.calls.append(("pick_place", task["brick"], task["goal"]))
+            return {"ok": True, "detail": "one VLA episode"}
+
+    for mode, executor, expected in (("ik", ScriptedExecutor(), [("pick", "B1"), ("place", "B1", "P1")]),
+                                     ("vla", FusedExecutor(), [("pick_place", "B1", "P1")])):
+        ids = _layout_scene()
+        chat = ScriptedChat([call("submit_command_chain", commands=["Pick up brick B1", "Drop off at place P1"])])
+        plan = Orchestrator(chat, layout_drop=mode).run("arc", ids, executor=executor)
+        assert plan.status == "done", plan.executed
+        assert executor.calls == expected
+
+
+def test_sim_vla_skills_condition_on_brick_and_place():
+    """Plumbing only (no trained policy here): a fake policy that holds still. The VLA episode must see the
+    trained prompt, the crosshair on the brick and the blue circle on the layout place, then time out cleanly."""
+    pytest.importorskip("mujoco")
+    from src.common import PROMPT_COMBINED as COMBINED
+    from src.orchestrator.executor import SimIKExecutor
+    from src.orchestrator.overlay import OverheadView
+    from src.sim.env import SO101Env
+
+    env = SO101Env(dr_profile="nominal", held_out=False, wrist_color_mode="rgb")
+    env.cfg["brick"]["kinds"] = {"brick_2x2": 1.0, "brick_2x4": 1.0}
+    env.reset(seed=91005, options={"task": 4, "brick_count": 4})
+
+    class StillPolicy:
+        last_uncertainty = 0.0
+
+        def __init__(self):
+            self.prompts = []
+
+        def reset(self):
+            pass
+
+        def chunk(self, obs, prompt, **kw):
+            self.prompts.append(prompt)
+            return np.tile(env.q, (10, 1)).astype(np.float32)
+
+    try:
+        ids, _, _ = OverheadView().snapshot(env)
+        ids.layout, err, _ = _arrange(ids, "arc", 4, [("B4", 1)], radius_cm=21, start_deg=50, end_deg=-50)
+        assert not err
+        (task,) = compile_chain(parse_chain(["Pick up brick B4", "Drop off at place P1"]), ids, layout_drop="vla")
+        policy = StillPolicy()
+        ex = SimIKExecutor(env, None, runner=policy, pick_limit=20, place_limit=20)
+        result = ex.pick_place(task.to_json())
+        assert not result["ok"] and "did not finish" in result["detail"]
+        cond = ex.sim.conditioning
+        assert policy.prompts and set(policy.prompts) == {COMBINED}
+        assert ex.sim.physical_id(cond.target) == "brick_" + ids.get("B4").source_id.split("_")[-1]
+        assert np.allclose(cond.bin_node["pos_3d"][:2], ids.layout.get("P1").xyz[:2], atol=1e-3)
     finally:
         env.close()
