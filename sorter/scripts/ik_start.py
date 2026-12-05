@@ -248,8 +248,106 @@ def plan_start(ik, brick, sim, seed_ticks, offset=(0., 0.), shift=(0., 0.), bric
             break
     high[4] = start[4]
     start[5] = high[5] = seed_ticks[5]
+    _, R = ik.pose(start)
     return dict(target=target, start=start, high=high, err_mm=info['err_mm'], tilt_deg=info['tilt_deg'],
-                high_err_mm=info_high['err_mm'], high_cm=up * 100)
+                high_err_mm=info_high['err_mm'], high_cm=up * 100, jaw=R[:, 2].copy())
+
+
+# Hand camera: where the brick's blob centre is at the recorded grasp starts (median u, v in the 640x480 picture;
+# ik_teacher_calib.json 'hand_ref', per brick where known)
+HAND_REF_ALL = (355.1, 265.0)
+BRICK_HUES = {'red': ([(0, 7), (172, 179)], 110, 60), 'orange': ([(8, 21)], 130, 90),  # the IK teacher's masks
+              'green': ([(42, 88)], 90, 40), 'blue': ([(99, 126)], 130, 50)}
+
+
+def hand_ref(name, calib=None):
+    try:
+        ref = json.loads(Path(calib or FITTED / 'ik_teacher_calib.json').read_text())['hand_ref']
+        return tuple(ref['per_brick'].get(name, ref['all'])[:2])
+    except (OSError, KeyError, ValueError):
+        return HAND_REF_ALL
+
+
+def hand_brick(hand_rgb, colour, min_area=1500, max_area=60000):
+    """Centre (u, v) of the brick of this colour in the hand picture: its largest blob of brick size (a plate in view
+    is far bigger). None if there is none."""
+    hsv = cv2.cvtColor(hand_rgb, cv2.COLOR_RGB2HSV)
+    ranges, smin, vmin = BRICK_HUES.get(colour, ([(0, 179)], 110, 60))
+    h = hsv[..., 0]
+    mask = np.zeros(h.shape, bool)
+    for lo, hi in ranges:
+        mask |= (h >= lo) & (h <= hi)
+    mask = (mask & (hsv[..., 1] >= smin) & (hsv[..., 2] >= vmin)).astype(np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    cs = [c for c in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+          if min_area <= cv2.contourArea(c) <= max_area]
+    if not cs:
+        return None
+    m = cv2.moments(max(cs, key=cv2.contourArea))
+    return np.array([m['m10'] / m['m00'], m['m01'] / m['m00']])
+
+
+def centre_on_brick(arm, ik, plan, colour, ref_uv, grab_hand, step=0.008, tol_px=12.0, max_shift=0.03, rounds=3,
+                    say=print):
+    """Move the start over the table until the brick sits in the hand picture where it sat at the recorded grasp
+    starts, whatever the camera map got wrong. Two probe moves of `step` (x, then y) give the picture's response
+    (pixels per metre, it turns with the wrist), then up to `rounds` corrections, each at most 2 cm, all together at
+    most `max_shift`. Height and jaw direction stay. Returns what it did (shift in m, pixel error before and after)."""
+    target, jaw, ticks = plan['target'].copy(), plan['jaw'], plan['start'].copy()
+    out = dict(shift=[0.0, 0.0], err_px_before=None, err_px_after=None, rounds=0, note='')
+
+    def go(xyz):
+        nonlocal ticks
+        q, _ = ik.solve(xyz, jaw, ticks)
+        q[5] = ticks[5]
+        arm.move(q, 0.6)
+        arm.hold_at(q)
+        ticks = q
+        return hand_brick(grab_hand(), colour)
+
+    p0 = hand_brick(grab_hand(), colour)
+    if p0 is None:
+        out['note'] = 'no brick in the hand picture: not centred'
+        return out
+    ref = np.asarray(ref_uv, float)
+    out['err_px_before'] = float(np.linalg.norm(ref - p0))
+    if out['err_px_before'] < tol_px:
+        out['err_px_after'], out['note'] = out['err_px_before'], 'already centred'
+        return out
+    px = go(target + [step, 0, 0])
+    py = go(target + [step, step, 0]) if px is not None else None
+    if px is None or py is None:
+        go(target)
+        out['note'] = 'brick lost during the probe moves: back at the start, not centred'
+        return out
+    Jm = np.column_stack([(px - p0) / step, (py - px) / step])  # pixels per metre of x and y
+    if abs(np.linalg.det(Jm)) < 1e3:
+        go(target)
+        out['note'] = 'probe moves did not move the brick in the picture: not centred'
+        return out
+    cur, p = target + [step, step, 0], py
+    for r in range(rounds):
+        e = ref - p
+        if np.linalg.norm(e) < tol_px:
+            break
+        d = np.linalg.solve(Jm, e)
+        d *= min(1.0, 0.02 / max(np.linalg.norm(d), 1e-9))
+        new = cur + [d[0], d[1], 0]
+        off = new[:2] - target[:2]
+        if np.linalg.norm(off) > max_shift:
+            new[:2] = target[:2] + off * max_shift / np.linalg.norm(off)
+        p_new = go(new)
+        out['rounds'], cur = r + 1, new
+        if p_new is None:
+            out['note'] = 'brick lost while centring'
+            break
+        p = p_new
+        say(f'    centring round {r + 1}: {np.linalg.norm(ref - p):.0f} px off')
+    out['shift'] = (cur[:2] - target[:2]).round(4).tolist()
+    out['err_px_after'] = float(np.linalg.norm(ref - p))
+    out['ticks'] = ticks
+    out['J'] = Jm.round(0).tolist()
+    return out
 
 
 def path_low_point(ik, a_ticks, b_ticks, xy, radius=0.04, n=40):

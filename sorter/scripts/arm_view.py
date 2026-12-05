@@ -93,7 +93,7 @@ class ViewServer:
             s = dict(self.scene)
         if which == 'top':
             return draw_top(s) if s.get('top') is not None else None
-        return draw_hand(s['hand']) if s.get('hand') is not None else None
+        return draw_hand(s['hand'], s.get('hand_ref')) if s.get('hand') is not None else None
 
     def close(self):
         self.httpd.shutdown()
@@ -156,10 +156,11 @@ def hand_blob(rgb):
     return (m['m10'] / m['m00'], m['m01'] / m['m00']), c
 
 
-def draw_hand(rgb):
+def draw_hand(rgb, ref=None):
+    """ref: the brick centre (u, v) at the recorded grasp starts (ik_start.hand_ref); else the rough HAND_START."""
     img = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     h, w = img.shape[:2]
-    tx, ty = int(HAND_START[0] * w), int(HAND_START[1] * h)
+    tx, ty = (int(ref[0]), int(ref[1])) if ref is not None else (int(HAND_START[0] * w), int(HAND_START[1] * h))
     cv2.drawMarker(img, (tx, ty), (255, 255, 255), cv2.MARKER_CROSS, 30, 2)
     found = hand_blob(rgb)
     if found:

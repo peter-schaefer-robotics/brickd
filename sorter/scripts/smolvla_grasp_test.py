@@ -67,6 +67,11 @@ SIM_PROMPT = 'grasp the brick below the gripper'
 START_REAL = 'recorded starts: 3-5.5 cm, typically 4.3'
 START_SIM = 'simulation starts 5.5 cm over the brick top: about 7.5 cm for a Duplo brick'
 GRIP_START = 28.0  # gripper opening at the start (m100): the recorded grasps start at 26 (median), the leader's open ~32
+# Survey pose (m100: pan, lift, elbow, wrist flex, roll): turned away from the top camera (to the robot's right) and
+# high, gripper at about (7, -18, 37) cm: seen from the camera, no part of the arm lies over the table x 12-40 cm,
+# y -15..15 cm (the rest pose's gripper lies there at 2.9 cm and hides bricks behind it). Reached through the
+# loading pose; the way between the two stays 12.9 cm above the table or higher.
+SURVEY = np.array([60.0, -60.0, 40.0, 0.0, -2.1])
 # where the recorded grasps were (gripper frame when the leader closed, middle half): x 24.8-31.7 cm out from the base's
 # turning axis, y -4.5..3.1 cm; nearer the base the arm's pose is outside what the policy saw (trials at x 16-20 failed)
 TRAIN_AREA = 'x 23-33 cm from the base\'s turning axis, at most 6 cm to the side'
@@ -286,6 +291,10 @@ def main():
                    help='top camera -> table: fitted = to the 78 recorded grasps (ik_teacher, 6 mm; default), refit = the '
                         '09:46 homography in today\'s joint readings, old = the 09:46 homography as it is (53 mm off)')
     p.add_argument('--view-port', type=int, default=8790, help='web view port on the laptop (0 = none)')
+    p.add_argument('--no-survey', action='store_true',
+                   help='look for the brick from the rest pose (its lying gripper hides some table) instead of the survey pose')
+    p.add_argument('--no-centre', action='store_true',
+                   help='hand the start over as the camera map puts it, without centring the brick on the hand picture')
     p.add_argument('--xml', type=Path, default=Path.home() / 'so101-lab/assets/so101/menagerie/so101.xml')
     p.add_argument('--log', type=Path, default=Path.home() / f'so101-data/grasp_tests/{datetime.now():%Y-%m-%d}.csv')
     a = p.parse_args()
@@ -348,6 +357,9 @@ def main():
     a.log.parent.mkdir(parents=True, exist_ok=True)
     new = not a.log.exists()
     trial, placed = 0, False
+    survey = not a.teleop and not a.no_survey  # look for the brick from the survey pose, not from rest
+    centre = not a.teleop and not a.no_centre and not pol.sim  # centre the start on the hand picture
+    at_survey = False
     now = arm.kin.ticks_to_m100(arm.present())
     if np.abs(now[:5] - ss.REST[:5]).max() > 15:
         sys.exit(f'Start from the rest pose (now {np.round(now, 1)}): park the arm first, e.g. with station_shots.py q.')
@@ -359,7 +371,11 @@ def main():
     try:
         while True:
             trial += 1
-            arm.torque_on()  # holds the rest pose
+            arm.torque_on()  # holds where it is (rest, or the survey pose between trials)
+            if survey and not at_survey:  # out of the rest pose through the loading pose, then turned away and high
+                arm.move(arm.ticks(ss.LOAD, GRIP_START), 3.0)
+                arm.move(arm.ticks(SURVEY, GRIP_START), 2.5)
+                at_survey = True
             stamp = f'{datetime.now():%H%M%S}'
             tdir = a.log.parent / a.log.stem / f'{stamp}_t{trial}'  # this trial's pictures and logs
             tdir.mkdir(parents=True, exist_ok=True)
@@ -377,11 +393,11 @@ def main():
                 teleop_until_enter(arm, leader, a.hz, a.teleop_step_deg, hint)  # the follower now holds this pose
             else:
                 if not placed:
-                    if input(f'\n[trial {trial}] Lay ONE brick 20-35 cm in front of the base (nothing else there), '
-                             'hands out of the picture, then Enter (q = quit): ').strip() == 'q':
+                    if input(f'\n[trial {trial}] Lay ONE brick in front of the base ({TRAIN_AREA}; nothing else '
+                             'colourful there), hands out of the picture, then Enter (q = quit): ').strip() == 'q':
                         break
                 placed = False
-                top, _ = cams.grab()  # the arm is parked: it hides nothing
+                top, _ = cams.grab()  # the arm is up and turned away (or parked): it hides nothing
                 try:
                     bricks, td, _ = iks.find_bricks(top, view, a.brick_height_mm / 1000)
                 except RuntimeError as ex:  # the fitted map's drift check: the camera moved too far
@@ -438,26 +454,41 @@ def main():
                 if input('  Enter = move above it, s = skip (Ctrl+C stops the arm): ').strip() == 's':
                     trial -= 1
                     continue
-                arm.move(arm.ticks(ss.LOAD, GRIP_START), 3.0)  # up in front first, as when parking
+                arm.move(arm.ticks(ss.LOAD, GRIP_START), 3.0 if not at_survey else 2.5)  # up in front first
+                at_survey = False
                 arm.move(plan['high'], 2.0)
                 arm.move(plan['start'], 1.5)
                 arm.hold_at(plan['start'])  # take out the sag
+                ref = iks.hand_ref(f"{b['colour']} {b['shape']}")
+                cen = None
+                if centre:
+                    if vs:
+                        vs.update(hand=cams.grab()[1], hand_ref=ref, lines=[f'trial {trial}: centring on the hand picture'])
+                    cen = iks.centre_on_brick(arm, solver, plan, b['colour'], ref, lambda: cams.grab()[1],
+                                              say=lambda s: print(s, flush=True))
+                    fmt_px = lambda v: '-' if v is None else f'{v:.0f}'
+                    print(f"  centring: {cen['note'] or 'done'}; brick {fmt_px(cen['err_px_before'])} -> "
+                          f"{fmt_px(cen['err_px_after'])} px from the training start; moved "
+                          f"{np.round(np.array(cen['shift']) * 100, 1)} cm", flush=True)
                 at = arm.kin.fk_xyz(arm.present()) * 100
                 print(f'  at the start: gripper frame {np.round(at, 1)} cm (target {np.round(plan["target"] * 100, 1)})', flush=True)
                 if vs:
                     top_now, hand_now = cams.grab()
-                    blob = av.hand_blob(hand_now)
-                    h_, w_ = hand_now.shape[:2]
-                    off = (f'{blob[0][0] - av.HAND_START[0] * w_:+.0f} px right, {blob[0][1] - av.HAND_START[1] * h_:+.0f} px down'
-                           if blob else 'no brick in the hand picture')
-                    vs.update(top=top_now, hand=hand_now, gripper=at / 100, lines=[f'trial {trial}: at the start pose'])
+                    p = iks.hand_brick(hand_now, b['colour'])
+                    off = (f'{p[0] - ref[0]:+.0f} px right, {p[1] - ref[1]:+.0f} px down' if p is not None
+                           else 'no brick in the hand picture')
+                    vs.update(top=top_now, hand=hand_now, hand_ref=ref, gripper=at / 100,
+                              lines=[f'trial {trial}: at the start pose'])
                     vs.note(phase='at the start pose', **{'gripper (FK)': f'{np.round(at, 1)} cm',
-                                                          'hand: brick vs training start': off})
+                                                          'hand: brick vs training start': off,
+                                                          'centring': (cen['note'] or f"moved {np.round(np.array(cen['shift']) * 100, 1)} cm")
+                                                          if cen else 'off'})
                 (tdir / 'start.json').write_text(json.dumps({
                     'brick': {k: (np.round(v, 4).tolist() if isinstance(v, np.ndarray) else v) for k, v in b.items() if k != 'box'},
                     'target_cm': np.round(plan['target'] * 100, 2).tolist(), 'reached_cm': np.round(at, 2).tolist(),
                     'ik_error_mm': round(plan['err_mm'], 1), 'offset_cm': np.round(offset * 100, 2).tolist(),
-                    'shift_cm': list(a.shift_cm), 'prompt': prompt}, indent=1))
+                    'shift_cm': list(a.shift_cm), 'prompt': prompt, 'map': a.map, 'survey': survey,
+                    'centring': {k: v for k, v in cen.items() if k != 'ticks'} if cen else None}, indent=1))
             top, hand = cams.grab()
             state = arm.kin.ticks_to_m100(arm.present())
             if not a.go:
@@ -477,9 +508,14 @@ def main():
                         f'lowest {min(p[2] for p in path) * 100:.1f} cm, closes at step {close}' if close is not None
                         else f'lowest {min(p[2] for p in path) * 100:.1f} cm, no close within 50 steps')})
                 again = input('Enter = park and try again, q = park and quit: ').strip() != 'q'
-                arm.park_and_release()  # slowly back to rest, torque off there
                 if not again:
                     break
+                if survey:  # back up to the survey pose for the next brick
+                    arm.move(arm.ticks(ss.LOAD, GRIP_START), 2.0)
+                    arm.move(arm.ticks(SURVEY, GRIP_START), 2.5)
+                    at_survey = True
+                else:
+                    arm.park_and_release()  # slowly back to rest, torque off there
                 continue
             cv2.imwrite(str(a.log.parent / f'{stamp}_t{trial}_top.jpg'), cv2.cvtColor(top, cv2.COLOR_RGB2BGR))
             steps = open(tdir / 'steps.csv', 'w', newline='')  # per step: what the policy asked, what was sent, where the arm was
@@ -543,9 +579,14 @@ def main():
             arm.move(arm.ticks(ss.LOAD, arm.kin.ticks_to_m100(arm.cmd)[5]), 3.0)
             input('  At the loading pose. Hold the brick, Enter opens the gripper: ')
             arm.move(arm.ticks(ss.LOAD, ss.GRIP_OPEN), 1.0)
-            arm.park_and_release()  # rest pose, torque off: ready to be guided again
-            ask = ('  Parked. Lay the next brick (only that one), hands out of the picture, then Enter; q = quit: '
-                   if not a.teleop else '  Parked. Enter = next trial, q = quit: ')
+            if survey:  # up and away again: the next brick can be laid and seen
+                arm.move(arm.ticks(SURVEY, GRIP_START), 2.5)
+                at_survey = True
+                ask = '  At the survey pose. Lay the next brick (only that one), hands out of the picture, then Enter; q = quit: '
+            else:
+                arm.park_and_release()  # rest pose, torque off: ready to be guided again
+                ask = ('  Parked. Lay the next brick (only that one), hands out of the picture, then Enter; q = quit: '
+                       if not a.teleop else '  Parked. Enter = next trial, q = quit: ')
             if input(ask).strip() == 'q':
                 break
             placed = not a.teleop
