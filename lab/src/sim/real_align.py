@@ -131,6 +131,15 @@ def build_aligned_cfg(
         fovy_jit = 3.0       # +-3 deg FOV
         cfg["cameras"]["jitter_m"] = 0.012
         cfg["cameras"]["top_tilt_deg"] = 5.0
+    elif cam_mode == "low":
+        # owner 2026-12-05: "decrease the random offsets massively" for the next run (precision over robustness).
+        # ~4x smaller camera DR than "wide", plus smaller servo offsets / start jitter below (teacher side:
+        # LOW_OFFSET_TEACHER in scripts/gen_real_aligned.py).
+        pos_jit = 0.008      # +-0.8 cm (wide: 3.5 cm)
+        tgt_jit = 0.006      # +-0.6 cm look-at (wide: 2.5 cm)
+        fovy_jit = 1.0       # +-1 deg FOV (wide: 3)
+        cfg["cameras"]["jitter_m"] = 0.004
+        cfg["cameras"]["top_tilt_deg"] = 1.5
     elif cam_mode == "tight":
         pos_jit = 0.004
         tgt_jit = 0.004
@@ -162,12 +171,13 @@ def build_aligned_cfg(
     # Match measured real follower servo dynamics (from 68-ep Build dataset):
     # real lag minimizes tracking error at 3-4 frames (100-133 ms); static err ~0.4-1.4 deg (p90 ~1-4 deg).
     cfg["robot"]["latency_frames"] = [2, 4]
-    cfg["robot"]["backlash_deg"] = [0.4, 2.0]
-    cfg["robot"]["zero_offset_deg"] = 1.8
+    cfg["robot"]["backlash_deg"] = [0.4, 2.0] if cam_mode != "low" else [0.2, 0.8]
+    cfg["robot"]["zero_offset_deg"] = 1.8 if cam_mode != "low" else 0.5
 
     # Start pose: 80% near real Build-env home pose, 20% parked home pose
     if rng.random() < real_start_prob:
-        home = REAL_HOME_RAD + rng.uniform(-0.10, 0.10, 6)
+        hj = 0.04 if cam_mode == "low" else 0.10
+        home = REAL_HOME_RAD + rng.uniform(-hj, hj, 6)
         home[5] = float(rng.uniform(0.0, 0.15))  # mostly closed like real start
         cfg["robot"]["home"] = home.tolist()
 
@@ -204,6 +214,67 @@ def project_world_to_pixel(xyz, K: np.ndarray, T_cam_in_world: np.ndarray) -> tu
         return None
     uvw = K @ p_cam
     return int(round(uvw[0] / uvw[2])), int(round(uvw[1] / uvw[2]))
+
+
+TOP_HOMOGRAPHY_PATH = ROOT / "configs" / "calibration" / "top_homography_2026-12-05.json"
+
+
+def calibrated_top_warp(rgb: np.ndarray, path: Path = TOP_HOMOGRAPHY_PATH) -> np.ndarray:
+    """Raw 640x480 real Top frame -> canonical 480x480 top-down view with the measured homography (FK touch points,
+    RMS 4.6 mm, same grid as world_to_topdown_pixel). The nominal camera model is ~8 cm off on the real rig."""
+    h = json.loads(Path(path).read_text())
+    n = int(h.get("topdown_size", TOPDOWN_SIZE))
+    return cv2.warpPerspective(rgb, np.asarray(h["H_raw_to_topdown"], dtype=np.float64), (n, n))
+
+
+BUILD68_CORRECTION_PATH = ROOT / "configs" / "calibration" / "real_build68_top_correction.json"
+
+
+def build68_top_warp(rgb: np.ndarray) -> np.ndarray:
+    """Top-down warp for the real Build-env recordings (IntelHack/so101-real-build-68, 2026-12-05 02:00-04:00 CET).
+
+    The top camera sat ~6 cm off its 09:46 calibrated pose while these were recorded (FK grasp points vs. the detected
+    picked brick: constant shift, 11 mm median residual). The fitted affine correction is folded into the homography
+    so the corrected view is sampled straight from the raw frame (no black borders)."""
+    corr = json.loads(BUILD68_CORRECTION_PATH.read_text())
+    h = json.loads(TOP_HOMOGRAPHY_PATH.read_text())
+    A = np.vstack([np.asarray(corr["affine_2x3"], dtype=np.float64), [0.0, 0.0, 1.0]])
+    n = int(h.get("topdown_size", TOPDOWN_SIZE))
+    return cv2.warpPerspective(rgb, A @ np.asarray(h["H_raw_to_topdown"], dtype=np.float64), (n, n))
+
+
+def build68_markers() -> dict[int, tuple[tuple[int, int], tuple[int, int]]]:
+    """Per-episode (source, goal) top-down pixels for the Build-env 'Pick, Place' episodes, in build68_top_warp
+    coordinates: source = detected picked brick (first vs last frame), goal = detected landing spot, else the FK
+    grasp/release point (consistent after the correction)."""
+    corr = json.loads(BUILD68_CORRECTION_PATH.read_text())
+    return {int(k): (tuple(v["src"]), tuple(v["dst"])) for k, v in corr["markers"].items()}
+
+
+def grasp_release_from_gripper(g) -> tuple[int, int] | None:
+    """Grasp/release frame indices of a real SO-101 episode from the follower gripper (RANGE_M100_100, 0..100).
+
+    The gripper on this rig only opens to ~23-50, closes onto the brick and stays blocked flat (~10-20), then opens a
+    little / closes fully to release. A fixed threshold (the old '>25 then <=25') misses most episodes, so this finds
+    the longest flat, above-fully-closed run after the first opening: grasp = its start, release = its end."""
+    g = np.convolve(np.asarray(g, dtype=np.float64), np.ones(5) / 5, mode="same")
+    lo, hi = np.percentile(g, 5), g.max()
+    opened = np.where(g > lo + 0.5 * (hi - lo))[0]
+    if not len(opened):
+        return None
+    w = 9
+    ptp = np.array([np.ptp(g[max(0, i - w // 2): i + w // 2 + 1]) for i in range(len(g))])
+    held = (g > lo + 4) & (ptp < 2.5) & (np.arange(len(g)) > opened[0]) & (g < hi - 3)
+    best, cur, start = (0, 0, 0), 0, 0
+    for i, h in enumerate(held):
+        if h:
+            start = i if cur == 0 else start
+            cur += 1
+            if cur > best[0]:
+                best = (cur, start, i)
+        else:
+            cur = 0
+    return (best[1], best[2]) if best[0] >= 12 else None
 
 
 def nominal_top_calibration(h: int = 480, w: int = 640, fovy: float = 43.4) -> tuple[np.ndarray, np.ndarray]:

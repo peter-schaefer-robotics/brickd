@@ -1,0 +1,21 @@
+Operator instruction: Inspect both red bricks: good ones on the good plate, defective ones on the reject plate.
+
+Scene:
+BRICKS (pick targets):
+  B1: blue double brick (two clicked together), in Q31, already in G1
+  B2: red 2x4 brick, in Q21, pickable
+  B3: red 2x4 brick, in Q21, pickable
+  B4: green 2x2 brick, in Q22, pickable
+  B5: green 2x2 brick, in Q22, pickable
+GOAL OBJECTS (drop-off targets):
+  G1: gray plate, in Q31, controller role 'reject'
+  G2: gray plate, in Q12, controller role 'good'
+QUADRANTS: grid of 3 columns x 2 rows, IDs Q<col><row>, col 1 = image left, row 1 = image top (far from the robot).
+  Q11 (top-left): contains nothing
+  Q21 (top): contains B2, B3
+  Q31 (top-right): contains B1, G1, centre lies on G1
+  Q12 (bottom-left): contains G2, centre lies on G2
+  Q22 (bottom): contains B4, B5
+  Q32 (bottom-right): contains nothing
+
+Investigate routines: v1: IK move to the inspect camera, roll the wrist +/-1.1 rad to show both long sides, 3 frames per pose, return to the inspection pose.; v2: Extended inspection: new angles on top of v1 (wrist rolls +/-0.6 and +/-1.5 rad, wrist pitch +/-0.35 rad toward the top/bottom faces); slower, more views.

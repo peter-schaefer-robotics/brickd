@@ -68,6 +68,10 @@ def _shapes() -> dict:
               profile=((-L4 / 2, 0), (L4 / 2, 0), *_curve(PITCH, L4 / 2, BRICK_H, 0.004),
                        *reversed([(-x, z) for x, z in _curve(PITCH, L4 / 2, BRICK_H, 0.004)]), (-L4 / 2, 0)),
               grasp_dz=0.002),
+        # Owner 2026-12-05: the blue 2x1 on the real table, for the twin-render.
+        # Same definition as so101-twin twin/objects.py (one stud long in x, two wide in y; mass estimated from the
+        # 2x2) so tracked twin poses map 1:1. NOT in any training data: sim_env.yaml brick.kinds does not list it.
+        Shape('brick_1x2', '', PITCH, BRICK_H, 0.0035, _grid(1)),
     ]
     return {s.name: s for s in shapes}
 

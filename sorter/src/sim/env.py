@@ -43,6 +43,9 @@ class SO101Env(gym.Env):
         servo=os.environ.get('SO101_SERVO_DR')   # v2: servo error size; default = full_dr config (+-1.5 deg)
         if servo=='calibrated': self.cfg['robot'].update(zero_offset_deg=.4,backlash_deg=[.15,.4]); self.cfg['randomization']['telemetry_drift']=.003
         elif servo=='uncal1': self.cfg['robot'].update(zero_offset_deg=1.,backlash_deg=[.3,.8]); self.cfg['randomization']['telemetry_drift']=.006
+        # 'real' (2026-12-05): per-joint command-vs-reached error left on the real follower after a pose-dependent sag model
+        # (68 Build episodes, static frames: residual std 0.40/0.66/0.53/0.57 deg pan/lift/elbow/wrist_flex -> uniform +-sqrt(3)*std).
+        elif servo=='real': self.cfg['robot'].update(zero_offset_deg=[.7,1.15,.9,1.,.8,1.],backlash_deg=[[.1,.4]]*6)
         self.cameras=tuple(cameras); self.assets=Path(assets or ROOT/'assets/so101/menagerie/so101.xml'); self.profile=dr_profile; self.telemetry_mode=telemetry_mode; self.wrist_color_mode=wrist_color_mode; self.held_out=held_out; self.render_enabled=render
         if not self.assets.is_file(): raise FileNotFoundError(f'{self.assets}; run python assets/so101/fetch.py')
         self.renderer=None; self.model=None; self.model_key=None; self.fps=self.cfg['fps']; self.h=self.cfg['height']; self.w=self.cfg['width']; self.task=0
@@ -61,7 +64,7 @@ class SO101Env(gym.Env):
         self.data=mj.MjData(self.model); self.gravity_data=mj.MjData(self.model)
         m=self.model; self.jaw_bodies=jaw_body_map(m); self.jids=np.array([m.joint(n).id for n in JOINTS]); self.qidx=m.jnt_qposadr[self.jids]; self.vidx=m.jnt_dofadr[self.jids]; self.aidx=np.array([m.actuator(n).id for n in JOINTS]); self.limits=m.actuator_ctrlrange[self.aidx].copy(); self.site=m.site('gripperframe').id
         self.data.qpos[self.qidx]=np.clip(self.cfg['robot']['home'],*self.limits.T); self.target=self.q.copy(); self.applied=self.q.copy(); self.data.ctrl[self.aidx]=self.applied
-        r=self.rnd.r; rob=self.cfg['robot']; dr=self.cfg['randomization']; randomized=self.profile=='full_dr'; self.deadzone=np.deg2rad(r.uniform(*rob['backlash_deg'],6)) if randomized else np.zeros(6); self.offset=np.deg2rad(r.uniform(-rob['zero_offset_deg'],rob['zero_offset_deg'],6)) if randomized else np.zeros(6); delay=int(r.integers(rob['latency_frames'][0],rob['latency_frames'][1]+1)) if randomized else 0; self.commands=deque([self.target.copy()]*(delay+1),maxlen=delay+1)
+        r=self.rnd.r; rob=self.cfg['robot']; dr=self.cfg['randomization']; randomized=self.profile=='full_dr'; zero=np.asarray(rob['zero_offset_deg'],float); self.deadzone=np.deg2rad(r.uniform(*np.asarray(rob['backlash_deg'],float).T,6)) if randomized else np.zeros(6); self.offset=np.deg2rad(r.uniform(-zero,zero,6)) if randomized else np.zeros(6);  delay=int(r.integers(rob['latency_frames'][0],rob['latency_frames'][1]+1)) if randomized else 0; self.commands=deque([self.target.copy()]*(delay+1),maxlen=delay+1)
         self.telemetry=Telemetry(delay=dr['telemetry_delay'] if randomized else 0,noise=dr['telemetry_noise'] if randomized else 0,drift=dr['telemetry_drift'] if randomized else 0,rng=r)
         mj.mj_forward(m,self.data)
         for _ in range(round(.35/m.opt.timestep)): mj.mj_step(m,self.data)
