@@ -66,6 +66,9 @@ SIM_PROMPT = 'grasp the brick below the gripper'
 START_REAL = 'recorded starts: 3-5.5 cm, typically 4.3'
 START_SIM = 'simulation starts 5.5 cm over the brick top: about 7.5 cm for a Duplo brick'
 GRIP_START = 28.0  # gripper opening at the start (m100): the recorded grasps start at 26 (median), the leader's open ~32
+# where the recorded grasps were (gripper frame when the leader closed, middle half): x 24.8-31.7 cm out from the base's
+# turning axis, y -4.5..3.1 cm; nearer the base the arm's pose is outside what the policy saw (trials at x 16-20 failed)
+TRAIN_AREA = 'x 23-33 cm from the base\'s turning axis, at most 6 cm to the side'
 SIM_GRIP = (-0.17, 1.745)  # the simulator's gripper joint range (rad), laid linearly onto the real 0..100:
 #                            the operators' open 32-35 -> 0.45-0.50 rad (the sim's grasp opening 0.45), closed 0-2 -> -0.13
 
@@ -88,6 +91,12 @@ def sim_to_m100(r, cal):
         out[i] = ((r[i] * 4096 / (2 * np.pi) + (lo + hi) / 2) - lo) / (hi - lo) * 200 - 100
     out[5] = (r[5] - SIM_GRIP[0]) / (SIM_GRIP[1] - SIM_GRIP[0]) * 100
     return out
+
+
+def hw_of(shape):
+    """(height, width) of an image feature stored as (C, H, W) or (H, W, C)."""
+    shape = tuple(int(s) for s in shape)
+    return shape[:2] if shape[-1] in (1, 3, 4) and shape[0] not in (1, 3, 4) else shape[1:3]
 
 
 def checkpoint_path(name):
@@ -127,8 +136,11 @@ class Policy:
         if not hand:
             raise SystemExit(f'no hand camera input in {keys}')
         self.keys = [top[0] if top else None, hand[0]]
+        # picture size per camera: the simulation runs store (C, H, W), the real ones (H, W, C) as in the dataset's
+        # info (reading those as C, H, W squeezed every picture to 3 px wide: the policy saw nothing in the first tests)
+        self.hw = {k: hw_of(self.cfg.image_features[k].shape) for k in keys}
         # trained in the simulator: hand camera only, 256x192, joints in radians
-        self.sim = not top and tuple(self.cfg.image_features[hand[0]].shape[1:]) == (192, 256)
+        self.sim = not top and self.hw[hand[0]] == (192, 256)
         self.cal = cal
 
     def chunk(self, top, hand, state, prompt):
@@ -137,7 +149,7 @@ class Policy:
             state = m100_to_sim(state, self.cal)
         batch = {'observation.state': torch.as_tensor(state, dtype=torch.float32), 'task': prompt}
         for k, im in imgs.items():
-            h, w = self.cfg.image_features[k].shape[1:]
+            h, w = self.hw[k]
             if im.shape[:2] != (h, w):
                 im = cv2.resize(im, (w, h), interpolation=cv2.INTER_AREA)
             batch[k] = torch.as_tensor(np.ascontiguousarray(im)).permute(2, 0, 1).float() / 255.0
@@ -363,7 +375,13 @@ def main():
                       f'{plan["err_mm"]:.1f} mm, tool {plan["tilt_deg"]:.0f} deg off vertical; prompt "{prompt}"', flush=True)
                 if plan['err_mm'] > 10:
                     print('  the start is out of the arm\'s reach with the tool down: lay the brick nearer the middle '
-                          '(20-35 cm out, at most 10 cm to the side).')
+                          f'({TRAIN_AREA}).')
+                    trial -= 1
+                    continue
+                x, y = b['xy']
+                if not (0.23 <= x <= 0.33 and abs(y) <= 0.06) and input(
+                        f'  outside where the recorded grasps were ({TRAIN_AREA}; here x {x * 100:.0f}, y {y * 100:.0f} cm): '
+                        'Enter = lay it again, a = go anyway: ').strip() != 'a':
                     trial -= 1
                     continue
                 if input('  Enter = move above it, s = skip (Ctrl+C stops the arm): ').strip() == 's':
