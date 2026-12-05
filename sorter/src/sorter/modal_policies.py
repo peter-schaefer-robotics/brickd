@@ -162,6 +162,18 @@ def train_dataset(run: str, root: str, policy: str = 'smolvla', steps: int = 0, 
     A checkpoint is saved every save_every steps and copied to runs/policies/<run>/step_<n>/ while training runs,
     so a crash or the time limit (lerobot-train is stopped 10 minutes before the function's) keeps what was done;
     the last one also goes to runs/policies/<run>/ itself."""
+    return train_dataset_impl(run, root, policy, steps, batch, init, cameras, save_every, workers=4)
+
+
+@app.function(image=train_image, gpu='H100', cpu=16.0, memory=65536, volumes={'/vol': volume}, timeout=3 * 3600)
+def train_dataset_h100(run: str, root: str, policy: str = 'smolvla', steps: int = 0, batch: int = 0, init: str = '',
+                       cameras: str = 'top,hand', save_every: int = 1000, workers: int = 12):
+    """train_dataset on an H100, with more CPU cores and loader workers so the video decoding keeps up: about three
+    times as fast as an L4 for about 1.5 times the cost."""
+    return train_dataset_impl(run, root, policy, steps, batch, init, cameras, save_every, workers)
+
+
+def train_dataset_impl(run, root, policy, steps, batch, init, cameras, save_every, workers):
     import re
     import shutil
     import threading
@@ -173,6 +185,8 @@ def train_dataset(run: str, root: str, policy: str = 'smolvla', steps: int = 0, 
         args = [a for a in args if not a.startswith('--policy.path=')] + [f'--policy.path=/vol/runs/policies/{init}']
     if save_every:
         args = [a for a in args if not a.startswith('--save_freq=')] + [f'--save_freq={save_every}']
+    if workers:
+        args = [a for a in args if not a.startswith('--num_workers=')] + [f'--num_workers={workers}']
     dest = Path(f'/vol/runs/policies/{run}')
     dest.mkdir(parents=True, exist_ok=True)
     copied, stop = set(), threading.Event()
