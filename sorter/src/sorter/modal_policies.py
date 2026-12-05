@@ -133,33 +133,74 @@ def train(run: str, skills: list[str], policy: str, demos: str = 'demos', init: 
     return len(episodes)
 
 
+def copy_checkpoints(out, dest, policy, copied, min_age=60.0):
+    """Every finished checkpoint lerobot-train wrote under <out>/checkpoints/<step>/ to <dest>/step_<step>/, once;
+    a checkpoint counts as finished when its files are min_age seconds old. Returns the steps copied now."""
+    import shutil
+    import time
+    new = []
+    for d in sorted(Path(out, 'checkpoints').glob('[0-9]*')):
+        model = d / 'pretrained_model'
+        files = [f for f in model.rglob('*') if f.is_file()] if model.is_dir() else []
+        if d.name in copied or not any(f.name == 'model.safetensors' for f in files) or \
+                time.time() - max(f.stat().st_mtime for f in files) < min_age:
+            continue
+        target = Path(dest) / f'step_{int(d.name)}'
+        shutil.copytree(model, target, dirs_exist_ok=True)
+        if policy == 'smolvla':
+            prune_cameras(target)
+        copied.add(d.name)
+        new.append(int(d.name))
+    return new
+
+
 @app.function(image=train_image, gpu=GPU, cpu=4.0, memory=16384, volumes={'/vol': volume}, timeout=3 * 3600)
 def train_dataset(run: str, root: str, policy: str = 'smolvla', steps: int = 0, batch: int = 0, init: str = '',
-                  cameras: str = 'top,hand'):
+                  cameras: str = 'top,hand', save_every: int = 1000):
     """Train on a LeRobot dataset already on the volume, e.g. the pieces export_segments.py cut from real recordings.
-    cameras: the dataset's camera names in slot order (camera1 overhead, camera2 wrist). Returns the logged losses."""
+    cameras: the dataset's camera names in slot order (camera1 overhead, camera2 wrist). Returns the logged losses.
+    A checkpoint is saved every save_every steps and copied to runs/policies/<run>/step_<n>/ while training runs,
+    so a crash or the time limit (lerobot-train is stopped 10 minutes before the function's) keeps what was done;
+    the last one also goes to runs/policies/<run>/ itself."""
     import re
+    import shutil
+    import threading
     volume.reload()
     args = train_args(run, root, policy, f'/tmp/out_{run}', 'cuda', steps or None, cameras.split(','))
     if batch:
         args = [a for a in args if not a.startswith('--batch_size=')] + [f'--batch_size={batch}']
     if init:
         args = [a for a in args if not a.startswith('--policy.path=')] + [f'--policy.path=/vol/runs/policies/{init}']
-    proc = subprocess.run(['lerobot-train', *args], capture_output=True, text=True)
-    log = proc.stdout + proc.stderr
+    if save_every:
+        args = [a for a in args if not a.startswith('--save_freq=')] + [f'--save_freq={save_every}']
     dest = Path(f'/vol/runs/policies/{run}')
     dest.mkdir(parents=True, exist_ok=True)
+    copied, stop = set(), threading.Event()
+
+    def sync():  # every two minutes: new checkpoints to the volume
+        while not stop.wait(120):
+            if copy_checkpoints(f'/tmp/out_{run}', dest, policy, copied):
+                volume.commit()
+
+    syncer = threading.Thread(target=sync, daemon=True)
+    syncer.start()
+    try:
+        proc = subprocess.run(['lerobot-train', *args], capture_output=True, text=True, timeout=3 * 3600 - 600)
+        code, log = proc.returncode, proc.stdout + proc.stderr
+    except subprocess.TimeoutExpired as ex:
+        out = lambda b: b.decode(errors='replace') if isinstance(b, bytes) else (b or '')
+        code, log = 'timeout', out(ex.stdout) + out(ex.stderr)
+    stop.set()
+    syncer.join(timeout=300)  # a copy in progress finishes first
     (dest / 'train_log.txt').write_text(log)
     losses = [float(x) for x in re.findall(r'loss:([0-9.]+)', log)]
-    if proc.returncode == 0:
-        import shutil
-        last = Path(f'/tmp/out_{run}/checkpoints/last/pretrained_model')
-        for f in last.resolve().iterdir():
+    copy_checkpoints(f'/tmp/out_{run}', dest, policy, copied, min_age=0)
+    if copied:  # the last checkpoint also at the top, where the runners look
+        last = dest / f'step_{max(int(s) for s in copied)}'
+        for f in last.iterdir():
             shutil.copy2(f, dest / f.name) if f.is_file() else shutil.copytree(f, dest / f.name, dirs_exist_ok=True)
-        if policy == 'smolvla':
-            prune_cameras(dest)
     volume.commit()
-    return {'returncode': proc.returncode, 'losses': losses, 'tail': log[-1500:]}
+    return {'returncode': code, 'losses': losses, 'checkpoints': sorted(int(s) for s in copied), 'tail': log[-1500:]}
 
 
 @app.local_entrypoint()
