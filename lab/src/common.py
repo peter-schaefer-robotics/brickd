@@ -9,6 +9,12 @@ TASKS = ('sweep over the workspace to inspect all bricks', 'separate the cluster
          'pick up the target brick and place it in the good bin',
          'pick up the defective brick and place it in the reject bin',
          'pick up the brick, rotate wrist for inspection, and place in the appropriate bin')
+# VLA prompts: one fixed wording per mode. The destination is only ever
+# "the blue-circled bin"; good/reject is decided by the controller, never by the VLA.
+PROMPT_PICK = 'pick up the brick at the green crosshair'
+PROMPT_PLACE = 'place the held brick in the blue-circled bin'
+PROMPT_COMBINED = 'pick up the brick at the green crosshair and place it in the blue-circled bin'
+VLA_PROMPTS = (PROMPT_PICK, PROMPT_PLACE, PROMPT_COMBINED)
 STATE_DIMS = {'joints_only':6,'joints_plus_tracking_error':12,'full_smoothed_force':18}
 POLICY_STATE_DIMS = {k:v+7 for k,v in STATE_DIMS.items()}
 BIN_IDS = ('bin_good','bin_reject','bin_structural')
@@ -34,7 +40,10 @@ def target_prompt(task: int, target: str, candidates: dict[str, np.ndarray]) -> 
     direction='left to right in the overhead image'
     return f'{base}; select brick {rank} of {len(order)} among exposed unsorted bricks, ordered {direction}'
 
+VLA_PROMPT_SKILL = {PROMPT_COMBINED: 2, PROMPT_PICK: 4, PROMPT_PLACE: 4}
+
 def task_index(prompt: str) -> int:
+    if prompt in VLA_PROMPT_SKILL: return VLA_PROMPT_SKILL[prompt]
     for i,base in enumerate(TASKS):
         if prompt==base or prompt.startswith(base+'; select brick '): return i
     raise ValueError(f'unknown skill prompt: {prompt}')

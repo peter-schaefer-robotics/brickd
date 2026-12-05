@@ -25,6 +25,16 @@
         unset EGL_PLATFORM
         exec ${pkgs.glibc}/lib/ld-linux-x86-64.so.2 "$viewer" "$@"
       '';
+      colab = pkgs.writeShellApplication {
+        name = "colab";
+        runtimeInputs = [ pkgs.uv pkgs.python312 pkgs.openssh ];
+        text = ''
+          unset PYTHONPATH PYTHONHOME
+          export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib pkgs.zlib ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          exec uv --no-config tool run --no-python-downloads \
+            --python ${pkgs.python312}/bin/python3.12 --from google-colab-cli==0.8.0 colab "$@"
+        '';
+      };
       wheelLibraries = with pkgs; [
         stdenv.cc.cc.lib
         zlib
@@ -47,7 +57,7 @@
         udev
       ];
       mkDevShell = { python, ffmpeg, uv, extraPackages } : pkgs.mkShell {
-        packages = [ python uv ffmpeg pkgs.git pkgs.curl ] ++ extraPackages;
+        packages = [ python uv ffmpeg pkgs.git pkgs.curl pkgs.openssh colab ] ++ extraPackages;
         UV_PYTHON = "${python}/bin/python3";
         UV_PYTHON_DOWNLOADS = "never";
         UV_NO_MANAGED_PYTHON = "1";
