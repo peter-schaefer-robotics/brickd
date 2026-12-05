@@ -33,10 +33,11 @@ import cv2
 import numpy as np
 
 SQUARES, SQUARE_M, MARKER_M = (7, 5), 0.035, 0.026
-# the simulation's top camera (configs/sim_env.yaml): position and MuJoCo xyaxes (right, up), base frame, metres
-SIM_POS = np.array([0.5373, -0.2100, 0.6162])
-SIM_RIGHT, SIM_UP = np.array([0.2313, 0.9725, 0.0282]), np.array([-0.8763, 0.1957, 0.4403])
-SIM_F, W, H = 604., 640, 480
+# the simulation's top camera (configs/sim_env.yaml; since 2026-12-05 the Zurich rig as set up): position and MuJoCo
+# xyaxes (right, up), base frame, metres
+SIM_POS = np.array([0.4444, -0.4525, 0.8816])
+SIM_RIGHT, SIM_UP = np.array([0.9963, 0.0721, -0.0471]), np.array([-0.0294, 0.7989, 0.6007])
+SIM_F, W, H = 615., 640, 480
 BOWLS = {'gut': ((0.23, 0.165), 0.065), 'Ausschuss': ((0.27, -0.165), 0.065), 'Kreis': ((0.395, 0.0), 0.063)}
 BRICKS = [[.16, -.04, 0], [.30, -.04, 0], [.30, .04, 0], [.16, .04, 0]]
 BGR = {'gut': (60, 200, 60), 'Ausschuss': (60, 60, 230), 'Kreis': (230, 120, 40), 'bricks': (0, 140, 255),
@@ -246,7 +247,7 @@ class Camera(threading.Thread):
                     T = self.smooth(T)
                     det(img)
                     draw(img, T, self.K, goal)
-                    state.update(board=True, **advice(T, goal))
+                    state.update(board=True, T=np.round(T, 5).tolist(), **advice(T, goal))
             self.state = state
             self.jpeg = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
 
