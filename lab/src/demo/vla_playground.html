@@ -30,10 +30,10 @@ pre{font-size:11px;margin:0;white-space:pre-wrap;max-height:220px;overflow:auto;
 <main>
 <div>
   <div class="cams">
-    <figure><img id="top" alt="top camera"><figcaption>top camera (model input)</figcaption></figure>
+    <figure><img id="top" alt="top camera"><figcaption id="cap0">top camera (model input)</figcaption></figure>
     <div class="side">
-      <figure><img id="wrist" alt="wrist camera"><figcaption>wrist camera (model input)</figcaption></figure>
-      <figure><img id="inspect" alt="inspect camera"><figcaption>inspect camera (view only)</figcaption></figure>
+      <figure><img id="wrist" alt="wrist camera"><figcaption id="cap1">wrist camera (model input)</figcaption></figure>
+      <figure><img id="inspect" alt="inspect camera"><figcaption id="cap2">inspect camera (view only)</figcaption></figure>
     </div>
   </div>
   <div class="stats">
@@ -52,28 +52,37 @@ pre{font-size:11px;margin:0;white-space:pre-wrap;max-height:220px;overflow:auto;
 <div>
   <section><h2>Prompt</h2>
     <label for="model">Model</label><select id="model"></select>
-    <label for="prompt">Instruction</label>
+    <div id="promptbox"><label for="prompt">Instruction</label>
     <textarea id="prompt">pick up the red brick</textarea>
-    <div class="chips" id="chips"></div>
+    <div class="chips" id="chips"></div></div>
+    <div id="ppbox" hidden>
+      <div class="row">
+        <div><label for="src">Brick to pick (green crosshair)</label><select id="src"></select></div>
+        <div><label for="dst">Bin (blue circle)</label><select id="dst"></select></div>
+      </div>
+      <div class="mono" style="margin-top:6px">fixed prompt: <span id="fixedprompt"></span></div>
+    </div>
     <div class="row">
       <div><label for="chunks">Chunks</label><input id="chunks" type="number" min="1" max="60" value="8"></div>
       <div><label for="horizon">Steps / chunk</label><input id="horizon" type="number" min="1" max="50" value="15"></div>
       <div><label for="steps">Flow steps</label><input id="steps" type="number" min="1" max="50" value="10"></div>
     </div>
-    <label for="conv">Joint convention</label>
-    <select id="conv"><option value="">model default</option><option value="old_deg">old SO-100 degrees</option><option value="m100">LeRobot −100..100</option><option value="deg">LeRobot degrees</option></select>
+    <div id="convbox"><label for="conv">Joint convention</label>
+    <select id="conv"><option value="">model default</option><option value="old_deg">old SO-100 degrees</option><option value="m100">LeRobot −100..100</option><option value="deg">LeRobot degrees</option></select></div>
     <label><input type="checkbox" id="realtime" checked style="width:auto"> real-time playback</label>
     <div class="row"><button id="run">Run</button><button id="stop" class="secondary">Stop</button></div>
     <button id="load" class="secondary">Preload model</button>
   </section>
   <section><h2>Scene</h2>
+    <div id="scenebox" hidden><label for="scene">Training scene (the fine-tunes saw these)</label><select id="scene"></select></div>
     <div class="row">
       <div><label for="seed">Seed (blank = random)</label><input id="seed" type="number"></div>
       <div><label for="count">Bricks</label><input id="count" type="number" min="1" max="8" value="3"></div>
     </div>
-    <label><input type="checkbox" id="normal" checked style="width:auto"> normal bricks only (2x2 / 2x4)</label>
+    <label id="normalbox"><input type="checkbox" id="normal" checked style="width:auto"> normal bricks only (2x2 / 2x4)</label>
     <button id="reset" class="secondary">Reset scene</button>
     <div class="mono" id="bricks" style="margin-top:6px"></div>
+    <div class="mono" id="palette"></div>
   </section>
 </div>
 </main>
@@ -86,9 +95,24 @@ $('run').onclick=()=>{$('err').textContent='';post('/api/run',{model:$('model').
 $('stop').onclick=()=>post('/api/stop');
 $('load').onclick=()=>post('/api/load',{model:$('model').value});
 $('reset').onclick=()=>post('/api/reset',{seed:$('seed').value,count:+$('count').value,normal_only:$('normal').checked});
+$('scene').onchange=()=>{const sc=st.scenes[+$('scene').value];if(!sc)return;$('seed').value=sc.seed;$('count').value=sc.count;$('prompt').value=sc.prompt;$('normal').checked=true;$('reset').onclick()};
+const tgt=()=>post('/api/target',{src:$('src').value,dst:$('dst').value});$('src').onchange=tgt;$('dst').onchange=tgt;
+let ppInit=false,lastScene=null;
 $('model').onchange=()=>{const p=st.presets[$('model').value];if(p){$('horizon').value=p.horizon;$('steps').value=p.steps}};
 function render(){
   if(!$('model').options.length&&st.presets){for(const[k,p]of Object.entries(st.presets)){const o=new Option(p.label+(st.available.includes(k)?'':' (downloading…)'),k);$('model').add(o)}$('model').onchange()}
+  if(st.scenes&&st.scenes.length&&!$('scene').options.length){$('scenebox').hidden=false;$('scene').add(new Option('— pick one —',''));st.scenes.forEach((sc,i)=>$('scene').add(new Option(`seed ${sc.seed} · ${sc.prompt}`,i)));const p=$('model').querySelector('option[value="pi05_tiny"]');if(p){$('model').value='pi05_tiny';$('model').onchange()}$('prompt').value=st.scenes[0].prompt}
+  if(st.mode==='pick_place'){
+    if(!ppInit){ppInit=true;$('promptbox').hidden=true;$('convbox').hidden=true;$('normalbox').hidden=true;$('ppbox').hidden=false;$('fixedprompt').textContent=st.prompt_fixed;$('chunks').value=18;
+      (st.cam_labels||[]).forEach((t,i)=>$('cap'+i).textContent=t)}
+    const key=st.seed+':'+(st.bricks||[]).length;
+    if(key!==lastScene&&st.bricks){lastScene=key;$('src').innerHTML='';$('dst').innerHTML='';
+      st.bricks.forEach(b=>$('src').add(new Option(b.name+' · '+(b.color||'?')+' '+b.kind.replace('brick_','')+(b.exposed?'':' (covered)'),b.name)));
+      (st.bins||[]).forEach(n=>$('dst').add(new Option(n,n)))}
+    if(st.src&&document.activeElement!==$('src'))$('src').value=st.src;if(st.dst&&document.activeElement!==$('dst'))$('dst').value=st.dst;
+  }
+  if(st.mode==='pick_place'&&st.placed)$('status').textContent='✓ placed — '+(st.message||'');
+  $('palette').textContent=st.palette?'brick colours: '+st.palette:'';
   for(const c of['top','wrist','inspect'])if(st[c])$(c).src='data:image/jpeg;base64,'+st[c];
   $('phase').textContent=st.phase+(st.inferring?' · inferring…':'');$('status').textContent=st.message||'';
   $('lat').textContent=st.latency_ms!=null?st.latency_ms+' ms':'–';$('chunk').textContent=st.chunk??'–';$('lift').textContent=st.lift_mm??0;$('tick').textContent=st.tick??0;
