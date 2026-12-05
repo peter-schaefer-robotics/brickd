@@ -1119,12 +1119,12 @@ def run(a):
                 mv.joint_move(mv.pose(LOAD), 2.0, 0.04, 'up to the loading pose')
             done.append(np.asarray(b['xy'], float))
             n_done += 1
-            fails = fails + 1 if not (shots and not slipped) else 0
+            fails = fails + 1 if not shots else 0
             results.append(dict(brick=idx, colour=b['colour'], shape=b['shape'], xy_cm=np.round(b['xy'] * 100, 1).tolist(),
                                 pictures=len(shots), slipped=slipped, gripper=round(g, 1), seconds=round(time.time() - t_b, 1),
                                 temp_c=C.read_temp(bus, 6) if not a.offline else None))
             say(f'  brick {idx} done in {time.time() - t_b:.0f} s: {len(shots)} pictures'
-                + (' (turned in the jaws: no crops)' if slipped else '') + f'; {n_done} bricks in {(time.time() - t_run) / 60:.1f} min')
+                + (' (flagged: may have moved in the jaws)' if slipped else '') + f'; {n_done} bricks in {(time.time() - t_run) / 60:.1f} min')
             if fails >= a.max_fails:
                 say(f'{fails} failures in a row: parking.')
                 break
@@ -1269,7 +1269,7 @@ def finish_brick(a, run_id, idx, b, shots, slipped, g0, g1, turned, say):
     if sheet is not None:
         cv2.imwrite(str(sheets / f'{run_id}_b{idx:02d}.jpg'), sheet, [cv2.IMWRITE_JPEG_QUALITY, 85])
     say(f"  gripper {g0:.1f} -> {g1:.1f} over the sweep, blob IoU before/after {'-' if turned is None else f'{turned:.2f}'}"
-        + ('  -> MOVED IN THE JAWS: raw pictures only, no crops' if slipped else ''))
+        + ('  (may have moved in the jaws: flagged in the metadata, look at the sheet)' if slipped else ''))
     if hows.count('colour') < len(hows):
         say(f"  {len(hows) - hows.count('colour')} of {len(hows)} pictures without a blob of the brick's colour "
             f"(saturated: {hows.count('saturated')}, fixed region: {hows.count('roi')}): no crops for them, look at the sheet")
