@@ -23,6 +23,12 @@ n/p next/previous episode. Every change is saved at once next to the dataset: <d
 <dataset>.labels.csv (one row per episode) and <dataset>.segments.csv (the pieces: frame ranges, path, prompt).
 Correction episodes give no path A pieces; failed parts give none.
 
+Starting from automatic labels (auto_label.py): when <dataset>.cuts.auto.json lies next to the dataset (or is given
+with --start-from), the episodes not labelled yet start from it, marked "open". http://localhost:8092/review then
+shows one card per episode with its key frames, the frames at the five marks and the labels (doubtful ones
+highlighted): Enter accepts it, x sends it to the editor; confirming there (Enter) accepts the fixed episode.
+The export takes only accepted episodes.
+
 Labelling as a team:
 
     python cut_episodes.py split <dataset> --people anna,ben,carl     # blocks of episodes, prints each one's commands
@@ -206,6 +212,11 @@ def label_missing(cut):
     return [k for k in need if not label.get(k)]
 
 
+def review_state(cut):
+    """open (automatic labels nobody looked at), fix (rejected in the review) or ok; a person's own labels are ok."""
+    return cut.get('review') or ('ok' if cut.get('done') else 'open')
+
+
 def table_paths(cuts_path):
     """<stem>.cuts[.<labeller>].json -> <stem>.labels[.<labeller>].csv and <stem>.segments[.<labeller>].csv"""
     m = re.match(r'(.*)\.cuts(\.[^./]+)?\.json$', str(cuts_path))
@@ -218,12 +229,12 @@ def write_tables(store, cuts_path):
     flags = ['route', 'pick_ok', 'place_ok', 'inspected', 'correction', 'disturbed', 'discard']
     with open(labels_csv, 'w', newline='') as f:
         w = csv.writer(f)
-        w.writerow(['episode', 'done', 'labeller', 'task'] + LABEL_FIELDS + flags + ['notes', 'pick_prompt',
-                                                                                     'place_prompt'] + [k for k, _ in MARKS])
+        w.writerow(['episode', 'done', 'review', 'labeller', 'task'] + LABEL_FIELDS + flags +
+                   ['notes', 'pick_prompt', 'place_prompt'] + [k for k, _ in MARKS])
         for e in sorted(store['episodes'], key=int):
             c = store['episodes'][e]
             label = c.get('label') or {}
-            w.writerow([e, c.get('done'), c.get('labeller', ''), c.get('task', '')] + [label.get(k, '') for k in LABEL_FIELDS]
+            w.writerow([e, c.get('done'), review_state(c), c.get('labeller', ''), c.get('task', '')] + [label.get(k, '') for k in LABEL_FIELDS]
                        + [c.get(k, '') for k in flags] + [c.get('notes', ''), c.get('pick_prompt', ''), c.get('place_prompt', '')]
                        + [(c.get('marks') or {}).get(k) for k, _ in MARKS])
     with open(segments_csv, 'w', newline='') as f:
@@ -301,6 +312,16 @@ def cmd_pack(a):
         shutil.copy2(root / rel, dest / rel)
     size = sum(f.stat().st_size for f in dest.rglob('*') if f.is_file())
     print(f'{dest}: {len(files)} video files, {size / 1e9:.2f} GB (depth left out)')
+    auto, thumbs = root.parent / f'{root.name}.cuts.auto.json', root.parent / f'{root.name}.review'
+    if auto.exists():  # automatic labels and their key frames come along for the review
+        shutil.copy2(auto, dest.parent / f'{dest.name}.cuts.auto.json')
+        print(f'  + automatic labels -> {dest.name}.cuts.auto.json')
+    if thumbs.is_dir():
+        pics = [f for f in thumbs.glob('ep_*.jpg') if want is None or int(f.name[3:].split('_')[0].split('.')[0]) in want]
+        (dest.parent / f'{dest.name}.review').mkdir(exist_ok=True)
+        for f in pics:
+            shutil.copy2(f, dest.parent / f'{dest.name}.review' / f.name)
+        print(f'  + {len(pics)} key-frame strips -> {dest.name}.review/')
 
 
 def cmd_merge(a):
@@ -331,6 +352,10 @@ def cmd_merge(a):
     open_ = [int(e) for e, c in merged.items() if not c.get('done')]
     print(f'-> {out}: {sum(bool(c.get("done")) for c in merged.values())} of {len(eps)} episodes done')
     print(f'   not labelled: {ranges(missing) or "none"}; started, not done: {ranges(open_) or "none"}')
+    unchecked = {s: [int(e) for e, c in merged.items() if review_state(c) == s] for s in ('open', 'fix')}
+    if unchecked['open'] or unchecked['fix']:
+        print(f'   automatic labels not reviewed: {ranges(unchecked["open"]) or "none"}; rejected, not fixed: '
+              f'{ranges(unchecked["fix"]) or "none"} (the export leaves these out)')
     if clashes:
         print('   labelled twice (kept the finished or newer one): ' + '; '.join(clashes))
 
@@ -370,18 +395,43 @@ class Cuts:
 
     def save(self, e, cut):
         segs, done = self.segments(e, cut)
+        if cut.get('review') == 'ok' and not done:  # accepted means complete
+            cut = dict(cut, review='fix')
         with self.lock:
             self.store['episodes'][str(e)] = dict(cut, task=self.data.episodes[e]['task'], segments=segs, done=done,
                                                   labeller=self.store.get('labeller', ''),
                                                   updated=time.strftime('%Y-%m-%dT%H:%M:%S'))
-            self.store['updated'] = time.strftime('%Y-%m-%dT%H:%M:%S')
-            tmp = self.path.with_suffix('.tmp')
-            tmp.write_text(json.dumps(self.store, indent=1))
-            os.replace(tmp, self.path)
-            self.write_csv()
+            self.write()
         return segs, done
 
-    def write_csv(self):
+    def start_from(self, path):
+        """Take over another file's labels (the automatic ones) for the episodes not labelled here yet."""
+        src = json.loads(Path(path).read_text()).get('episodes', {})
+        with self.lock:
+            new = [e for e in self.data.episodes if str(e) in src and str(e) not in self.store['episodes']]
+            for e in new:
+                self.store['episodes'][str(e)] = dict(src[str(e)], review=src[str(e)].get('review', 'open'))
+            if new:
+                self.write()
+        return new
+
+    def set_review(self, e, value):
+        c = self.store['episodes'].get(str(e))
+        if not c:
+            return {'error': 'not labelled yet: label it in the editor'}
+        cut = {k: v for k, v in c.items() if k not in ('segments', 'done', 'task', 'updated', 'labeller')}
+        segs, done = self.save(e, dict(cut, review=value))
+        if value == 'ok' and not done:
+            return {'review': 'fix', 'done': done,
+                    'error': 'not complete (' + (', '.join(label_missing(cut)) or 'marks') + ' missing): fix it in the editor'}
+        return {'review': value, 'done': done}
+
+    def write(self):
+        """The store to disk (atomically) and its tables; call with the lock held."""
+        self.store['updated'] = time.strftime('%Y-%m-%dT%H:%M:%S')
+        tmp = self.path.with_suffix('.tmp')
+        tmp.write_text(json.dumps(self.store, indent=1))
+        os.replace(tmp, self.path)
         write_tables(self.store, self.path)
 
     def summary(self, e):
@@ -391,7 +441,18 @@ class Cuts:
         label = c.get('label') or {}
         return {'label': label, 'route': c.get('route'), 'pick_ok': c.get('pick_ok'), 'place_ok': c.get('place_ok'),
                 'correction': c.get('correction'), 'discard': c.get('discard'), 'inspected': c.get('inspected'),
-                'done': c.get('done')}
+                'done': c.get('done'), 'review': review_state(c)}
+
+    def review_list(self, thumbs):
+        out = []
+        for e, v in self.data.episodes.items():
+            c = self.store['episodes'].get(str(e)) or {}
+            out.append({'index': e, 'length': v['length'], 'task': v['task'], 'labelled': bool(c),
+                        'state': review_state(c) if c else 'open',
+                        'thumbs': bool(thumbs and (thumbs / f'ep_{e:03d}.jpg').exists()),
+                        **{k: c.get(k) for k in ('label', 'unsure', 'notes', 'pick_prompt', 'place_prompt', 'route', 'pick_ok',
+                                                 'place_ok', 'correction', 'discard', 'done', 'marks', 'labeller')}})
+        return out
 
 
 PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><title>Label and cut episodes</title><style>
@@ -414,7 +475,8 @@ table.over tr{cursor:pointer}table.over tr.cur{background:#26324a}table.over tr:
 </style></head><body>
 <header><button id=prev>&#9664; p</button><select id=epsel></select><button id=next>n &#9654;</button>
 <button id=play>play (space)</button><select id=rate><option>0.5</option><option selected>1</option><option>2</option></select>
-<span id=time class=dim></span><button id=confirm>confirm + next (Enter)</button><span id=saved></span></header>
+<span id=time class=dim></span><button id=confirm>confirm + next (Enter)</button><span id=saved></span>
+<a href="/review" id=toreview style="color:#8cf;margin-left:auto">review page</a></header>
 <div id=vids></div><canvas id=plot></canvas>
 <div id=panel>
  <div><b>Labels</b> <small>click what happened; orange = still missing</small>
@@ -434,11 +496,14 @@ let meta, ep, cut, vids = [], dur = 0, fps = 30, timer = null, dragging = false;
 const api = async (p, body) => (await fetch(p, body === undefined ? {} : {method: 'POST',
   headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})).json();
 
+const fromReview = /from=review/.test(location.hash);
 async function init() {
   meta = await api('/api/meta'); fps = meta.fps;
   renderSelect(); renderOverview();
-  const first = meta.episodes.find(e => !(e.summary && e.summary.done)) || meta.episodes[0];
+  const want = (location.hash.match(/ep=(\d+)/) || [])[1];
+  const first = meta.episodes.find(e => String(e.index) === want) || meta.episodes.find(e => !(e.summary && e.summary.done)) || meta.episodes[0];
   if (first) await load(first.index);
+  if (fromReview) { $('toreview').textContent = 'back to the review (Enter accepts this episode)'; }
   requestAnimationFrame(tick);
 }
 function renderSelect() {
@@ -449,9 +514,9 @@ function yn(v) { return v === true ? '✓' : v === false ? '✗' : ''; }
 function renderOverview() {
   const done = meta.episodes.filter(e => e.summary && e.summary.done).length;
   $('progress').textContent = `${done} of ${meta.episodes.length} done`;
-  $('over').innerHTML = '<tr><th>#</th><th>s</th><th>colour</th><th>shape</th><th>mark</th><th>bowl</th><th>route</th><th>grasp</th><th>place</th><th>inspected</th><th>corr.</th><th>discard</th><th>done</th><th>Studio task</th></tr>' +
+  $('over').innerHTML = '<tr><th>#</th><th>s</th><th>colour</th><th>shape</th><th>mark</th><th>bowl</th><th>route</th><th>grasp</th><th>place</th><th>inspected</th><th>corr.</th><th>discard</th><th>done</th><th>review</th><th>Studio task</th></tr>' +
     meta.episodes.map(e => { const s = e.summary || {}, l = s.label || {};
-      return `<tr data-ep="${e.index}" class="${ep && ep.index === e.index ? 'cur' : ''}"><td>${e.index}</td><td>${(e.length / fps).toFixed(1)}</td><td>${esc(l.colour)}</td><td>${esc(l.shape)}</td><td>${esc(l.mark)}${l.side ? ' / ' + esc(l.side) : ''}</td><td>${esc(l.bin)}</td><td>${esc(s.route || '')}</td><td>${yn(s.pick_ok)}</td><td>${yn(s.place_ok)}</td><td>${yn(s.inspected)}</td><td>${s.correction ? '✓' : ''}</td><td>${s.discard ? '✓' : ''}</td><td class="${s.done ? 'ok' : 'dim'}">${s.done ? '✓' : '·'}</td><td class=dim>${esc(e.task)}</td></tr>`; }).join('');
+      return `<tr data-ep="${e.index}" class="${ep && ep.index === e.index ? 'cur' : ''}"><td>${e.index}</td><td>${(e.length / fps).toFixed(1)}</td><td>${esc(l.colour)}</td><td>${esc(l.shape)}</td><td>${esc(l.mark)}${l.side ? ' / ' + esc(l.side) : ''}</td><td>${esc(l.bin)}</td><td>${esc(s.route || '')}</td><td>${yn(s.pick_ok)}</td><td>${yn(s.place_ok)}</td><td>${yn(s.inspected)}</td><td>${s.correction ? '✓' : ''}</td><td>${s.discard ? '✓' : ''}</td><td class="${s.done ? 'ok' : 'dim'}">${s.done ? '✓' : '·'}</td><td class="${s.review === 'ok' ? 'ok' : s.review === 'fix' ? 'warn' : 'dim'}">${{ok: 'OK', fix: 'fix', open: 'open'}[s.review] || ''}</td><td class=dim>${esc(e.task)}</td></tr>`; }).join('');
 }
 async function load(i) {
   vids.forEach(v => v.el.pause());
@@ -529,13 +594,14 @@ function chips(field, values, cur, missing) {
 function flag(key, text) { return `<label style="margin-right:10px"><input type=checkbox data-flag="${key}" ${cut[key] ? 'checked' : ''}> ${text}</label>`; }
 function renderPanel() {
   const l = cut.label, missing = new Set(labelMissing());
-  const markOn = l.mark && l.mark !== 'none';
+  const markOn = l.mark && l.mark !== 'none', unsure = new Set(cut.review && cut.review !== 'ok' ? cut.unsure || [] : []);
+  const name = (f, text) => unsure.has(f) ? `<span class=warn title="automatic label, doubtful">${text} ?</span>` : text;
   $('labels').innerHTML =
-    `<tr><td>brick colour</td><td>${chips('colour', meta.vocab.colour, l.colour, missing.has('colour'))}</td></tr>` +
-    `<tr><td>brick shape</td><td>${chips('shape', meta.vocab.shape, l.shape, missing.has('shape'))}</td></tr>` +
-    `<tr><td>mark on it</td><td>${chips('mark', meta.vocab.mark, l.mark, missing.has('mark'))}</td></tr>` +
-    (markOn ? `<tr><td>mark on side</td><td>${chips('side', meta.vocab.side, l.side, missing.has('side'))}</td></tr>` : '') +
-    `<tr><td>went into</td><td>${chips('bin', meta.vocab.bin, l.bin, missing.has('bin'))}</td></tr>` +
+    `<tr><td>${name('colour', 'brick colour')}</td><td>${chips('colour', meta.vocab.colour, l.colour, missing.has('colour'))}</td></tr>` +
+    `<tr><td>${name('shape', 'brick shape')}</td><td>${chips('shape', meta.vocab.shape, l.shape, missing.has('shape'))}</td></tr>` +
+    `<tr><td>${name('mark', 'mark on it')}</td><td>${chips('mark', meta.vocab.mark, l.mark, missing.has('mark'))}</td></tr>` +
+    (markOn ? `<tr><td>${name('side', 'mark on side')}</td><td>${chips('side', meta.vocab.side, l.side, missing.has('side'))}</td></tr>` : '') +
+    `<tr><td>${name('bin', 'went into')}</td><td>${chips('bin', meta.vocab.bin, l.bin, missing.has('bin'))}</td></tr>` +
     `<tr><td>route</td><td><button class="chip ${cut.route === 'station' ? 'on' : ''}" data-route="station">via station</button><button class="chip ${cut.route === 'direct' ? 'on' : ''}" data-route="direct">straight to the bowl</button></td></tr>` +
     `<tr><td>what worked</td><td>${flag('pick_ok', 'grasp ok')}${flag('place_ok', 'place ok')}${flag('inspected', 'turned at station')}</td></tr>` +
     `<tr><td>special</td><td>${flag('correction', 'correction (rescued grasp)')}${flag('disturbed', 'other bricks moved')}${flag('discard', 'discard episode')}</td></tr>` +
@@ -607,7 +673,10 @@ $('suggest').onclick = () => { cut.marks = Object.assign({}, ep.suggested.marks)
 $('play').onclick = toggle; $('prev').onclick = () => nav(-1); $('next').onclick = () => nav(1);
 $('epsel').onchange = () => load(+$('epsel').value);
 $('rate').onchange = () => vids.forEach(v => { v.el.playbackRate = +$('rate').value; });
-$('confirm').onclick = async () => { clearTimeout(timer); await save(); await nav(1); };
+$('confirm').onclick = async () => {  // confirming accepts automatic labels too
+  clearTimeout(timer); if (cut.review) cut.review = 'ok'; await save();
+  if (fromReview) location.href = '/review#ep=' + ep.index; else await nav(1);
+};
 const plot = $('plot');
 plot.addEventListener('mousedown', e => { dragging = true; vids.forEach(v => v.el.pause()); seek(e.offsetX / plot.clientWidth * dur); });
 plot.addEventListener('mousemove', e => { if (dragging) seek(e.offsetX / plot.clientWidth * dur); });
@@ -625,6 +694,104 @@ document.addEventListener('keydown', e => {
   else if (e.key === 'n') nav(1); else if (e.key === 'p') nav(-1);
 });
 init();
+</script></body></html>"""
+
+REVIEW_PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><title>Review labels</title><style>
+body{margin:0;font:14px system-ui,sans-serif;background:#111;color:#e8e8e8}
+header{display:flex;gap:12px;align-items:center;padding:8px 12px;background:#1c1c1c;position:sticky;top:0;z-index:2;flex-wrap:wrap}
+button{background:#2a2a2a;color:#eee;border:1px solid #474747;border-radius:4px;padding:4px 10px;cursor:pointer}
+button.on{background:#2f6fd6;border-color:#5b8fe8}a{color:#8cf}.dim{color:#9a9a9a}.warn{color:#fc6}
+.card{margin:10px 12px;padding:10px 12px;background:#181818;border:2px solid #262626;border-radius:6px;max-width:1290px}
+.card.cur{border-color:#5b8fe8}.card.ok:not(.cur){opacity:.5}
+.head{display:flex;gap:14px;align-items:baseline;flex-wrap:wrap}.big{font-size:18px}
+.f{padding:0 4px;border-radius:4px}.unsure{background:#5a4100;color:#ffd27a;outline:1px solid #c90}
+.st{font-weight:600;margin-left:auto}.st.ok{color:#7d7}.st.fix{color:#f77}.st.open{color:#9a9a9a}
+img{display:block;width:100%;max-width:1280px;margin-top:6px;border-radius:3px;background:#222}
+.acts{margin-top:8px;display:flex;gap:10px;align-items:center}
+.okb{background:#1f5f2f;border-color:#3c9a55}.fixb{background:#6a2525;border-color:#a54040}
+</style></head><body>
+<header><b>Review the labels</b><span id=count class=dim></span>
+<span>show <button data-show=open class=on>open</button><button data-show=fix>to fix</button><button data-show=all>all</button></span>
+<span class=dim>Enter = OK, x = not OK (opens the editor), j/k or arrows = next/previous, u = undo</span>
+<a href="/" style="margin-left:auto">editor</a></header>
+<div id=list></div>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+const api = async (p, body) => (await fetch(p, body === undefined ? {} : {method: 'POST',
+  headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})).json();
+let eps = [], show = 'open', cur = null;
+const pad = i => String(i).padStart(3, '0');
+const byIndex = i => eps.find(e => e.index === i);
+function card(e) {
+  const l = e.label || {}, u = new Set(e.state === 'ok' ? [] : e.unsure || []), st = e.state;
+  const f = (k, text) => `<span class="f ${u.has(k) ? 'unsure' : ''}" title="${u.has(k) ? 'doubtful: please look' : ''}">${esc(text || '—')}${u.has(k) ? ' ?' : ''}</span>`;
+  const mark = l.mark && l.mark !== 'none' ? `${l.mark} mark${l.side ? ' on the ' + l.side : ''}` : 'no mark';
+  const body = !e.labelled ? '<p class=dim>not labelled yet: label it in the editor</p>' :
+    `<div class=head><b class=big>#${e.index}</b>
+      <span class=big>${f('colour', l.colour)} ${f('shape', l.shape)}, ${f('mark', mark)} → ${f('bin', l.bin)}</span>
+      <span>${e.route === 'direct' ? 'straight to the bowl' : 'via the station'} · grasp ${e.pick_ok === false ? '<b class=warn>failed</b>' : 'ok'} · place ${e.place_ok === false ? '<b class=warn>failed</b>' : 'ok'}${e.correction ? ' · correction' : ''}${e.discard ? ' · <b class=warn>discard</b>' : ''}</span>
+      <span class="st ${st}">${{ok: 'OK', fix: 'to fix', open: 'open'}[st]}</span></div>
+     <div class=dim>prompts: "${esc(e.pick_prompt)}" / "${esc(e.place_prompt)}"${e.notes ? ` · <span class=warn>${esc(e.notes)}</span>` : ''}</div>`;
+  const pics = e.thumbs ? `<img loading=lazy src="/thumb/ep_${pad(e.index)}.jpg" alt="key frames"><img loading=lazy src="/thumb/ep_${pad(e.index)}_marks.jpg" alt="" onerror="this.remove()">`
+    : '<p class=dim>no key frames for this episode (auto_label.py frames)</p>';
+  return `<div class="card ${st}" id="c${e.index}" data-ep="${e.index}">${body}${pics}
+    <div class=acts>${e.labelled ? '<button class=okb data-act=ok>OK (Enter)</button><button class=fixb data-act=fix>not OK, fix it (x)</button>' : ''}
+    <a href="/#ep=${e.index}&from=review">open in the editor</a></div></div>`;
+}
+const cards = () => [...document.querySelectorAll('.card')].map(c => +c.dataset.ep);
+function counts() {
+  const c = {ok: 0, fix: 0, open: 0}; eps.forEach(e => c[e.state]++);
+  $('count').textContent = `${c.ok} OK, ${c.fix} to fix, ${c.open} open, of ${eps.length}`;
+}
+function render(want) {
+  const list = eps.filter(e => show === 'all' || e.state === show);
+  $('list').innerHTML = list.length ? list.map(card).join('') : `<p style="padding:12px" class=dim>none${show === 'open' ? ': everything is reviewed' : ''}</p>`;
+  const next = list.find(e => e.index === want) || list.find(e => want != null && e.index > want) || list[0];
+  counts(); if (next) focus(next.index, want != null);
+}
+function focus(i, scroll = true) {
+  document.querySelectorAll('.card.cur').forEach(c => c.classList.remove('cur'));
+  cur = i; const el = $('c' + i); if (!el) return;
+  el.classList.add('cur'); if (scroll) el.scrollIntoView({block: 'center', behavior: 'smooth'});
+}
+function move(d) { const ids = cards(), j = ids.indexOf(cur) + d; if (j >= 0 && j < ids.length) focus(ids[j]); }
+async function setReview(i, value) {
+  const e = byIndex(i); if (!e || !e.labelled) return;
+  if (value === 'fix') { await api('/api/review/' + i, {review: 'fix'}); location.href = `/#ep=${i}&from=review`; return; }
+  const r = await api('/api/review/' + i, {review: value});
+  e.state = r.review || e.state; $('c' + i).outerHTML = card(e); counts();
+  if (r.error) { focus(i, false); alert(r.error); return; }
+  const ids = cards(), k = ids.indexOf(i);
+  const next = value === 'ok' ? ids.slice(k + 1).concat(ids.slice(0, k)).find(j => byIndex(j).state === 'open') : i;
+  focus(next ?? i, next !== i);
+}
+$('list').addEventListener('click', ev => {
+  const c = ev.target.closest('.card'); if (!c) return;
+  const b = ev.target.closest('[data-act]');
+  if (b) setReview(+c.dataset.ep, b.dataset.act); else if (!ev.target.closest('a')) focus(+c.dataset.ep, false);
+});
+document.querySelectorAll('[data-show]').forEach(b => b.onclick = () => {
+  show = b.dataset.show; document.querySelectorAll('[data-show]').forEach(x => x.classList.toggle('on', x === b)); render(cur); });
+addEventListener('click', e => { if (e.target.tagName === 'BUTTON') e.target.blur(); });
+document.addEventListener('keydown', ev => {
+  if (cur == null || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+  if (ev.key === 'Enter') { ev.preventDefault(); setReview(cur, 'ok'); }
+  else if (ev.key === 'x') setReview(cur, 'fix');
+  else if (ev.key === 'u') setReview(cur, 'open');
+  else if (ev.key === 'j' || ev.key === 'ArrowDown') { ev.preventDefault(); move(1); }
+  else if (ev.key === 'k' || ev.key === 'ArrowUp') { ev.preventDefault(); move(-1); }
+});
+addEventListener('hashchange', () => {
+  const want = (location.hash.match(/ep=(\d+)/) || [])[1]; if (want == null) return;
+  if ($('c' + want)) return focus(+want);
+  show = 'all'; document.querySelectorAll('[data-show]').forEach(x => x.classList.toggle('on', x.dataset.show === 'all')); render(+want);
+});
+(async () => {
+  eps = (await api('/api/review')).episodes;
+  const want = (location.hash.match(/ep=(\d+)/) || [])[1];
+  render(want == null ? null : +want);
+})();
 </script></body></html>"""
 
 
@@ -649,6 +816,9 @@ def main():
     p.add_argument('--labeller', help='your name: labels go to <dataset>.cuts.<name>.json, for merging later')
     p.add_argument('--episodes', help="only these episodes, e.g. 0-29,35 (from 'split')")
     p.add_argument('--out', help='cuts file, default <dataset>.cuts.json (or .cuts.<labeller>.json) next to the dataset')
+    p.add_argument('--start-from', help='labels to start from for episodes not labelled yet; default '
+                                        '<dataset>.cuts.auto.json if it exists, "none" for empty')
+    p.add_argument('--thumbs', help='key-frame strips for /review; default <dataset>.review if it exists')
     p.add_argument('--port', type=int, default=8092)
     p.add_argument('--host', default='127.0.0.1', help='0.0.0.0 to let other machines label too')
     a = p.parse_args()
@@ -660,6 +830,12 @@ def main():
     cuts = Cuts(data, a.out or data.root.parent / name)
     if a.labeller:
         cuts.store['labeller'] = a.labeller
+    start = Path(a.start_from) if a.start_from else data.root.parent / f'{data.root.name}.cuts.auto.json'
+    if a.start_from != 'none' and start.is_file() and start.resolve() != cuts.path.resolve():
+        new = cuts.start_from(start)
+        print(f'{len(new)} episodes start from the labels in {start}' + (f': {ranges(new)}' if new else ''), flush=True)
+    thumbs = Path(a.thumbs) if a.thumbs else data.root.parent / f'{data.root.name}.review'
+    thumbs = thumbs.resolve() if thumbs.is_dir() else None
     marks = [{'name': k, 'label': label} for k, label in MARKS]
 
     class Handler(BaseHTTPRequestHandler):
@@ -736,9 +912,24 @@ def main():
                 return self.send(200, self.episode(e)) if e in data.episodes else self.send(404, {'error': 'no episode'})
             if self.path.startswith('/file/'):
                 return self.file(unquote(self.path[len('/file/'):]))
+            if self.path == '/api/review':
+                return self.send(200, {'episodes': cuts.review_list(thumbs)})
+            if self.path.startswith('/thumb/'):
+                name = self.path[len('/thumb/'):]
+                if not thumbs or not re.fullmatch(r'ep_\d+(_marks)?\.jpg', name) or not (thumbs / name).is_file():
+                    return self.send(404, {'error': 'not found'})
+                return self.send(200, (thumbs / name).read_bytes(), 'image/jpeg')
+            if self.path.split('#')[0].split('?')[0] == '/review':
+                return self.send(200, REVIEW_PAGE.encode(), 'text/html; charset=utf-8')
             return self.send(200, PAGE.encode(), 'text/html; charset=utf-8')
 
         def do_POST(self):
+            if self.path.startswith('/api/review/'):
+                e = int(self.path.rsplit('/', 1)[1])
+                body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))) or b'{}')
+                if e not in data.episodes or body.get('review') not in ('ok', 'fix', 'open'):
+                    return self.send(400, {'error': 'bad request'})
+                return self.send(200, cuts.set_review(e, body['review']))
             if not self.path.startswith('/api/cuts/'):
                 return self.send(404, {'error': 'not found'})
             e = int(self.path.rsplit('/', 1)[1])
@@ -752,7 +943,7 @@ def main():
     server = ThreadingHTTPServer((a.host, a.port), Handler)
     server.daemon_threads = True
     print(f'{len(data.episodes)} episodes, cameras {", ".join(data.video_keys) or "none"}; labels go to {cuts.path}', flush=True)
-    print(f'open http://localhost:{a.port}', flush=True)
+    print(f'open http://localhost:{a.port}  (review of automatic labels: http://localhost:{a.port}/review)', flush=True)
     server.serve_forever()
 
 

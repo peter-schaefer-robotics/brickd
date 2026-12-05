@@ -10,6 +10,7 @@ Each piece becomes one episode of <out_dir>/<dataset>_pathA and _pathB, with its
 Nothing is re-encoded: the pieces point into the original video files through their start and end times (LeRobot v3
 stores episodes that way), so the export takes seconds and loses no quality. The video files are hard-linked when
 possible, else copied. Depth streams are left out unless --with-depth; --cameras keeps only some colour cameras.
+Automatic labels (auto_label.py) count only once accepted in the review page, unless --unreviewed.
 Joint data, per-episode and overall statistics are computed for the pieces; image statistics are taken over from
 the source episodes.
 """
@@ -61,7 +62,7 @@ def read_source(root):
     return info, episodes, frames, schema_meta, stats_json
 
 
-def export(root, cuts_path, out_root, path, cameras=None, with_depth=False, link=True):
+def export(root, cuts_path, out_root, path, cameras=None, with_depth=False, link=True, unreviewed=False):
     root, out_root = Path(root).resolve(), Path(out_root).resolve()
     info, episodes, frames, schema_meta, src_stats = read_source(root)
     cuts = json.loads(Path(cuts_path).read_text())['episodes']
@@ -73,6 +74,8 @@ def export(root, cuts_path, out_root, path, cameras=None, with_depth=False, link
     for e in sorted(cuts, key=int):
         c = cuts[e]
         if not c.get('done') or c.get('discard') or int(e) not in episodes or int(e) not in frames:
+            continue
+        if c.get('review') in ('open', 'fix') and not unreviewed:  # automatic labels nobody accepted yet
             continue
         for s in c.get('segments', []):
             if s['name'] in PATHS[path] and s['prompt'] and s['end'] > s['start']:
@@ -152,10 +155,16 @@ def main():
     p.add_argument('--cameras', help='keep only these colour cameras, e.g. top,hand')
     p.add_argument('--with-depth', action='store_true', help='keep the depth streams too')
     p.add_argument('--copy', action='store_true', help='copy the video files instead of hard-linking them')
+    p.add_argument('--unreviewed', action='store_true', help='also automatic labels nobody accepted in the review')
     a = p.parse_args()
+    held = [e for e, c in json.loads(Path(a.cuts).read_text())['episodes'].items()
+            if c.get('done') and not c.get('discard') and c.get('review') in ('open', 'fix')]
+    if held:
+        print(f'{len(held)} episodes with unreviewed automatic labels ' + ('included' if a.unreviewed else
+              'left out (review them, or --unreviewed)') + f': {", ".join(sorted(held, key=int))}', flush=True)
     for path in a.paths.split(','):
         out, n, frames = export(a.dataset, a.cuts, a.out, path.strip(), a.cameras and a.cameras.split(','),
-                                a.with_depth, not a.copy)
+                                a.with_depth, not a.copy, a.unreviewed)
         print(f'path {path}: {n} pieces, {frames} frames ({frames / 30:.0f} s) -> {out}', flush=True)
 
 
