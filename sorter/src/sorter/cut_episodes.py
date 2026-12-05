@@ -87,7 +87,8 @@ class Dataset:
         self.info = json.loads((self.root / 'meta/info.json').read_text())
         self.fps = float(self.info['fps'])
         feats = self.info['features']
-        self.video_keys = [k for k, f in feats.items() if f.get('dtype') == 'video']
+        self.video_keys = [k for k, f in feats.items() if f.get('dtype') == 'video'  # depth maps: no browser plays them
+                           and not (f.get('info') or {}).get('is_depth_map') and not k.endswith('_depth')]
         names = (feats.get('action') or feats.get('observation.state') or {}).get('names') or []
         if isinstance(names, dict):
             names = next(iter(names.values()), [])
