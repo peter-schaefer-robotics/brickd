@@ -91,6 +91,8 @@ TRANSIT_MIN_Z = 0.046    # m: jaw tips on the joint moves with a brick (+ BRICK_
 #                          measured the tips up to 11 mm under the plan while moving (the elbow trails at 60 % torque):
 #                          then the brick's bottom still clears a standing brick (2.4 cm) by ~1 cm
 SAG_ALLOWED = 0.015      # m: a joint move stops if the measured tips fall this far under its planned lowest point
+CONTACT_Z = 0.034        # m: a stalled descent counts as contact only below this (a brick's top with studs: 2.4 cm)
+SAG_MAX_TICKS = 60.0     # the sag correction per joint at most (~5 deg)
 GRIP_DROP = 2.0          # m100: the held reading may fall this much (the relaxed goal is 3 under it: a lost brick
 #                          lets the jaws close those 3 and still reads 6-25, so held = near the reading after the lift)
 SIDE_ROI = (300, 0, 1020, 640)    # x0, y0, x1, y1 in the 1280x720 side picture: where the held brick shows (the
@@ -435,7 +437,10 @@ class Mover:
         if z < min_z:
             raise RuntimeError(f'{what}: the joint move would take the jaw tips down to {z * 100:.1f} cm (limit '
                                f'{min_z * 100:.1f}): not moving')
-        floor = z - SAG_ALLOWED
+        # the arm trails its commands (on the arm at 23:12 the tips were still 2.7 cm under the end of the rise when
+        # the next move began): wait for it, and measure the sag from where it really starts
+        z_start = self.kin.fk(self.catch_up())[0][2]
+        floor = min(z, z_start) - SAG_ALLOWED
         start, n = self.arm.cmd.copy(), max(2, int(seconds / self.a.speed * C.FPS))
         for i, s in enumerate(L.min_jerk(n)):
             t0 = time.monotonic()
@@ -451,6 +456,28 @@ class Mover:
                 break
             self.arm.send(target, max_step_deg)
             self.arm.sleep(1 / C.FPS)
+
+    def catch_up(self, max_s=1.2, tol_ticks=20.0):
+        """Wait (at most max_s) until the measured arm joints are within tol_ticks (~1.8 deg) of the last command, or
+        stop moving. Returns the measured ticks."""
+        t0, prev = time.monotonic(), None
+        while True:
+            meas = self.arm.present()
+            err = np.abs(meas[:4] - self.arm.cmd[:4]).max()
+            still = prev is not None and np.abs(meas[:4] - prev[:4]).max() < 2.0
+            if err <= tol_ticks or (still and time.monotonic() - t0 > 0.3) or time.monotonic() - t0 > max_s or self.a.offline:
+                return meas
+            prev = meas
+            time.sleep(0.05)
+
+    def hold(self, target):
+        """C.Arm.hold_at (sag correction: target + (target - measured) on the four arm joints), but only once the arm
+        has caught up: read 0.3 s after a move, a trailing arm looks like sag and the correction overshoots (offline
+        with a sluggish arm it drove the descent into the floor guard). The correction is capped at SAG_MAX_TICKS."""
+        self.catch_up()
+        corr = self.arm.hold_at(np.asarray(target, float))
+        corr[:4] = np.asarray(target, float)[:4] + np.clip(corr[:4] - np.asarray(target, float)[:4], -SAG_MAX_TICKS, SAG_MAX_TICKS)
+        return corr
 
     def gripper(self):
         return float(self.kin.ticks_to_m100(self.arm.present())[5])
@@ -499,29 +526,47 @@ class Mover:
         info)."""
         kin, arm = self.kin, self.arm
         start = plan['ticks'][0]
-        corrected = arm.hold_at(start)
+        corrected = self.hold(start)
         sag = np.zeros(6)
         sag[:4] = corrected[:4] - start[:4]
         z_plan = [kin.fk(t)[0][2] for t in plan['ticks']]
-        stuck, above, info = None, 0, {}
+        stuck, info, hist, rows, t_start = None, {}, [], [], time.monotonic()
+        self.trace = rows  # per tick: time, phase, planned / commanded / measured jaw-tip height (run() saves it)
+        info['sag_ticks'] = sag[:4].round(1).tolist()
         lift = [k for k, ph in enumerate(plan['phase']) if ph == 'lift']
+        down = [k for k, ph in enumerate(plan['phase']) if ph == 'descend']
+        z_bottom = z_plan[down[-1]] if down else z_plan[0]
         for k, (tgt, ph) in enumerate(zip(plan['ticks'], plan['phase'])):
             if ph != 'still' and ph != 'correct' and ph != 'descend':
                 break
             t0 = time.monotonic()
             z_meas = kin.fk(arm.present())[0][2]
+            hist.append(z_meas)
             goal = tgt + sag
-            if ph == 'descend' and stuck is None and k >= 4:
-                above = above + 1 if z_meas - z_plan[k - 4] > 0.003 else 0
-                if above >= 2:
-                    stuck = arm.cmd.copy()
-                    info['contact_stop_cm'] = round(float(z_meas) * 100, 2)
-                    self.say(f'    contact stop at {z_meas * 100:.1f} cm (plan {z_plan[k] * 100:.1f})')
+            # Contact: the jaw tips stopped going down (under 1 mm in 5 ticks) at least 8 mm over the plan, low enough
+            # to sit on a brick. The IK teacher's test (3 mm over the plan of 4 ticks before) fired at 4.6 cm on the
+            # arm at 23:12: the arm had not started down yet (it trails its commands at half speed).
+            if (ph == 'descend' and stuck is None and z_meas < CONTACT_Z and len(hist) >= 6
+                    and z_meas - z_plan[k] > 0.008 and hist[-6] - z_meas < 0.001):
+                stuck = arm.cmd.copy()
+                info['contact_stop_cm'] = round(float(z_meas) * 100, 2)
+                self.say(f'    contact stop at {z_meas * 100:.1f} cm (plan {z_plan[k] * 100:.1f})')
             if stuck is not None:
                 goal = np.append(stuck[:5], goal[5])
-            arm.send(goal)
+            safe, _, _ = arm.send(goal)
+            rows.append((round(t0 - t_start, 3), ph, round(z_plan[k] * 100, 2), round(float(kin.fk(safe)[0][2]) * 100, 2),
+                         round(float(z_meas) * 100, 2)))
             arm.sleep(max(0.0, 1 / C.FPS - (time.monotonic() - t0)))
+        if stuck is None and not self.a.offline:  # let the trailing arm arrive at the bottom before the jaws close
+            t1, prev = time.monotonic(), None
+            while time.monotonic() - t1 < 1.5:
+                zm = kin.fk(arm.present())[0][2]
+                if zm - z_bottom < 0.003 or (prev is not None and abs(prev - zm) < 0.0005):
+                    break
+                prev = zm
+                time.sleep(0.05)
         info['bottom_cm'] = round(float(kin.fk(arm.present())[0][2]) * 100, 2)
+        info['bottom_plan_cm'] = round(float(z_bottom) * 100, 2)
         info['jaws_stopped_at'] = self.settle_close()
         shut = self.grip_ticks(GRIP_SHUT)
         z_stuck = kin.fk(stuck)[0][2] if stuck is not None else None
@@ -911,6 +956,10 @@ def run(a):
             teacher.go_above(arm, plan['start_xyz'], plan['start_yaw'], plan['grip_open'], plan['q0'],
                              final=plan['ticks'][0], path=plan['approach'])
             held, g, ginfo = mv.grasp(plan)
+            with open(a.out / 'runs' / f'{run_id}_grasp_b{idx:02d}_{datetime.now():%H%M%S}.csv', 'w', newline='') as f_:
+                w_ = csv.writer(f_)
+                w_.writerow(['t', 'phase', 'z_plan_cm', 'z_command_cm', 'z_measured_cm'])
+                w_.writerows(getattr(mv, 'trace', []))
             if not held:
                 fails += 1
                 misses.append(np.asarray(b['xy'], float))
@@ -927,7 +976,7 @@ def run(a):
             teacher.rise(arm)
             mv.joint_move(mv.pose(LOAD), 2.0, TRANSIT_MIN_Z + BRICK_HANG, 'up to the loading pose')
             mv.joint_move(np.append(st_ticks[:5], arm.cmd[5]), 3.0, TRANSIT_MIN_Z + BRICK_HANG, 'to the station')
-            arm.hold_at(np.append(st_ticks[:5], arm.cmd[5]))
+            mv.hold(np.append(st_ticks[:5], arm.cmd[5]))
             g0 = mv.gripper_median(5)
 
             def in_jaws(gg):  # the relaxed goal is 3 under the reading: a lost brick lets the jaws close those 3
@@ -1015,7 +1064,7 @@ def capture(a, arm, kin, cams, mv, groups, run_id, idx, b, g_grasp, say):
         first[5] = arm.cmd[5]
         turn = np.abs(first[:5] - arm.cmd[:5]).max() / TPD
         mv.joint_move(first, max(1.0, 1.875 * turn / a.roll_speed), clear, f'to tilt {tilt:+.0f} deg', fast)
-        corr = arm.hold_at(first)  # sag corrected at this tilt
+        corr = mv.hold(first)  # sag corrected at this tilt
         if home is None and tilt == 0:
             home = corr.copy()
             home[4] = q[4]
