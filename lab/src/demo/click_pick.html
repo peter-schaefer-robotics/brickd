@@ -27,6 +27,7 @@
             <option>4</option><option>5</option><option>6</option>
           </select>
         </label>
+        <label class="checkbox"><input id="mixed-bricks" type="checkbox" disabled> Mixed pieces</label>
         <button id="reset" type="submit" disabled>Reset scene</button>
         <button id="randomize" type="button" disabled>Randomize</button>
         <button id="enroll" type="button" hidden>Enroll normal object</button>
@@ -39,16 +40,31 @@
         <div><strong id="phase">Loading</strong><p id="message">Connecting to MuJoCo…</p></div>
       </div>
       <div class="targets" id="targets" aria-label="Pick a brick using the keyboard"></div>
-      <div class="mode"><span>Controller</span><strong>SmolVLA</strong></div>
+      <div class="policy-controls">
+        <label for="max-steps">Trial step limit
+          <input id="max-steps" type="number" min="1" step="1" required disabled>
+        </label>
+        <label for="flow-steps" title="Denoising iterations per action chunk">Flow steps per inference
+          <input id="flow-steps" type="number" min="1" step="1" required disabled>
+        </label>
+      </div>
     </section>
 
     <section class="workbench" aria-label="Simulation cameras">
       <figure>
         <figcaption><span>Overhead camera</span><span class="caption-detail">Click to select</span></figcaption>
         <div id="pick-area" class="view">
-          <img id="top" alt="Overhead camera showing the arm, bricks and receptacles">
+          <img id="overhead" alt="Straight-down view of the arm, bricks and receptacles">
           <div id="markers" aria-hidden="true"></div>
         </div>
+      </figure>
+      <figure>
+        <figcaption><span>Top policy input</span><span class="caption-detail">RGB-D projection</span></figcaption>
+        <div class="view"><img id="top" alt="The flat RGB-D projection used by the policy"></div>
+      </figure>
+      <figure>
+        <figcaption><span>Wrist camera</span></figcaption>
+        <div class="view"><img id="wrist" alt="View from the camera mounted on the arm's wrist"></div>
       </figure>
       <figure>
         <figcaption><span>Inspection camera</span></figcaption>

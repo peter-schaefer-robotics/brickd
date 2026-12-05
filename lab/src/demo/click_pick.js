@@ -1,13 +1,17 @@
 "use strict";
 
-const topImage = document.querySelector("#top");
-const inspect = document.querySelector("#inspect");
+const cameras = Object.fromEntries(
+  ["overhead", "top", "wrist", "inspect"].map(name => [name, document.getElementById(name)]),
+);
 const area = document.querySelector("#pick-area");
 const markers = document.querySelector("#markers");
 const targets = document.querySelector("#targets");
 const setup = document.querySelector("#setup");
 const seed = document.querySelector("#seed");
 const count = document.querySelector("#count");
+const mixedBricks = document.querySelector("#mixed-bricks");
+const maxSteps = document.querySelector("#max-steps");
+const flowSteps = document.querySelector("#flow-steps");
 const reset = document.querySelector("#reset");
 const randomize = document.querySelector("#randomize");
 const summary = document.querySelector("#summary");
@@ -31,6 +35,9 @@ function updateControls() {
   const ready = !busy && state.phase === "ready";
   seed.disabled = busy;
   count.disabled = busy;
+  mixedBricks.disabled = busy;
+  maxSteps.disabled = busy;
+  flowSteps.disabled = busy;
   reset.disabled = busy;
   randomize.disabled = busy;
   enroll.hidden = !state.enrollment_enabled;
@@ -45,7 +52,7 @@ function showTrials(trials) {
   if (trials.length) {
     const placed = trials.filter(trial => trial.outcome === "Placed").length;
     summary.textContent = `${placed} / ${trials.length} placed · ${Math.round(100 * placed / trials.length)}% success`;
-  }
+  } else summary.textContent = "No trials yet.";
   rows.replaceChildren();
   for (const trial of trials.slice(-10).reverse()) {
     const row = rows.insertRow();
@@ -58,20 +65,31 @@ function showTrials(trials) {
 }
 
 function display(next) {
-  if (next.revision < state.revision) return;
-  const sceneChanged = next.generation !== state.generation;
+  const instanceChanged = next.instance !== state.instance;
+  if (!instanceChanged && next.revision < state.revision) return;
+  const sceneChanged = instanceChanged || next.generation !== state.generation;
   const refreshTargets = next.phase !== state.phase || sceneChanged;
-  if ((state.trials?.length ?? 0) !== next.trials.length) showTrials(next.trials);
+  if (instanceChanged || state.trials?.length !== next.trials.length) showTrials(next.trials);
+  if (instanceChanged) {
+    maxSteps.max = next.max_trial_steps;
+    maxSteps.value = next.max_steps;
+    flowSteps.max = next.max_flow_steps;
+  }
+  if ((instanceChanged || state.flow_steps == null) && next.flow_steps != null) {
+    flowSteps.value = next.flow_steps;
+  }
   state = next;
-  if (state.top) topImage.src = `data:image/jpeg;base64,${state.top}`;
-  if (state.inspect) inspect.src = `data:image/jpeg;base64,${state.inspect}`;
-  const title = state.phase === "running" ? `Picking brick ${state.selected} · Tick ${state.tick ?? 0} / 360 · ${state.fsm_phase ?? "SORT"} · ${state.inferring ? "Inferring…" : `${state.chunk_latency_ms ?? "–"} ms/chunk`}` : labels[state.phase];
+  for (const [name, image] of Object.entries(cameras)) {
+    if (state[name]) image.src = `data:image/jpeg;base64,${state[name]}`;
+  }
+  const title = state.phase === "running" ? `Picking brick ${state.selected} · Step ${state.tick ?? 0} / ${state.max_steps} · ${state.fsm_phase ?? "SORT"} · ${state.inferring ? "Inferring…" : `${state.chunk_latency_ms ?? "–"} ms/chunk`}` : labels[state.phase];
   if (phase.textContent !== title) phase.textContent = title;
   if (message.textContent !== state.message) message.textContent = state.message;
   light.dataset.phase = state.phase;
   if (sceneChanged) {
     seed.value = state.seed;
     count.value = state.count;
+    mixedBricks.checked = state.mixed_bricks;
   }
   if (refreshTargets) {
     markers.replaceChildren();
@@ -98,7 +116,7 @@ function display(next) {
 
 async function poll() {
   try {
-    const response = await fetch(`/api/state?after=${state.revision}`);
+    const response = await fetch(`/api/state?after=${state.revision}&instance=${state.instance ?? ""}`);
     if (response.ok && response.status !== 204) display(await response.json());
     if (!response.ok) throw new Error("Could not read simulation state.");
   } catch {
@@ -133,24 +151,27 @@ async function submit(path, data) {
 function pick(x, y) {
   if (state.phase !== "ready") return;
   if (enrolling) { enrolling = false; submit("/api/enroll_object", { x, y, confirm_normal: true }); }
-  else submit("/api/pick", { x, y });
+  else if (maxSteps.reportValidity() && flowSteps.reportValidity()) {
+    submit("/api/pick", { x, y, max_steps: maxSteps.valueAsNumber, flow_steps: flowSteps.valueAsNumber });
+  }
 }
 
 enroll.addEventListener("click", () => { enrolling = !enrolling; updateControls(); });
 area.addEventListener("click", (event) => {
-  if (!topImage.complete || !topImage.naturalWidth) return;
-  const rect = topImage.getBoundingClientRect();
+  if (!cameras.overhead.complete || !cameras.overhead.naturalWidth) return;
+  const rect = cameras.overhead.getBoundingClientRect();
   pick((event.clientX - rect.left) / rect.width, (event.clientY - rect.top) / rect.height);
 });
 
 setup.addEventListener("submit", event => {
   event.preventDefault();
-  submit("/api/reset", { seed: seed.valueAsNumber, count: Number(count.value) });
+  submit("/api/reset", { seed: seed.valueAsNumber, count: Number(count.value), mixed_bricks: mixedBricks.checked });
 });
 count.addEventListener("change", () => setup.requestSubmit());
-randomize.addEventListener("click", () => submit("/api/randomize", { count: Number(count.value) }));
+mixedBricks.addEventListener("change", () => setup.requestSubmit());
+randomize.addEventListener("click", () => submit("/api/randomize", { count: Number(count.value), mixed_bricks: mixedBricks.checked }));
 exportTrials.addEventListener("click", () => {
-  const columns = ["seed", "count", "target", "label", "outcome", "lift_mm", "reason"];
+  const columns = ["seed", "count", "target", "label", "outcome", "lift_mm", "reason", "kind", "mixed_bricks", "max_steps", "flow_steps"];
   const escapeCell = value => `"${String(value).replaceAll('"', '""')}"`;
   const lines = [columns.join(","), ...state.trials.map(trial => columns.map(key => escapeCell(trial[key])).join(","))];
   const url = URL.createObjectURL(new Blob([lines.join("\r\n")], { type: "text/csv" }));

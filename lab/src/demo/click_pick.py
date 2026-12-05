@@ -21,6 +21,7 @@ from src.common import target_prompt
 from src.control.fsm import Decision, Phase
 from src.control.policy import PolicyRunner
 from src.control.run_sim import SimExecutor
+from src.perception.canonical_view import CanonicalView
 from src.perception.detector import GTDetector
 from src.sim.env import SO101Env
 from src.sim.geometry import exposed
@@ -33,6 +34,10 @@ FILES = {
 }
 DEFAULT_SEED = 91005
 DEFAULT_COUNT = 4
+DEFAULT_TRIAL_STEPS = 360
+MAX_TRIAL_STEPS = 3600
+MAX_FLOW_STEPS = 100
+BOX_BRICKS = {"brick_2x2": 1.0, "brick_2x4": 1.0}
 logger = logging.getLogger(__name__)
 
 
@@ -46,17 +51,34 @@ def jpeg(image):
 
 
 class Simulation:
-    def __init__(self, checkpoint, dino_ir=None, dino_device="GPU", wrist="grayscale", device="auto"):
+    def __init__(self, checkpoint, dino_ir=None, dino_device="GPU", wrist="grayscale", device="auto", flow_steps=None, *, image_codec=None, inference_horizon=10):
         self.checkpoint = checkpoint
-        self.dino_ir=dino_ir;self.dino_device=dino_device;self.wrist=wrist;self.device=device;self.reference_crops=[];self.enroll_seen=set();self.memory=None
+        self.image_codec = image_codec
+        self.inference_horizon = inference_horizon
+        self.flow_steps=flow_steps;self.dino_ir=dino_ir;self.dino_device=dino_device;self.wrist=wrist;self.device=device;self.reference_crops=[];self.enroll_seen=set();self.memory=None
+        # A separate, straight-down view for selection. Policy inputs use the calibrated cameras.
+        import mujoco as mj
+
+        self.overhead = mj.MjvCamera()
+        self.overhead.lookat[:] = (0.22, 0.0, 0.0)
+        self.overhead.distance = 0.50
+        self.overhead.azimuth = 180
+        self.overhead.elevation = -90
+        self.overhead.orthographic = True
         self.lock = Lock()
         self.commands = Queue()
         self.state = {
             "phase": "loading",
+            "instance": f"{randbits(64):016x}",
             "revision": 0,
             "generation": 0,
             "seed": DEFAULT_SEED,
             "count": DEFAULT_COUNT,
+            "mixed_bricks": False,
+            "max_steps": DEFAULT_TRIAL_STEPS,
+            "flow_steps": flow_steps,
+            "max_trial_steps": MAX_TRIAL_STEPS,
+            "max_flow_steps": MAX_FLOW_STEPS,
             "targets": [],
             "trials": [],
             "selected": None,
@@ -82,15 +104,19 @@ class Simulation:
                 return "The scene changed. Try again on the current view."
             if path in {"/api/reset", "/api/randomize"}:
                 count = request.get("count")
+                mixed_bricks = request.get("mixed_bricks", self.state["mixed_bricks"])
                 seed = randbits(32) if path == "/api/randomize" else request.get("seed")
                 if type(count) is not int or not 1 <= count <= SCATTER_CAPACITY:
                     return f"Choose between 1 and {SCATTER_CAPACITY} bricks."
                 if type(seed) is not int or not 0 <= seed < 2**32:
                     return "Enter a seed between 0 and 4294967295."
+                if type(mixed_bricks) is not bool:
+                    return "Mixed bricks must be on or off."
                 self.state = {
                     **self.state,
                     "seed": seed,
                     "count": count,
+                    "mixed_bricks": mixed_bricks,
                     "phase": "loading",
                     "selected": None,
                     "message": "Resetting the scene…",
@@ -98,7 +124,7 @@ class Simulation:
                     "generation": self.state["generation"] + 1,
                     "revision": self.state["revision"] + 1,
                 }
-                self.commands.put(("reset", (seed, count)))
+                self.commands.put(("reset", (seed, count, mixed_bricks)))
                 return None
 
             if self.state["phase"] != "ready":
@@ -119,14 +145,26 @@ class Simulation:
                 if len(self.reference_crops)>=10:return "Reference bank already has 10 crops; restart to enroll a different object type."
                 self.state={**self.state,"phase":"loading","revision":self.state["revision"]+1,"message":"Capturing normal reference…"}
                 self.commands.put(("enroll",target));return None
+            max_steps = request.get("max_steps", self.state["max_steps"])
+            flow_steps = request.get("flow_steps", self.state["flow_steps"])
+            if type(max_steps) is not int or not 1 <= max_steps <= MAX_TRIAL_STEPS:
+                return f"Enter a trial step limit between 1 and {MAX_TRIAL_STEPS}."
+            if type(flow_steps) is not int or not 1 <= flow_steps <= MAX_FLOW_STEPS:
+                return f"Enter flow steps between 1 and {MAX_FLOW_STEPS}."
             self.state = {
                 **self.state,
                 "phase": "running",
                 "selected": target["label"],
+                "max_steps": max_steps,
+                "flow_steps": flow_steps,
+                "tick": 0,
+                "fsm_phase": "SORT",
+                "chunk_latency_ms": None,
+                "inferring": False,
                 "message": f"Picking brick {target['label']}…",
                 "revision": self.state["revision"] + 1,
             }
-            self.commands.put(("pick", target))
+            self.commands.put(("pick", (target, max_steps, flow_steps)))
             return None
 
     def run(self):
@@ -137,14 +175,24 @@ class Simulation:
 
             torch.set_num_threads(min(12, os.cpu_count() or 4))
             cv2.setNumThreads(1)
-            dev = ("cuda" if torch.cuda.is_available() else "cpu") if self.device == "auto" else self.device
-            self.runner = PolicyRunner(self.checkpoint, device=dev, self_contained=True)
+            gpu_available = torch.cuda.is_available()
+            if self.device == "cuda" and not gpu_available:
+                raise RuntimeError("GPU inference requested, but PyTorch cannot access a GPU")
+            dev = ("cuda" if gpu_available else "cpu") if self.device == "auto" else self.device
+            self.runner = PolicyRunner(
+                self.checkpoint, device=dev, self_contained=True,
+                flow_steps=self.flow_steps, image_codec=self.image_codec,
+            )
+            if self.inference_horizon > self.runner.cfg.chunk_size:
+                raise ValueError("The inference horizon exceeds the checkpoint's action chunk size")
+            self.runner.cfg.n_action_steps = max(self.runner.cfg.n_action_steps, self.inference_horizon)
+            self.publish(flow_steps=self.flow_steps or self.runner.cfg.num_steps)
             if self.dino_ir:
                 from src.perception.inspection_planner import PatchMemory,DinoOVEncoder
                 self.memory=PatchMemory(DinoOVEncoder(self.dino_ir,self.dino_device))
             env = SO101Env(dr_profile="nominal", held_out=True,wrist_color_mode=self.wrist)
-            env.cfg["brick"]["kinds"] = {"brick_2x2": 1.0, "brick_2x4": 1.0}  # normal blocks only
-            scene = (DEFAULT_SEED, DEFAULT_COUNT)
+            self.mixed_kinds = env.cfg["brick"]["kinds"]
+            scene = (DEFAULT_SEED, DEFAULT_COUNT, False)
             while True:
                 try:
                     self.reset(env, scene)
@@ -165,7 +213,7 @@ class Simulation:
                     scene = value
                     continue
                 try:
-                    self.pick(env, value)
+                    self.pick(env, *value)
                 except Exception:
                     logger.exception("Pick failed")
                     self.publish(
@@ -186,12 +234,34 @@ class Simulation:
             if env is not None:
                 env.close()
 
+    def camera_frames(self, env):
+        frames = {}
+        for name in ("overhead", "wrist", "inspect"):
+            camera = self.overhead if name == "overhead" else name
+            env.renderer.update_scene(env.data, camera=camera)
+            rgb = env.renderer.render()
+            if name == "wrist" and env.wrist_color_mode == "grayscale":
+                rgb = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+                rgb = cv2.cvtColor(rgb, cv2.COLOR_GRAY2RGB)
+            frames[name] = jpeg(rgb)
+        return frames
+
     def reset(self, env, scene):
-        seed, count = scene
+        seed, count, mixed_bricks = scene
+        env.cfg["brick"]["kinds"] = self.mixed_kinds if mixed_bricks else BOX_BRICKS
         obs, _ = env.reset(seed=seed, options={"task": 2, "brick_count": count})
-        rgb, _, seg, _, _ = env.camera("top", noise=False)
+        top = CanonicalView(**env.cfg["canonical_view"]).render(
+            obs["observation.images.top"], obs["top_depth"], obs["top_K"], obs["top_T"],
+        )
+        env.renderer.update_scene(env.data, camera=self.overhead)
+        overhead = jpeg(env.renderer.render())
+        env.renderer.enable_segmentation_rendering()
+        try:
+            seg = env.renderer.render()
+        finally:
+            env.renderer.disable_segmentation_rendering()
         masks = {d.source_id: d.mask for d in GTDetector(env.model).detect(seg)}
-        hit_map = np.zeros(rgb.shape[:2], dtype=np.uint8)
+        hit_map = np.zeros(seg.shape[:2], dtype=np.uint8)
         targets = []
         h, w = hit_map.shape
         for brick in env.rnd.bricks:
@@ -203,6 +273,7 @@ class Simulation:
             targets.append(
                 {
                     "id": brick.name,
+                    "kind": brick.kind,
                     "label": chr(ord("A") + len(targets)),
                     "x": (int(x[nearest]) + 0.5) / w,
                     "y": (int(y[nearest]) + 0.5) / h,
@@ -216,8 +287,9 @@ class Simulation:
             selected=None,
             tick=0,
             message="Click any visible brick in the overhead view.",
-            top=jpeg(rgb),
-            inspect=jpeg(obs["observation.images.inspect"]),
+            overhead=overhead,
+            top=jpeg(top),
+            **{name: jpeg(obs[f"observation.images.{name}"]) for name in ("wrist", "inspect")},
         )
 
     def enroll(self,env,target):
@@ -233,22 +305,11 @@ class Simulation:
         if len(candidate)>=5:self.memory.fit(candidate)
         self.reference_crops=candidate;self.enroll_seen.add(key)
         self.publish(phase='ready',enrollment_count=len(candidate),message=f'{len(candidate)}/5–10 normal crops captured. '+('Reference bank fitted.' if len(candidate)>=5 else 'Randomize or select another normal object.'))
-    def pick(self, env, target):
+    def pick(self, env, target, max_steps, flow_steps):
         brick_id = target["id"]
         initial_z = env.brick_position(brick_id)[2]
         lift = 0.0
-
-        def camera_frames():
-            for name in ("top", "inspect"):
-                env.renderer.update_scene(env.data, camera=name)
-                yield jpeg(env.renderer.render())
-
-        base = []
-
-        def rel(t):
-            if not base:
-                base.append(t)
-            return t - base[0]
+        start_frame = env.frame
 
         period = 1.0 / env.fps
         deadline = [time.monotonic()]
@@ -264,12 +325,19 @@ class Simulation:
             lift = max(lift, float(env.brick_position(brick_id)[2] - initial_z))
             if env.frame % 3:
                 return
-            top, inspect = camera_frames()
-            self.publish(top=top, inspect=inspect, tick=rel(env.frame))
+            self.publish(**self.camera_frames(env), tick=env.frame - start_frame)
 
         self.runner.rng.manual_seed(env.seed_value)
+        self.runner.flow_steps = flow_steps
         executor = SimExecutor(
-            env, "smolvla_multitask", self.runner, on_policy_tick=frame, sort_limit=360, on_chunk=lambda tick,phase,latency:self.publish(tick=rel(tick), fsm_phase=phase, chunk_latency_ms=None if latency is None else round(latency*1000), inferring=latency is None)
+            env, "smolvla_multitask", self.runner, on_policy_tick=frame,
+            sort_limit=max_steps, inference_horizon=self.inference_horizon,
+            on_policy_observation=lambda obs: self.publish(top=jpeg(obs["observation.images.top"])),
+            on_chunk=lambda tick, phase, latency: self.publish(
+                tick=tick - start_frame, fsm_phase=phase,
+                chunk_latency_ms=None if latency is None else round(latency * 1000),
+                inferring=latency is None,
+            ),
         )
         if self.memory is not None and self.memory.bank is not None:
             from src.perception.anomaly import AnomalyFusion
@@ -298,7 +366,7 @@ class Simulation:
             detail = executor.guard.fault or (
                 "Placement verified"
                 if success
-                else "No placement within the 360-step limit"
+                else f"No placement within the {max_steps}-step limit"
             )
         wrong = [
             brick.name
@@ -313,11 +381,11 @@ class Simulation:
             if success
             else detail
         )
-        top, inspect = camera_frames()
         self.publish(
             phase="success" if success else "failed",
             message=message,
-            tick=rel(env.frame),
+            tick=env.frame - start_frame,
+            inferring=False,
             trials=[
                 *self.state["trials"],
                 {
@@ -328,10 +396,13 @@ class Simulation:
                     "outcome": "Placed" if success else "Miss",
                     "lift_mm": round(lift * 1000, 1),
                     "reason": detail,
+                    "kind": target["kind"],
+                    "mixed_bricks": self.state["mixed_bricks"],
+                    "max_steps": max_steps,
+                    "flow_steps": flow_steps,
                 },
             ],
-            top=top,
-            inspect=inspect,
+            **self.camera_frames(env),
         )
 
 
@@ -372,7 +443,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/state":
             with self.server.sim.lock:
                 state = self.server.sim.state
-            if query == f"after={state['revision']}":
+            if query in (
+                f"after={state['revision']}",
+                f"after={state['revision']}&instance={state['instance']}",
+            ):
                 self.respond(HTTPStatus.NO_CONTENT, b"")
                 return
             self.send_json(HTTPStatus.OK, state)
@@ -412,11 +486,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=18766)
     parser.add_argument("--checkpoint", required=True, type=Path)
-    parser.add_argument("--dino-ir",type=Path);parser.add_argument("--dino-device",default="GPU");parser.add_argument("--wrist-color-mode",choices=["rgb","grayscale"],default="rgb");parser.add_argument("--device",choices=["auto","cuda","cpu"],default="auto")
+    parser.add_argument("--dino-ir",type=Path);parser.add_argument("--dino-device",default="GPU");parser.add_argument("--wrist-color-mode",choices=["rgb","grayscale"],default="rgb");parser.add_argument("--device",choices=["auto","cuda","cpu"],default="auto");parser.add_argument("--flow-steps",type=int,default=None)
+    parser.add_argument("--image-codec", choices=["yuv420p"])
+    parser.add_argument("--inference-horizon", type=int, default=10)
     parser.add_argument(
         "--auth-file", type=Path, help="File containing one username:password line"
     )
     args = parser.parse_args()
+    if args.inference_horizon < 1:
+        parser.error("--inference-horizon must be positive")
+    if args.flow_steps is not None and not 1 <= args.flow_steps <= MAX_FLOW_STEPS:
+        parser.error(f"--flow-steps must be between 1 and {MAX_FLOW_STEPS}")
     expected = None
     if args.auth_file:
         credentials = args.auth_file.read_bytes().strip()
@@ -430,7 +510,11 @@ def main():
             parser.error(f'Port {args.port} already in use; check ss -ltnp or stop previous click_pick server (this PID {os.getpid()})')
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
         server.authorization = expected
-        server.sim = Simulation(args.checkpoint.resolve(),args.dino_ir,args.dino_device,args.wrist_color_mode,args.device)
+        server.sim = Simulation(
+            args.checkpoint.resolve(), args.dino_ir, args.dino_device,
+            args.wrist_color_mode, args.device, args.flow_steps,
+            image_codec=args.image_codec, inference_horizon=args.inference_horizon,
+        )
         worker = Thread(target=server.sim.run, daemon=True)
         worker.start()
         print(

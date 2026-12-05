@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SO-101 VLA Playground</title>
+<style>
+:root{--bg:#f6f6f3;--panel:#fff;--ink:#1d1d1b;--mute:#6b6b66;--line:#e2e1dc;--accent:#2457d6;--ok:#16803c;--bad:#b42318}
+@media (prefers-color-scheme:dark){:root{--bg:#141413;--panel:#1e1e1c;--ink:#ecebe6;--mute:#9a998f;--line:#33332f;--accent:#7aa2ff;--ok:#4ade80;--bad:#f87171}}
+*{box-sizing:border-box}body{margin:0;font:14px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+header{display:flex;gap:16px;align-items:baseline;padding:14px 20px;border-bottom:1px solid var(--line)}
+h1{font-size:17px;margin:0}#status{color:var(--mute)}#phase{font-weight:600}
+main{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:16px;padding:16px 20px}
+@media (max-width:900px){main{grid-template-columns:1fr}}
+.cams{display:grid;grid-template-columns:2fr 1fr;gap:8px}.cams .side{display:grid;gap:8px}
+figure{margin:0;background:var(--panel);border:1px solid var(--line);border-radius:8px;overflow:hidden}
+figure img{display:block;width:100%;aspect-ratio:4/3;object-fit:cover;background:#000}
+figcaption{font-size:12px;color:var(--mute);padding:4px 8px}
+section{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin-bottom:12px}
+h2{font-size:13px;margin:0 0 8px;text-transform:uppercase;letter-spacing:.04em;color:var(--mute)}
+label{display:block;font-size:12px;color:var(--mute);margin:6px 0 2px}
+input,select,textarea,button{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;width:100%}
+textarea{min-height:64px;resize:vertical}.row{display:flex;gap:8px}.row>*{flex:1}
+button{cursor:pointer;background:var(--accent);color:#fff;border:0;font-weight:600;margin-top:8px}
+button.secondary{background:transparent;color:var(--ink);border:1px solid var(--line)}button:disabled{opacity:.45;cursor:default}
+.chips{display:flex;flex-wrap:wrap;gap:6px}.chips button{width:auto;margin:0;padding:3px 8px;font-weight:400;font-size:12px;background:transparent;color:var(--ink);border:1px solid var(--line)}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:8px}.stat{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px}
+.stat b{display:block;font-size:18px;font-variant-numeric:tabular-nums}.stat span{font-size:11px;color:var(--mute)}
+pre{font-size:11px;margin:0;white-space:pre-wrap;max-height:220px;overflow:auto;color:var(--mute)}
+.mono{font:11px ui-monospace,monospace;color:var(--mute);word-break:break-all}.err{color:var(--bad)}
+</style></head><body>
+<header><h1>SO-101 VLA Playground</h1><span id="phase">…</span><span id="status"></span></header>
+<main>
+<div>
+  <div class="cams">
+    <figure><img id="top" alt="top camera"><figcaption>top camera (model input)</figcaption></figure>
+    <div class="side">
+      <figure><img id="wrist" alt="wrist camera"><figcaption>wrist camera (model input)</figcaption></figure>
+      <figure><img id="inspect" alt="inspect camera"><figcaption>inspect camera (view only)</figcaption></figure>
+    </div>
+  </div>
+  <div class="stats">
+    <div class="stat"><b id="lat">–</b><span>last chunk latency</span></div>
+    <div class="stat"><b id="chunk">–</b><span>chunk</span></div>
+    <div class="stat"><b id="lift">0</b><span>max brick lift (mm)</span></div>
+    <div class="stat"><b id="tick">0</b><span>sim frame (30 fps)</span></div>
+  </div>
+  <section style="margin-top:12px"><h2>Joints</h2>
+    <div class="mono">sim q (deg): <span id="q"></span></div>
+    <div class="mono">model state: <span id="mstate"></span></div>
+    <div class="mono">model action[0]: <span id="mact"></span></div>
+  </section>
+  <section><h2>Log</h2><pre id="log"></pre><pre id="err" class="err"></pre></section>
+</div>
+<div>
+  <section><h2>Prompt</h2>
+    <label for="model">Model</label><select id="model"></select>
+    <label for="prompt">Instruction</label>
+    <textarea id="prompt">pick up the red brick</textarea>
+    <div class="chips" id="chips"></div>
+    <div class="row">
+      <div><label for="chunks">Chunks</label><input id="chunks" type="number" min="1" max="60" value="8"></div>
+      <div><label for="horizon">Steps / chunk</label><input id="horizon" type="number" min="1" max="50" value="15"></div>
+      <div><label for="steps">Flow steps</label><input id="steps" type="number" min="1" max="50" value="10"></div>
+    </div>
+    <label for="conv">Joint convention</label>
+    <select id="conv"><option value="">model default</option><option value="old_deg">old SO-100 degrees</option><option value="m100">LeRobot −100..100</option><option value="deg">LeRobot degrees</option></select>
+    <label><input type="checkbox" id="realtime" checked style="width:auto"> real-time playback</label>
+    <div class="row"><button id="run">Run</button><button id="stop" class="secondary">Stop</button></div>
+    <button id="load" class="secondary">Preload model</button>
+  </section>
+  <section><h2>Scene</h2>
+    <div class="row">
+      <div><label for="seed">Seed (blank = random)</label><input id="seed" type="number"></div>
+      <div><label for="count">Bricks</label><input id="count" type="number" min="1" max="8" value="3"></div>
+    </div>
+    <label><input type="checkbox" id="normal" checked style="width:auto"> normal bricks only (2x2 / 2x4)</label>
+    <button id="reset" class="secondary">Reset scene</button>
+    <div class="mono" id="bricks" style="margin-top:6px"></div>
+  </section>
+</div>
+</main>
+<script>
+const $=id=>document.getElementById(id);let rev=0,st={};
+const CHIPS=["pick up the red brick","pick up the blue brick and put it in the box","grasp the closest block and lift it","move the arm to the left","pick up the lego brick"];
+CHIPS.forEach(c=>{const b=document.createElement('button');b.textContent=c;b.onclick=()=>$('prompt').value=c;$('chips').append(b)});
+async function post(p,b){const r=await fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});if(!r.ok){const j=await r.json().catch(()=>({}));$('err').textContent=j.error||r.statusText}}
+$('run').onclick=()=>{$('err').textContent='';post('/api/run',{model:$('model').value,prompt:$('prompt').value,chunks:+$('chunks').value,horizon:+$('horizon').value,steps:+$('steps').value,convention:$('conv').value||null,realtime:$('realtime').checked})};
+$('stop').onclick=()=>post('/api/stop');
+$('load').onclick=()=>post('/api/load',{model:$('model').value});
+$('reset').onclick=()=>post('/api/reset',{seed:$('seed').value,count:+$('count').value,normal_only:$('normal').checked});
+$('model').onchange=()=>{const p=st.presets[$('model').value];if(p){$('horizon').value=p.horizon;$('steps').value=p.steps}};
+function render(){
+  if(!$('model').options.length&&st.presets){for(const[k,p]of Object.entries(st.presets)){const o=new Option(p.label+(st.available.includes(k)?'':' (downloading…)'),k);$('model').add(o)}$('model').onchange()}
+  for(const c of['top','wrist','inspect'])if(st[c])$(c).src='data:image/jpeg;base64,'+st[c];
+  $('phase').textContent=st.phase+(st.inferring?' · inferring…':'');$('status').textContent=st.message||'';
+  $('lat').textContent=st.latency_ms!=null?st.latency_ms+' ms':'–';$('chunk').textContent=st.chunk??'–';$('lift').textContent=st.lift_mm??0;$('tick').textContent=st.tick??0;
+  $('q').textContent=(st.q||[]).join(', ');$('mstate').textContent=(st.model_state||[]).join(', ');$('mact').textContent=(st.model_action||[]).join(', ');
+  $('log').textContent=(st.log||[]).slice().reverse().join('\n');if(st.error)$('err').textContent=st.error;
+  $('bricks').textContent=(st.bricks||[]).map(b=>b.kind+(b.color?' ('+b.color+')':'')).join(' · ')+(st.seed!=null?'  — seed '+st.seed:'');
+  const busy=st.phase==='running'||st.phase==='loading';$('run').disabled=busy;$('reset').disabled=busy;$('load').disabled=busy;
+}
+async function poll(){try{const r=await fetch('/api/state?after='+rev);if(r.status===200){st=await r.json();rev=st.revision;render()}}catch(e){await new Promise(r=>setTimeout(r,1000))}setTimeout(poll,80)}
+poll();
+</script></body></html>
