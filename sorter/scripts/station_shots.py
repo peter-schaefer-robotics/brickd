@@ -29,6 +29,7 @@ Studio must not use the arm or the cameras meanwhile (no teleop, no recording, n
 import argparse
 import csv
 import os
+import re
 import sys
 import time
 from datetime import datetime
@@ -201,7 +202,13 @@ def main():
         cams.close()
         return
 
-    label, brick, take = a.label, a.brick, 0
+    def last_take(label, brick):  # numbering goes on across runs: nothing is overwritten
+        takes = [int(m.group(1)) for f in (a.out / label).glob(f'{brick}_t*_r*_side.png')
+                 if (m := re.match(rf'{re.escape(brick)}_t(\d+)_r', f.name))]
+        return max(takes, default=0)
+
+    label, brick = a.label, a.brick
+    take = last_take(label, brick)
     log = a.out / 'shots.csv'
     a.out.mkdir(parents=True, exist_ok=True)
     if not log.exists():
@@ -225,8 +232,8 @@ def main():
                 target = station.copy()
                 target[4] = station[4] + r * TICKS_PER_DEG
                 arm.move(target, max(0.15, abs(r - prev) / a.roll_speed), fast)
+                time.sleep(a.settle + 0.002 * abs(r - prev))  # stand still; a long turn needs longer to arrive
                 prev = r
-                time.sleep(a.settle)  # stand still for the picture
                 side, hand = cams.grab()
                 stem = f'{brick}_t{take}_r{int(r):+d}'
                 cv2.imwrite(str(folder / f'{stem}_side.png'), side)
@@ -243,9 +250,11 @@ def main():
             arm.move(arm.ticks(LOAD, GRIP_OPEN), 1.0)
             cmd = input('  Enter = same brick again | b <name> = new brick | l <label> = new class | q = quit: ').strip()
             if cmd.startswith('b '):
-                brick, take = cmd[2:].strip(), 0
+                brick = cmd[2:].strip()
+                take = last_take(label, brick)
             elif cmd.startswith('l '):
                 label = cmd[2:].strip()
+                take = last_take(label, brick)
             elif cmd == 'q':
                 break
     except KeyboardInterrupt:
