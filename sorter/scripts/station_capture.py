@@ -413,7 +413,8 @@ def detect(top_rgb, view, hull, a, done, misses):
     for b in found:  # find_bricks calls everything over 47.7 mm long a 2x4, but the oblique view makes a 2x2 read 43-51
         L_, W_ = b['size_mm']  # mm (aspect 1.0-1.55) and a 2x4 59-75 mm (aspect 1.55-2.5): length and aspect together
         long_ = (L_ >= 55 and L_ / max(W_, 1) >= 1.3) or L_ / max(W_, 1) >= 1.7
-        b['shape'] = '1x2' if W_ < 0.75 * iks.DUPLO_MM else ('2x4' if long_ else '2x2')
+        narrow = W_ < 0.75 * iks.DUPLO_MM or b['area_mm2'] < 1080  # a 1x2 reads ~960 mm2 seen, a 2x2 1170-1400
+        b['shape'] = '1x2' if narrow else ('2x4' if long_ else '2x2')
     plates = plates_in(top_rgb, view)
     for b in found:  # half the long side, m: nominal Duplo sizes (the oblique view adds the side faces: a 2x2 reads
         b['r'] = HALF_LONG.get(b['shape'], max(b['size_mm']) / 2000.0)  # 43-47 mm instead of 32)
@@ -621,7 +622,7 @@ class Mover:
         info['gripper_after_lift'] = round(g, 1)
         return HOLD_MIN <= g <= HOLD_MAX, g, info
 
-    def grasp_s4(self, b, pol, g, cams):
+    def grasp_s4(self, b, pol, g, cams, n_miss=0):
         """The sort demo's grasp (~/sort-fallback, smolvla_grasp_test.py with -c s4, as it ran 22:39-22:59): IK to the
         simulation's start 5.5 cm over the brick's top, then the simulation-trained SmolVLA s4 on the hand picture, 20
         actions per prediction; it counts as closing only below 2 cm, then the jaws are shut and held still until they
@@ -631,8 +632,17 @@ class Mover:
         solver = iks.IK(kin)
         g0 = g.SIM_GRIP_START
         seed = np.append(kin.m100_to_ticks(np.r_[LOAD, 0])[:5], self.grip_ticks(g0))
-        plan = iks.plan_start(solver, b, True, seed, (0.0, 0.0), (0.0, 0.0), iks.BRICK_HEIGHT)
-        info = {'start_target_cm': np.round(plan['target'] * 100, 1).tolist(), 'start_ik_err_mm': round(plan['err_mm'], 1)}
+        b = dict(b)
+        shift = np.zeros(2)
+        if b['shape'] == '1x2':
+            # s4's low point lies 1.1-1.4 cm towards the base from the brick (s4 check, 5.12.); a 2x2 is still between
+            # the jaws, a 1.6 cm narrow 1x2 is not: start 1.2 cm further out
+            shift = 0.012 * np.asarray(b['xy'], float) / np.linalg.norm(b['xy'])
+        if n_miss % 2 == 1 and b['shape'] != '2x2':  # the top view hardly shows which way a 1x2 lies: turn the jaws
+            b['yaw'] = float(b['yaw']) + np.pi / 2
+        plan = iks.plan_start(solver, b, True, seed, (0.0, 0.0), shift, iks.BRICK_HEIGHT)
+        info = {'start_target_cm': np.round(plan['target'] * 100, 1).tolist(), 'start_ik_err_mm': round(plan['err_mm'], 1),
+                'shape': b['shape'], 'shift_cm': np.round(shift * 100, 1).tolist(), 'try': n_miss + 1}
         if plan['err_mm'] > 10:
             info['why'] = 'start out of reach'
             return False, float('nan'), info
@@ -1082,7 +1092,8 @@ def run(a):
             t_b = time.time()
             mv.survey_to_load()
             if a.grasp == 's4':
-                held, g, ginfo = mv.grasp_s4(b, pol, g4, cams)
+                n_miss = int(sum(np.linalg.norm(np.asarray(b['xy']) - m) < 0.03 for m in misses))
+                held, g, ginfo = mv.grasp_s4(b, pol, g4, cams, n_miss)
             else:
                 teacher.go_above(arm, plan['start_xyz'], plan['start_yaw'], plan['grip_open'], plan['q0'],
                                  final=plan['ticks'][0], path=plan['approach'])
