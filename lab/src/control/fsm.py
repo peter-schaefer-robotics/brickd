@@ -17,7 +17,7 @@ class Decision:
     @property
     def target_bin_id(self): return self.destination
 class ScanFSM:
-    def __init__(self,inspect_clean_top=False): self.scanned=False; self.phase=Phase.SCAN; self.attempts={}; self.inspect_clean_top=inspect_clean_top; self.order_mode='greedy';self.joint_route=None
+    def __init__(self,inspect_clean_top=False): self.scanned=False; self.phase=Phase.SCAN; self.attempts={}; self.inspect_clean_top=inspect_clean_top; self.order_mode='greedy';self.joint_route=None; self.known={}  # destinations already established by inspection (re-pick after a slip goes straight to SORT)
     def next(self,graph,fault=None,gripper_xyz=None):
         if fault: self.phase=Phase.RECOVER; return Decision(self.phase,None,None,None)
         if not self.scanned: self.phase=Phase.SCAN; return Decision(self.phase,TASKS[0],None,None)
@@ -35,6 +35,7 @@ class ScanFSM:
         def structural(n): return 'height outlier' in n.get('anomaly_reason','')
         def sort(key):
             n=candidates[key]; status=n['anomaly_status']
+            if key in self.known: return Phase.SORT,(2 if self.known[key]=='bin_good' else 3),self.known[key]
             if status=='REJECT': return Phase.SORT,3,'bin_structural' if structural(n) and 'bin_structural' in graph['bins'] else 'bin_reject'
             if status=='CLEAN_INSPECT' or (status=='CLEAN_TOP' and not self.inspect_clean_top): return Phase.SORT,2,'bin_good'
             return Phase.INSPECT,4,None

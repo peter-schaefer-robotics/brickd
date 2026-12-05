@@ -2,7 +2,7 @@
 import argparse,json,time
 from contextlib import nullcontext
 import numpy as np
-from src.common import config,TASKS,destination_for
+from src.common import config,TASKS,destination_for,PROMPT_PICK,PROMPT_PLACE,PROMPT_COMBINED
 from src.perception.canonical_view import CanonicalView
 from src.sim.geometry import clearance,drop_point,unsorted,safe_on_table
 from src.control.fsm import ScanFSM,Phase
@@ -11,17 +11,18 @@ from src.perception.anomaly import AnomalyFusion,MarkerBaseline,OVAnomaly
 from src.perception.detector import GTDetector,RFDETRDetector,YOLODetector
 
 class SimExecutor:
-    def __init__(self,env,mode='classical_ik',runner=None,detector=None,fusion=None,inspect_clean_top=True,*,on_policy_tick=None,sort_limit=600, on_chunk=None, uncertainty_samples=1, uncertainty_threshold=.12, rtc=False, profiler=None,inference_horizon=20,adaptive_budget=False,semantic_monitor=False,order_mode='greedy',sim_delay_steps=0,on_delayed_state=None,causal=None,shadow_mpc=False):
+    def __init__(self,env,mode='classical_ik',runner=None,detector=None,fusion=None,inspect_clean_top=True,*,on_policy_tick=None,sort_limit=600,pick_limit=300, on_chunk=None, uncertainty_samples=1, uncertainty_threshold=.12, rtc=False, profiler=None,inference_horizon=10,adaptive_budget=False,semantic_monitor=False,order_mode='greedy',sim_delay_steps=0,on_delayed_state=None,causal=None,shadow_mpc=False,oracle_scene=False,on_policy_observation=None):
         from src.sim.ik_teacher import Teacher,IK
         from src.control.robot_interface import SimRobot
         from src.control.safety_watchdog import Watchdog
         import mujoco as mj
-        self.e=env; self.mode=mode; self.runner=runner; self.detector=detector or GTDetector(env.model); self.fusion=fusion or AnomalyFusion(MarkerBaseline()); self.graph=SceneGraph(env.cfg['brick']['height_reject']); self.fsm=ScanFSM(inspect_clean_top); self.teacher=Teacher(env); self.teacher.record=False; self.teacher.obs=env.observe(); self.ik=IK(env); robot=SimRobot(env); robot.connect(); self.robot=robot
+        self.e=env; self.mode=mode; self.runner=runner; self.detector=detector or GTDetector(env.model); self.fusion=fusion or AnomalyFusion(MarkerBaseline()); self.oracle_scene=oracle_scene; self.graph=SceneGraph(1e9 if oracle_scene else env.cfg['brick']['height_reject']); self.fsm=ScanFSM(inspect_clean_top); self.teacher=Teacher(env); self.teacher.record=False; self.teacher.obs=env.observe(); self.ik=IK(env); robot=SimRobot(env); robot.connect(); self.robot=robot
         def fk(q):
             self.ik.d.qpos[:]=env.data.qpos; self.ik.d.qpos[env.qidx]=q; mj.mj_forward(env.model,self.ik.d); return self.ik.d.site_xpos[env.site].copy()
         self.guard=Watchdog(robot,env.limits,fk)
         self.guard.fk=fk; self.teacher.watchdog=self.guard; self.policy_latencies=[]
-        self.on_policy_tick=on_policy_tick; self.sort_limit=sort_limit; self.on_chunk=on_chunk; self.uncertainty_samples=uncertainty_samples; self.uncertainty_threshold=uncertainty_threshold; self.rtc=rtc; self.profiler=profiler; self.inference_horizon=inference_horizon; self.adaptive_budget=adaptive_budget; self.sim_delay_steps=sim_delay_steps; self.on_delayed_state=on_delayed_state; self.causal=causal; self.shadow_mpc=shadow_mpc; self.vla_actions=0; self.fsm.order_mode=order_mode; self.fsm.joint_route=self.joint_route
+        self.on_policy_observation = on_policy_observation
+        self.on_policy_tick=on_policy_tick; self.sort_limit=sort_limit; self.pick_limit=pick_limit; self.recoverable=False; self.failure=None; self.on_chunk=on_chunk; self.uncertainty_samples=uncertainty_samples; self.uncertainty_threshold=uncertainty_threshold; self.rtc=rtc; self.profiler=profiler; self.inference_horizon=inference_horizon; self.adaptive_budget=adaptive_budget; self.sim_delay_steps=sim_delay_steps; self.on_delayed_state=on_delayed_state; self.causal=causal; self.shadow_mpc=shadow_mpc; self.vla_actions=0; self.fsm.order_mode=order_mode; self.fsm.joint_route=self.joint_route
         from src.control.semantic_monitor import SemanticMonitor
         self.semantic=SemanticMonitor() if semantic_monitor else None
         self.previous_tcp=None; self.semantic_event=None; self.previous_grip=None; self.carrying=False
@@ -43,10 +44,23 @@ class SimExecutor:
         with self.stage('detector',getattr(self.detector,'device','CPU')):return self.detector.detect(seg if isinstance(self.detector,GTDetector) else rgb)
     def prepare_policy(self,obs):
         with self.stage('canonical_view'):
-            if self.causal is not None:return self.causal.prepare(self.conditioning,obs)
-            return self.conditioning.prepare(obs)
+            prepared = self.causal.prepare(self.conditioning, obs) if self.causal is not None else self.conditioning.prepare(obs)
+        if self.on_policy_observation is not None:
+            self.on_policy_observation(prepared)
+        return prepared
     def update_graph(self,det,depth,K,T,plane):
-        with self.stage('scene_graph'):return self.graph.update(det,depth,K,T,plane)
+        with self.stage('scene_graph'):g=self.graph.update(det,depth,K,T,plane)
+        if self.oracle_scene:
+            # Sim-only VLA evaluation: isolate the policy from perception errors. Snap every tracked node to the
+            # true pose of its nearest brick (crosshair, circle and state coords then carry the teacher's ground
+            # truth), and the height-outlier "possible stack" REJECT is off (graph built with height_reject=inf).
+            e=self.e; bricks=[b for b in e.rnd.bricks]
+            for node in g['nodes'].values():
+                if not bricks: break
+                b=min(bricks,key=lambda b:np.linalg.norm(e.brick_position(b.name)-node['pos_3d']))
+                if np.linalg.norm(e.brick_position(b.name)-node['pos_3d'])<.04:
+                    R=e.data.body(b.name).xmat.reshape(3,3); node['pos_3d']=e.brick_position(b.name).copy(); node['yaw']=float(np.arctan2(R[1,0],R[0,0]))
+        return g
     def score_anomaly(self,*args):
         with self.stage('anomalib',getattr(self.fusion.runner,'device','CPU')):return self.fusion.update(*args)
     def scan(self):
@@ -152,11 +166,77 @@ class SimExecutor:
         finally:
             if async_runner:
                 async_runner.close()
-    def inspect(self,key,node,physical):
+    def _inspection_motion(self, goal, speed, held, *, settle_frames, xyz=None):
+        """Keep commanding a closed jaw and stop after sustained loss of the grasp."""
+        from src.sim.ik_teacher import min_jerk
+
+        e, t = self.e, self.teacher
+        cfg = e.cfg['teacher']
+        if not held():
+            return False
+        missed = 0
+
+        def tick(q):
+            nonlocal missed
+            q[-1] = goal[-1]
+            t.tick(q)
+            missed = 0 if held() else missed + 1
+            return missed < cfg.get('inspection_contact_loss_frames', 3)
+
+        for start, end in t.joint_route(t.command(), goal):
+            delta = end - start
+            distance = np.max(np.abs(delta[:5]))
+            if distance > 0:
+                frames = int(np.ceil(1.875 * distance / speed * e.fps))
+                for fraction in min_jerk(frames):
+                    if not tick(start + fraction * delta):
+                        return False
+        for _ in range(settle_frames):
+            if not tick(goal.copy()):
+                return False
+        if xyz is not None:
+            for _ in range(cfg['settle_cap_frames']):
+                if np.linalg.norm(e.xyz - xyz) < cfg['position_tolerance']:
+                    break
+                if not tick(goal.copy()):
+                    return False
+            if np.linalg.norm(e.xyz - xyz) >= cfg['position_tolerance']:
+                return False
+        return held()
+
+    def _move_to_inspection(self, point, closed, held):
+        e, t = self.e, self.teacher
+        cfg = e.cfg['teacher']
+        speed = cfg.get('inspection_joint_speed', 1.6)
+        settle = cfg.get('inspection_settle_frames', 4)
+        # VLA steps bypass Teacher.tick, so its last command predates the pick.
+        # Start from the current arm and squeeze from the first inspection frame.
+        q = e.q
+        q[-1] = closed
+        t.last_command = q.copy()
+        point = np.asarray(point, float)
+        goal, _ = t.solve(point, None, vertical_weight=.008, lock_roll=True)
+        goal[-1] = closed
+        return self._inspection_motion(goal, speed, held, settle_frames=settle, xyz=point)
+
+    def inspect(self,key,node,physical,*,held=None):
         # A wrist roll moves the brick, but side RGB (not grayscale wrist) is used for classification.
-        e=self.e; t=self.teacher; q=e.q; initial=e.q[4]
+        # Hold the last commanded pose with the jaw squeezed (holding the sagged measured pose relaxed the grip).
+        e=self.e; t=self.teacher; q=t.command(); q[-1]=e.cfg['robot']['closed']; initial=q[4]
+        cfg = e.cfg['teacher']
+        angle = cfg.get('inspection_roll_rad', .5) if held is not None else 1.1
+
+        def rotate(roll):
+            q[4] = np.clip(roll, *e.limits[4])
+            if held is None:
+                t.hold(q, 28)
+                return True
+            return self._inspection_motion(q, cfg.get('inspection_roll_speed', 1.65), held,
+                                           settle_frames=cfg.get('inspection_settle_frames', 4))
+
         for direction in (1,-1):
-            q[4]=np.clip(initial+direction*1.1,*e.limits[4]); t.hold(q,28)
+            if not rotate(initial + direction * angle):
+                return None
             for _ in range(3):
                 rgb,_,seg,_,_=e.camera('inspect'); det=self.detections(rgb,seg)
                 if isinstance(self.detector,GTDetector): choices=[d for d in det if d.label==physical]
@@ -166,7 +246,8 @@ class SimExecutor:
                     if len(choices)!=1: continue
                 if choices: self.score_anomaly(key,node,rgb,choices[0].mask,'inspect_'+str(direction))
             if node['anomaly_status']=='REJECT': break
-        q[4]=initial; t.hold(q,28)
+        if not rotate(initial):
+            return None
         if node['anomaly_status']=='REJECT': return 'bin_reject'
         if self.fusion.coverage.decision(key)[0]=='CLEAN_INSPECT': return 'bin_good'
         return None
@@ -199,6 +280,9 @@ class SimExecutor:
             for pos in [np.r_[p[:2]-direction*.023,.075],np.r_[p[:2]-direction*.023,.01],*[np.r_[p[:2]-direction*.023+direction*x,.01] for x in np.linspace(.004,.035,9)],np.r_[p[:2]+direction*.012,.075]]:
                 if not t.move(pos,yaw,closed,tolerance=.005): return False
             return done()
+        if self.mode=='smolvla_phased':
+            if np.max(abs(e.q[:5]-np.asarray(c['robot']['home'])[:5]))>.15: self.go_home()  # e.g. after the scripted scan sweep
+            return self._execute_phased(decision,graph,node,physical,before)
         if self.mode=='smolvla_multitask':
             max_rotation=0.; inspection_origin=None; direction_counts={-1:0,1:0}
             def update_inspection():
@@ -245,6 +329,59 @@ class SimExecutor:
         if not t.move([*b[:2],high],None,closed,vertical_weight=.008) or not t.move([*b[:2],release],None,closed,vertical_weight=.008):return False
         q=e.q; q[-1]=opened; t.hold(q,35); t.move([*b[:2],high],None,opened,vertical_weight=.008); t.hold(e.q,20)
         return e.settled_in_bin(physical,target_bin)
+    def _execute_phased(self,decision,graph,node,physical,before):
+        """VLA skills with the 3 fixed prompts:
+        SORT (bin already known)  -> COMBINED: crosshair + blue circle.
+        INSPECT (bin unknown)     -> PICK (crosshair only, bin hidden) until bilateral jaw contact + lift >= 45 mm,
+                                     then SCRIPTED inspection in front of the inspect camera (never the VLA),
+                                     then PLACE (blue circle only, no crosshair).
+        Success is the measured placement in the chosen bin; a slip leaves `self.recoverable` set for run()."""
+        e=self.e; t=self.teacher; c=e.cfg; closed=c['robot']['closed']; self.recoverable=False; self.failure=None
+        held=lambda lift=.045: len(t.contacts(physical))==2 and e.brick_position(physical)[2]>before[2]+lift
+        def place(prompt,dest):
+            ok=self.policy_step(prompt,lambda:e.settled_in_bin(physical,dest),self.sort_limit)
+            if not ok: self.failure=f'{prompt!r} did not finish'; self.recoverable=not self.guard.fault
+            else: self.retreat()
+            return ok
+        if decision.phase==Phase.SORT:
+            return place(PROMPT_COMBINED,decision.destination)
+        self.conditioning.set_bin(graph,None)  # bin unknown: hidden during the pick
+        if not self.policy_step(PROMPT_PICK,held,self.pick_limit):
+            self.failure='pick did not reach contact + lift'; self.recoverable=not self.guard.fault; return False
+        point=np.asarray(c['teacher'].get('inspection_point',[.346,.025,.108]),float)
+        transfer_clearance=c['teacher'].get('inspection_transfer_min_lift_m',.025)
+        if not self._move_to_inspection(point,closed,lambda: held(transfer_clearance)):
+            self.failure='inspection pose unreachable' if held(transfer_clearance) else 'brick lost during inspection transfer'
+            self.recoverable=not self.guard.fault; return False
+        dest=self.inspect(decision.target,node,physical,held=lambda: held(.04))
+        if not held(.04):
+            self.failure='brick lost during inspection'; self.recoverable=not self.guard.fault; return False
+        if dest is None:
+            self.guard.interrupt('inspection inconclusive; operator recovery required'); return False
+        if dest not in graph['bins']:
+            self.guard.interrupt('destination bin not observed'); return False
+        decision.destination=dest; self.fsm.known[decision.target]=dest
+        self.conditioning.set_bin(graph,dest); self.conditioning.clear_target()
+        return place(PROMPT_PLACE,dest)
+    def go_home(self):
+        """Joint-space move to robot.home: every VLA skill in the training data starts there (or at a recovery pose)."""
+        from src.sim.ik_teacher import min_jerk
+        e=self.e; t=self.teacher; cfg=e.cfg['teacher']; goal=np.asarray(e.cfg['robot']['home'],float)
+        for a,b in t.joint_route(t.command(),goal):
+            d=b-a
+            for s_k in min_jerk(max(1,int(np.ceil(max(cfg.get('min_move_s',.2),1.875*float(np.max(abs(d[:5])))/cfg.get('joint_speed',1.2))*e.fps)))): t.tick(a+s_k*d)
+        t.hold(goal,10)
+    def retreat(self):
+        """After a release: open, lift clear of the bin, go home (the VLA's place episodes end above the bin)."""
+        e=self.e; t=self.teacher; c=e.cfg; up=e.xyz.copy(); up[2]=max(up[2],c['teacher']['transport_height'])
+        q=t.command(); q[-1]=c['robot']['open']; t.hold(q,8); t.move(up,None,c['robot']['open'],vertical_weight=.008); self.go_home()
+    def recover(self):
+        """After a slip/drop: open, lift clear and go home (clears the top camera, matches training start poses);
+        run() then rescans and the FSM re-picks (COMBINED if the bin is already known)."""
+        e=self.e; t=self.teacher; c=e.cfg; opened=c['robot']['open']
+        q=e.q; q[-1]=opened; t.hold(q,15)
+        up=e.xyz.copy(); up[2]=max(up[2],c['teacher']['transport_height'])
+        t.move(up,None,opened,vertical_weight=.008); self.go_home(); return True
     def run(self,max_cycles=15):
         records=[]
         for _ in range(max_cycles):
@@ -252,6 +389,8 @@ class SimExecutor:
             graph=self.scan() if self.fsm.scanned else self.graph.as_dict(); decision=self.fsm.next(graph)
             if decision.phase==Phase.DONE: break
             start=time.perf_counter(); ok=self.execute(decision,graph); self.fsm.completed(decision,ok); records.append({'phase':decision.phase.value,'target':decision.target,'destination':decision.destination,'success':bool(ok),'seconds':time.perf_counter()-start,'semantic_event':self.semantic_event}); print(records[-1],flush=True)
+            if not ok and self.mode=='smolvla_phased' and getattr(self,'recoverable',False) and not self.guard.fault and self.fsm.attempts.get(decision.target,0)<3:
+                records[-1]['failure']=self.failure; records[-1]['recovered']=self.recover(); self.fsm.scanned=True; continue
             if not ok and self.semantic_event and not self.guard.fault and self.fsm.attempts.get(decision.target,0)<3:
                 self.guard.cancel_pending(); self.fsm.scanned=True; continue
             if not ok:

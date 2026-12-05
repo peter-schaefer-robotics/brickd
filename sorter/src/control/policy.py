@@ -1,13 +1,44 @@
 """LeRobot checkpoint inference, with identical pre/postprocessing for PyTorch and IR."""
+import io
 from pathlib import Path
 import json
+import os
 import numpy as np
+
+IMAGE_CODECS = (None, 'yuv420p', 'av1')
+
+
+def roundtrip_codec(image: np.ndarray, codec: str) -> np.ndarray:
+    """Match LeRobot's training video representation (libswscale yuv420p or libsvtav1 crf=30)."""
+    import os
+    os.environ.setdefault('SVT_LOG', '1')
+    import av
+    img = np.ascontiguousarray(image, dtype=np.uint8)
+    frame = av.VideoFrame.from_ndarray(img, format='rgb24')
+    if codec == 'yuv420p':
+        return frame.reformat(format='yuv420p').to_ndarray(format='rgb24')
+    if codec == 'av1':
+        buf = io.BytesIO()
+        with av.open(buf, mode='w', format='mp4') as out:
+            stream = out.add_stream('libsvtav1', rate=30, options={'crf': '30', 'preset': '12', 'g': '2'})
+            stream.width = img.shape[1]; stream.height = img.shape[0]; stream.pix_fmt = 'yuv420p'
+            for pkt in stream.encode(frame): out.mux(pkt)
+            for pkt in stream.encode(): out.mux(pkt)
+        buf.seek(0)
+        with av.open(buf, mode='r', format='mp4') as inp:
+            for dec in inp.decode(video=0):
+                return dec.to_ndarray(format='rgb24')
+        raise RuntimeError('AV1 roundtrip decoded zero frames')
+    raise ValueError(f'unsupported image_codec {codec!r}; expected one of {IMAGE_CODECS}')
+
+
 class PolicyRunner:
-    def __init__(self,checkpoint,device='cpu',ir=None,ov_device='GPU',seed=42,*,self_contained=False,device_map=None,flow_steps=None,ir_variants=None):
+    def __init__(self,checkpoint,device='cpu',ir=None,ov_device='GPU',seed=42,*,self_contained=False,device_map=None,flow_steps=None,ir_variants=None,image_codec=None):
+        if image_codec not in IMAGE_CODECS: raise ValueError(f'unsupported image_codec {image_codec!r}; expected one of {IMAGE_CODECS}')
         import torch
         from lerobot.configs.policies import PreTrainedConfig
         from lerobot.policies.factory import get_policy_class,make_pre_post_processors
-        self.torch=torch; self.device=device; self.cfg=PreTrainedConfig.from_pretrained(checkpoint); self.cfg.device=device; self.kind=self.cfg.type; self.flow_steps=flow_steps
+        self.torch=torch; self.device=device; self.cfg=PreTrainedConfig.from_pretrained(checkpoint); self.cfg.device=device; self.kind=self.cfg.type; self.flow_steps=flow_steps; self.image_codec=image_codec
         if self_contained and self.kind=='smolvla':
             self.cfg.load_vlm_weights=False
         self.pre,self.post=make_pre_post_processors(policy_cfg=self.cfg,pretrained_path=checkpoint,preprocessor_overrides={'device_processor':{'device':device}})
@@ -41,7 +72,10 @@ class PolicyRunner:
                     d,h=verified_route(path,Path(item['device_map']),core)
                     self.ir_variants[int(key)]=core.compile_model(str(path),d,{'INFERENCE_PRECISION_HINT':h})
         else:
-            self.policy=get_policy_class(self.kind).from_pretrained(checkpoint,config=self.cfg,strict=self_contained and self.kind=='smolvla').to(device).eval()
+            if (Path(checkpoint)/'adapter_config.json').is_file() and not (Path(checkpoint)/'model.safetensors').is_file():
+                self.policy=load_lora_merged(checkpoint,self.cfg).to(device).eval()   # v2 LoRA checkpoint (adapter only)
+            else:
+                self.policy=get_policy_class(self.kind).from_pretrained(checkpoint,config=self.cfg,strict=self_contained and self.kind=='smolvla').to(device).eval()
             if self_contained and self.kind=='smolvla':
                 from safetensors import safe_open
                 path=Path(checkpoint)/'model.safetensors'
@@ -80,6 +114,8 @@ class PolicyRunner:
                     # Match the stored training resolution (e.g. 256x256 wrist) exactly.
                     import cv2
                     v=cv2.resize(v,(shape[2],shape[1]),interpolation=cv2.INTER_AREA)
+                if self.image_codec and v.ndim==3 and v.shape[-1]==3:
+                    v=roundtrip_codec(v,self.image_codec)
                 a=t.as_tensor(v); batch[name]=a.permute(2,0,1).float()/255 if a.ndim==3 and a.shape[-1]==3 else a.float()
         return self.pre(batch)
     def inputs(self,batch):
@@ -133,6 +169,15 @@ class PolicyRunner:
         if self.kind in ('xvla','evo1','nat_vla') and result.ndim==2 and result.shape[1]>6:result=result[:,:6]
         if result.ndim!=2 or result.shape[1]!=6:raise ValueError('policy must output six joint commands')
         if not np.isfinite(result).all():raise ValueError('nonfinite policy action')
+        remap=os.environ.get('SO101_GRIP_REMAP')
+        if remap:
+            # Runtime gripper curve (owner 2026-12-04): the labels close only ~0.07 rad past contact, so a slightly short
+            # command never grips. 'in:out,in:out,...' is a piecewise-linear map of the gripper command, clamped at the
+            # ends and identity above the highest point, e.g. '0.1:-0.13,0.3:0.3' stretches 0.3..0.1 onto 0.3..-0.13
+            # (the model keeps continuous control; commands <= 0.1 become full close).
+            pts=sorted(tuple(float(v) for v in x.split(':')) for x in remap.split(','))
+            xs,ys=np.array([p[0] for p in pts]),np.array([p[1] for p in pts])
+            g=result[:,5]; result=result.copy(); result[:,5]=np.where(g<xs[-1],np.interp(g,xs,ys),g)
         return result if full else result[:self.cfg.n_action_steps]
 
     def chunk(self, obs, task, uncertainty_samples: int = 1, *, full: bool=False, rtc_kwargs: dict|None=None,flow_steps: int|None=None):
@@ -142,3 +187,30 @@ class PolicyRunner:
         chunks=np.stack([(self._chunk(obs,task,full,rtc_kwargs,flow_steps) if flow_steps is not None else self._chunk(obs,task,full,rtc_kwargs)) for _ in range(uncertainty_samples)])
         self.last_uncertainty=float(np.max(chunks.std(axis=0)))
         return chunks[0]
+
+
+def load_lora_merged(checkpoint,cfg,*,fp32=False):
+    """LoRA adapter checkpoint (v2 run) -> plain policy with the adapter merged in.
+
+    Base weights: SO101_LORA_BASE, else the adapter's base_model_name_or_path (the training VM path), else
+    `base_ckpt/pretrained_model` of the run root (checkpoints/<step>/pretrained_model -> ../../../../base_ckpt)."""
+    import json, os
+    from lerobot.policies.factory import get_policy_class
+    from peft import PeftModel
+    ck=Path(checkpoint); ac=json.loads((ck/'adapter_config.json').read_text())
+    cands=[os.environ.get('SO101_LORA_BASE'),ac.get('base_model_name_or_path'),str(ck.parents[3]/'base_ckpt'/'pretrained_model') if len(ck.parents)>3 else None]
+    base=next((c for c in cands if c and (Path(c)/'model.safetensors').is_file()),None)
+    if base is None: raise FileNotFoundError(f'LoRA base checkpoint not found (set SO101_LORA_BASE); tried {cands}')
+    cls=get_policy_class(cfg.type); base_cfg=type(cfg).from_pretrained(base) if hasattr(type(cfg),'from_pretrained') else cfg
+    base_cfg.device=cfg.device
+    if fp32:
+        # Construct in FP32 before loading weights so small LoRA updates survive the merge.
+        from safetensors.torch import load_model
+
+        base_cfg.load_vlm_weights = False
+        policy = cls(base_cfg).float()
+        load_model(policy, str(Path(base) / 'model.safetensors'), strict=True, device=cfg.device)
+        policy.to(cfg.device).eval()
+    else:
+        policy=cls.from_pretrained(base,config=base_cfg)
+    return PeftModel.from_pretrained(policy,str(ck)).merge_and_unload()
