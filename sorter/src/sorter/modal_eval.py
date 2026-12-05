@@ -30,7 +30,7 @@ image = (modal.Image.debian_slim(python_version='3.12')
          .add_local_dir(LAB / 'assets/so101/menagerie', '/root/lab/assets/so101/menagerie'))
 
 
-@app.function(image=image, cpu=4.0, memory=6144, volumes={'/vol': volume}, timeout=3 * 3600, max_containers=12)
+@app.function(image=image, cpu=4.0, memory=6144, volumes={'/vol': volume}, timeout=3 * 3600, max_containers=12, retries=1)
 def scene(seed: int, models: str, bricks: int, disturb: str, station: bool, variant: str, policy: str, video: bool,
           extra_marks: float = 0., tag: str = '', offcentre: bool = False, near_boxes: int = 0, in_box: int = 0):
     """One scene; returns (result, latency samples per model, video bytes or None)."""
@@ -70,7 +70,11 @@ def main(models: str = 'vision_v5', out: str = 'runs/sorter', scenes: int = 10, 
     jobs = [(s, models, bricks, disturb, station, variant, policy, video and k < videos, extra_marks, tag, offcentre, near_boxes, in_box)
             for k, s in enumerate(seeds)]
     results, ms = [], {}
-    for result, latency, clip in scene.starmap(jobs, order_outputs=False):
+    for got in scene.starmap(jobs, order_outputs=False, return_exceptions=True):
+        if isinstance(got, BaseException):  # one failed scene (e.g. its container was preempted twice): go on
+            print(f'a scene failed: {got!r}', flush=True)
+            continue
+        result, latency, clip = got
         results.append(result)
         for k, v in latency.items():
             ms.setdefault(k, []).extend(v)

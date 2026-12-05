@@ -88,12 +88,14 @@ def disturb(sorter, env, rng, kinds):
     slip  a light downward tug (~15 g for 1/3 s) that a good grasp survives;
     box   the target box is moved by 10 cm while the arm is on its way;
     drop  as pull, but only once the held brick is over a receptacle, 3 cm or more above its rim: on the way over
-          another box, or over its own on arrival. The brick falls into a box (or bounces out)."""
-    state = {'done': False}
+          another box, or over its own on arrival. The brick falls into a box (or bounces out). In the third
+          transport of the scene, so the boxes already hold bricks."""
+    state = {'done': False, 'carries': 0}
     carry = sorter.carry
 
     def carry_disturbed(role):
-        if state['done']:
+        state['carries'] += 1
+        if state['done'] or (list(kinds) == ['drop'] and state['carries'] < 3):
             return carry(role)
         state['done'] = True
         kind, ticks, gone = str(rng.choice(kinds)), [0], [False]
