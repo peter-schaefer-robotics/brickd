@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass, field
 
 import numpy as np
 
-ID_RE = re.compile(r"^(?:B\d+|G\d+|Q\d\d)$")
+ID_RE = re.compile(r"^(?:B\d+|G\d+|Q\d\d|P\d+)$")
 
 
 @dataclass
@@ -33,7 +33,14 @@ class Brick:
 
     @property
     def pickable(self) -> bool:
+        """Free on the table (quadrant picks, layouts and look-alike checks use only these)."""
         return self.visible and self.in_goal is None
+
+    @property
+    def can_pick(self) -> bool:
+        """Can be picked by its ID: also out of a bowl or plate (owner 2026-12-05: "Gemma should be able to tell the
+        VLA to pick from bowls")."""
+        return self.visible
 
 
 @dataclass
@@ -111,6 +118,7 @@ class SceneIds:
     goals: list[Goal]
     quadrants: list[Quadrant]
     grid: QuadrantGrid = field(default_factory=QuadrantGrid)
+    layout: object = None       # layout.Layout from Gemma's arrange tool: places P1..Pn
 
     # ---- lookup ---------------------------------------------------------------------------------------------
     def get(self, ref: str):
@@ -119,6 +127,8 @@ class SceneIds:
             for item in group:
                 if item.id == ref:
                     return item
+        if self.layout is not None and ref.startswith("P"):
+            return self.layout.get(ref)
         return None
 
     def bricks_in(self, quadrant: str, pickable_only: bool = True) -> list[Brick]:
@@ -139,7 +149,8 @@ class SceneIds:
         """Compact table Gemma reads next to the overlay image."""
         lines = ["BRICKS (pick targets):"]
         for b in self.bricks:
-            status = "pickable" if b.pickable else ("already in " + b.in_goal if b.in_goal else "hidden/buried")
+            status = ("lies in " + b.in_goal + ", can be picked out by its ID") if b.in_goal and b.visible else \
+                "pickable" if b.pickable else "hidden/buried"
             lines.append(f"  {b.id}: {b.color} {pretty_kind(b.kind)}, in {b.quadrant or 'no quadrant'}, {status}")
         if not self.bricks:
             lines.append("  (none)")
@@ -172,7 +183,8 @@ class SceneIds:
 def normalize_id(ref: str) -> str:
     """'b2' -> 'B2', 'q 1 2' / 'Q1,2' / 'quadrant 12' -> 'Q12', 'goal 3' -> 'G3'."""
     s = str(ref).strip().upper()
-    s = re.sub(r"^(BRICK|GOAL(?:\s+OBJECT)?|QUADRANT)\s*", lambda m: {"B": "B", "G": "G", "Q": "Q"}[m.group(1)[0]], s)
+    s = re.sub(r"^(BRICK|GOAL(?:\s+OBJECT)?|QUADRANT|PLACE|SLOT)\s*",
+               lambda m: {"B": "B", "G": "G", "Q": "Q", "P": "P", "S": "P"}[m.group(1)[0]], s)
     s = re.sub(r"[\s,_\-]", "", s)
     return s
 

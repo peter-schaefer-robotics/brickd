@@ -5,6 +5,9 @@ and the same scene as a text table. It works through tools:
 
     describe_scene()                         the ID table again (cheap re-read for small models)
     choose_targets(pairs, reasoning)         commit to [{pick, drop}, ...]; the tool resolves and checks them
+    arrange(shape, places, assignments, ...) lay bricks out in a shape (arc, circle, line, grid): Gemma gives the
+                                             number of places and brick -> place index; code computes and checks
+                                             the positions (layout.py), returns a preview image and the chain
     submit_command_chain(commands, ...)      the final chain; parsed, validated and compiled, errors go back to Gemma
     ask_operator(question)                   the instruction is ambiguous or impossible
 
@@ -27,6 +30,8 @@ import numpy as np
 
 from src.orchestrator.commands import (EXAMPLES, INVESTIGATE_ROUTINES, ChainError, Command, compile_chain,
                                        parse_chain, resolve_drop, resolve_pick, validate)
+from src.orchestrator.layout import chain as layout_chain
+from src.orchestrator.layout import fit_layout
 from src.orchestrator.scene import ID_RE, Goal, Quadrant, SceneIds, normalize_id
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
@@ -37,7 +42,9 @@ You never move the robot yourself. You turn the operator's instruction into a sh
 vision-language-action (VLA) policy executes picks and drop-offs, scripted IK executes inspections.
 
 The overhead image is labelled:
-- B1, B2, ...  bricks (white labels). Grey labels are not pickable (hidden or already in a goal object).
+- B1, B2, ...  bricks (white labels). Grey labels are hidden/buried and not pickable. A brick that lies in a bowl or
+  plate ("lies in G#, can be picked out by its ID" in the scene table) CAN be picked out of it with
+  "Pick up brick <B#>" (not with "Pick up quadrant"), e.g. to move it to another goal.
 - G1, G2, ...  goal objects (cyan): bins, bowls, plates; a dashed circle is a drop spot with no receptacle.
 - Q<col><row>  table quadrants (thin amber grid). col 1 is the image left, row 1 the image top; the scene table
   gives each quadrant's position name (top-left, bottom-right, ...), use it for words like 'bottom-left'.
@@ -49,6 +56,11 @@ Work in this order:
    (drop "inspect" when the destination depends on the inspection result).
    Fix anything the tool reports before going on.
 3. Call submit_command_chain with the command lines. If it reports errors, fix them and submit again.
+For arrangements (bricks in an arc / half circle, circle, line, row or grid, e.g. "sort them by colour on an arc"),
+call arrange instead of choose_targets: give the shape, the number of places and which brick goes to which place
+index (you decide the order, e.g. grouped by colour). The tool computes and checks the positions P1..Pn, shows you a
+preview image and returns the chain; check the preview, then submit that chain. Angles are measured at the shape
+centre: 0 = straight ahead (image up), +90 = image left, -90 = image right; places run from start_deg to end_deg.
 Never guess. Call ask_operator instead of choosing when:
 - more than one pickable brick fits the description (e.g. "the blue brick" with two blue bricks), or
 - the instruction says what to pick but not where to put it, or
@@ -61,9 +73,11 @@ Command lines (use exactly these forms, one action per line):
   IK investigate v2             extended inspection (more angles, slower)
   Drop off at goal object <G#>
   Drop off at quadrant <Q##>    place the brick on the table at the centre of that quadrant
+  Drop off at place <P#>        a place of the shape laid out with arrange
 Rules: the gripper holds one brick at a time; every pick is followed by exactly one drop-off; investigate only while
 holding a brick and only when the operator asks for an inspection/check or the destination depends on it;
-never pick a brick that is not pickable; keep the chain as short as the instruction allows.
+never pick a brick that is not pickable; bricks lying in a goal object may be picked out of it when the instruction
+asks for it ("take the red brick out of the bowl"); keep the chain as short as the instruction allows.
 
 Inspections: "IK investigate" is a tool. It shows the held brick to the inspection camera and returns an inspection
 report: verdict clean / defect / uncertain, a score from 0 (normal) to 1 (anomalous), the clean/reject thresholds
@@ -94,6 +108,35 @@ TOOLS = [
             "reasoning": {"type": "string", "description": "Why these targets satisfy the instruction."}},
             "required": ["pairs", "reasoning"]}}},
     {"type": "function", "function": {
+        "name": "arrange",
+        "description": "Lay bricks out in a shape. You give the shape, the number of places and which brick goes to "
+                       "which place index; the tool computes the positions, checks reach/spacing and returns places "
+                       "P1..Pn, a preview image and the command chain to submit.",
+        "parameters": {"type": "object", "properties": {
+            "shape": {"type": "string", "enum": ["arc", "circle", "line", "grid"],
+                      "description": "arc = part of a circle (half circle: start_deg 90, end_deg -90); circle = "
+                                     "all the way round a center; line = from start to end; grid = rows x columns."},
+            "places": {"type": "integer", "description": "Number of places in the shape (may exceed the bricks; "
+                                                          "extra places stay empty, e.g. gaps between colour groups)."},
+            "assignments": {"type": "array", "description": "Which brick goes to which place (1 = first place).",
+                            "items": {"type": "object", "properties": {
+                                "brick": {"type": "string", "description": "Brick ID (B#)."},
+                                "place": {"type": "integer", "description": "Place index 1..places."}},
+                                "required": ["brick", "place"]}},
+            "center": {"type": "string", "description": "arc/circle/grid centre: 'robot' (arc default, an arc "
+                                                         "around the robot base), 'table', or a G#/Q##/B# ID."},
+            "radius_cm": {"type": "number", "description": "arc/circle radius (arc around the robot: 18-40 cm)."},
+            "start_deg": {"type": "number", "description": "arc: angle of P1 (default 50 = left of straight ahead)."},
+            "end_deg": {"type": "number", "description": "arc: angle of the last place (default -50)."},
+            "start": {"type": "string", "description": "line: start ID (Q##/G#/B#)."},
+            "end": {"type": "string", "description": "line: end ID."},
+            "rows": {"type": "integer", "description": "grid: number of rows (places must divide evenly)."},
+            "spacing_cm": {"type": "number", "description": "grid: distance between places (default 9)."},
+            "orientation": {"type": "string", "enum": ["across", "along"],
+                            "description": "Brick long side across the shape (default, fits more) or along it."},
+            "reasoning": {"type": "string", "description": "Why this shape and order satisfy the instruction."}},
+            "required": ["shape", "places", "assignments"]}}},
+    {"type": "function", "function": {
         "name": "submit_command_chain",
         "description": "Submit the final command chain. Returns errors to fix, or the compiled robot tasks.",
         "parameters": {"type": "object", "properties": {
@@ -115,6 +158,7 @@ class Plan:
     commands: list[str] = field(default_factory=list)   # every command submitted, in order
     tasks: list[dict] = field(default_factory=list)
     selection: dict | None = None          # last successful choose_targets result
+    layout: dict | None = None             # last successful arrange result (places, chain)
     explanation: str = ""
     question: str = ""
     trace: list[dict] = field(default_factory=list)
@@ -140,7 +184,7 @@ EXECUTION_TOOLS = [
         "description": "Keep the remaining planned commands after the inspection and run them.",
         "parameters": {"type": "object", "properties": {"reason": {"type": "string"}}}}},
 ]
-PLANNING = ("describe_scene", "choose_targets", "submit_command_chain", "ask_operator")
+PLANNING = ("describe_scene", "choose_targets", "arrange", "submit_command_chain", "ask_operator")
 AFTER_INSPECTION = ("rerun_inspection", "continue_chain", "submit_command_chain", "ask_operator", "describe_scene")
 AFTER_FAILURE = ("submit_command_chain", "ask_operator", "describe_scene")
 
@@ -185,8 +229,11 @@ class Orchestrator:
     the anomaly report goes back to Gemma, which reruns the inspection or decides the drop-off."""
 
     def __init__(self, chat=None, *, max_turns: int = 8, fuse_pick_place: bool = True, send_image: bool = True,
-                 max_reruns: int = 3, max_failures: int = 2):
+                 max_reruns: int = 3, max_failures: int = 2, preview=None, layout_drop: str = "ik"):
         self.chat = chat or ChatClient()
+        self.layout_drop = layout_drop  # 'ik' exact spot + rotation on layout places, 'vla' policy drop, any rotation
+        self.preview = preview      # preview(ids) -> RGB overhead image with the layout places drawn (or None)
+        self._images: list[tuple[str, np.ndarray]] = []
         self.max_turns, self.fuse, self.send_image = max_turns, fuse_pick_place, send_image
         self.max_reruns, self.max_failures = max_reruns, max_failures
         self.executor = None
@@ -199,6 +246,8 @@ class Orchestrator:
         self.batch: list[dict] = []          # tasks of the latest accepted submission
         self.batch_cmds: list[str] = []
         self.reruns = 0
+        self._images = []
+        self.last_preview = None     # the layout preview Gemma saw (before anything moved)
 
     # ---- tools ------------------------------------------------------------------------------------------------
     def tool_describe_scene(self, ids: SceneIds, plan: Plan, **_):
@@ -257,10 +306,47 @@ class Orchestrator:
             result["check"] = lookalikes
         return result
 
+    def tool_arrange(self, ids: SceneIds, plan: Plan, shape="", places=0, assignments=(), reasoning="", **kw):
+        if isinstance(assignments, str):
+            assignments = json.loads(assignments) if assignments.strip() else []
+        known = ("center", "radius_cm", "start_deg", "end_deg", "start", "end", "rows", "spacing_cm", "orientation")
+        given = {k: kw[k] for k in known if k in kw and kw[k] not in (None, "")}
+        layout, errors, warnings, adjusted = fit_layout(ids, shape, places, assignments, **given)
+        if errors:
+            return {"ok": False, "errors": errors, "note": "no nearby size/angle fits either; try another shape, "
+                    "center or fewer places", "limits": "places must lie 12-41 cm ahead of the robot base, at most "
+                    "20 cm left/right and 16-40 cm from the base. An arc around the robot: radius 20-30 cm within about "
+                    "+/-50 deg; a half circle (start_deg 90, end_deg -90) needs center 'table' or a Q##/G# ID and a "
+                    "radius up to about 14 cm; goal objects and bricks that stay must be avoided"}
+        ids.layout = layout
+        lines = layout_chain(layout)
+        plan.layout = {"params": layout.params, "places": layout.table(), "chain": lines, "reasoning": str(reasoning)}
+        out = {"ok": True, "places": layout.table(), "chain": lines,
+               "next": "Check the preview image, then call submit_command_chain with the chain (add IK investigate "
+                       "lines after a pick if an inspection is wanted)."}
+        if adjusted:
+            out["adjusted"] = (f"the requested size/angles collided with the workspace, goal objects or bricks; "
+                               f"using {', '.join(f'{k}={round(v, 1)}' for k, v in adjusted.items())} instead "
+                               "(order and assignments unchanged). Check the preview.")
+            plan.layout["adjusted"] = adjusted
+        if warnings:
+            out["warnings"] = warnings
+        if self.preview is not None and self.send_image:
+            try:
+                self.last_preview = self.preview(ids)
+                self._images.append((f"Layout preview: {layout.params['shape']} with places "
+                                     f"P1..P{len(layout.places)}; ghost outlines show where each brick will lie.",
+                                     self.last_preview))
+                out["preview"] = "image sent in the next message"
+            except Exception as exc:   # a preview problem must not block planning
+                out["preview"] = f"unavailable ({exc})"
+        return out
+
     def tool_submit_command_chain(self, ids: SceneIds, plan: Plan, commands=(), explanation="", **_):
         try:
             parsed = parse_chain(_as_list(commands))
-            tasks = compile_chain(parsed, ids, fuse_pick_place=self.fuse, holding=self.holding, open_end=True)
+            tasks = compile_chain(parsed, ids, fuse_pick_place=self.fuse, holding=self.holding, open_end=True,
+                                  layout_drop=self.layout_drop)
         except ChainError as exc:
             return {"ok": False, "errors": exc.errors, "allowed_forms": EXAMPLES,
                     **({"holding": self.holding} if self.holding else {})}
@@ -365,6 +451,17 @@ class Orchestrator:
         ex = self.executor
         for task in self.batch:
             steps = [self.batch_cmds[i - 1] for i in task["steps"]]
+            if task["skill"] == "pick_place" and hasattr(ex, "pick_place"):
+                # One policy episode (combined prompt: crosshair + blue circle), as in training.
+                result = ex.pick_place(task)
+                plan.executed.append({"step": " + ".join(steps), **result})
+                ex.refresh(ids)
+                if on_event:
+                    on_event("pick_place", task, result)
+                self.holding = None
+                if not result["ok"]:
+                    return {"kind": "failed", "step": " + ".join(steps), "detail": result["detail"]}
+                continue
             if task["skill"] in ("pick", "pick_place"):
                 result = ex.pick(task)
                 plan.executed.append({"step": steps[0], **result})
@@ -374,7 +471,7 @@ class Orchestrator:
                     self.holding = None
                     return {"kind": "failed", "step": steps[0], "detail": result["detail"]}
                 self.holding = task["brick"]
-            if task["skill"] in ("place", "pick_place"):
+            if task["skill"] in ("place", "pick_place", "place_ik"):
                 result = ex.place(task)
                 plan.executed.append({"step": steps[-1], **result})
                 ex.refresh(ids)
@@ -383,7 +480,7 @@ class Orchestrator:
                 self.holding = None
                 if not result["ok"]:
                     return {"kind": "failed", "step": steps[-1], "detail": result["detail"]}
-            if task["kind"] == "ik":
+            if task["skill"].startswith("inspect"):
                 version = int(task["skill"].rsplit("v", 1)[-1])
                 report = ex.investigate(task["brick"], task["brick_source"], version)
                 plan.inspections.append(report)
@@ -449,6 +546,9 @@ class Orchestrator:
                 replies.append({"role": "tool", "tool_call_id": call_id, "name": name, "content": json.dumps(result)})
             messages.append(assistant)
             messages.extend(replies)
+            while self._images:
+                caption, rgb = self._images.pop(0)
+                messages.append({"role": "user", "content": [{"type": "text", "text": caption}, image_part(rgb)]})
             if plan.status in ("ok", "clarify"):
                 return
 

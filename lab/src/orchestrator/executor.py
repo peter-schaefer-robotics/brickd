@@ -1,14 +1,16 @@
 """Executors for compiled orchestrator tasks.
 
-``SimIKExecutor`` runs a chain in MuJoCo with the classical IK teacher for picks and drop-offs (a stand-in until the
-VLA skills are wired in) and the scripted IK inspection routines. The inspection score comes from a pluggable scorer
+``SimIKExecutor`` runs a chain in MuJoCo. VLA tasks (pick / place / pick_place) run as real policy episodes when a
+``PolicyRunner`` is given (trained prompts; crosshair on the brick, blue circle on the destination, also on a layout
+place), otherwise with the classical IK teacher as a stand-in. ``place_ik`` (layout drops in 'ik' mode: exact spot
+and rotation) and the inspection routines are always scripted IK. The inspection score comes from a pluggable scorer
 (``scorer.score(crop) -> (score, heatmap)``, e.g. ``inspection.AnomalibScorer``); with ``scorer=None`` a sim-truth
 stub scores each frame from segmentation (defect mark visible -> 0.9, else 0.1) so the Gemma loop can be exercised
 before the real inspection backend (owner 2026-12-05: Anomalib comes later with the 6-DoF tracking).
 ``ScriptedExecutor`` replays canned inspection reports (tests, UI work without MuJoCo).
 
 Executor interface (all return plain dicts that go straight back to Gemma):
-    pick(task) / place(task) -> {"ok": bool, "detail": str}
+    pick(task) / place(task) / pick_place(task) -> {"ok": bool, "detail": str}
     investigate(brick_id, brick_source, version, extra_frames=0) -> inspection report (see inspection.py)
     refresh(ids)  update positions / in_goal of the frozen IDs after the scene changed
 """
@@ -19,15 +21,24 @@ import numpy as np
 from src.orchestrator.commands import INVESTIGATE_ROUTINES
 from src.orchestrator.inspection import InspectionLog
 
+PROMPT_PICK_NAME, PROMPT_PLACE_NAME, PROMPT_COMBINED_NAME = "pick", "place", "combined"
 FACE_NAMES = {("roll", 1): "side_a", ("roll", -1): "side_b", ("tilt", 1): "top", ("tilt", -1): "bottom"}
 
 
 class SimIKExecutor:
-    def __init__(self, env, scorer, *, clean=0.35, reject=0.65, frames_per_view=3):
+    """Runs compiled tasks in MuJoCo. ``runner`` (a ``src.control.policy.PolicyRunner``) makes the VLA tasks real
+    policy episodes (trained prompts, crosshair = brick, blue circle = destination); without it every VLA skill is
+    done by the scripted IK stand-in. ``place_ik`` tasks (layout drops in 'ik' mode) and inspections are always IK."""
+
+    def __init__(self, env, scorer, *, clean=0.35, reject=0.65, frames_per_view=3, runner=None,
+                 pick_limit=300, place_limit=600):
         from src.control.run_sim import SimExecutor
 
         self.e = env
-        self.sim = SimExecutor(env, "classical_ik")
+        self.runner = runner
+        self.sim = SimExecutor(env, "vla" if runner is not None else "classical_ik", runner=runner,
+                               pick_limit=pick_limit, sort_limit=place_limit)
+        self.pick_limit, self.place_limit = pick_limit, place_limit
         self.t = self.sim.teacher
         self.scorer = scorer
         self.clean, self.reject, self.frames_per_view = clean, reject, frames_per_view
@@ -45,7 +56,114 @@ class SimIKExecutor:
             self.e.brick_position(name)[2] > self.lift_ref.get(name, 0.0) + lift
 
     # ---- skills -----------------------------------------------------------------------------------------------
+    def _safe(self, skill, task, *args) -> dict:
+        try:
+            return skill(task, *args)
+        except Exception as exc:      # SafetyFault from the (sim) safety watchdog: report, never crash the loop
+            if type(exc).__name__ != "SafetyFault":
+                raise
+            self.t.fault = None
+            return {"ok": False, "detail": f"safety stop: {exc}"}
+
     def pick(self, task) -> dict:
+        if self.runner is not None and task.get("kind", "vla") == "vla":
+            return self._safe(self._vla_pick, task)
+        return self._safe(self._pick, task)
+
+    def place(self, task) -> dict:
+        if self.runner is not None and task.get("skill") != "place_ik":
+            return self._safe(self._vla_drop, task, PROMPT_PLACE_NAME)
+        return self._safe(self._place, task)
+
+    def pick_place(self, task) -> dict:
+        """Fused pick + drop. VLA: one combined-prompt episode (any rotation). IK stand-in: pick, then place."""
+        if self.runner is not None:
+            return self._safe(self._vla_drop, task, PROMPT_COMBINED_NAME)
+        picked = self.pick(task)
+        if not picked["ok"]:
+            return picked
+        placed = self.place(task)
+        return {"ok": placed["ok"], "detail": f"{picked['detail']}; {placed['detail']}"}
+
+    # ---- VLA skills (policy episodes) -------------------------------------------------------------------------
+    def _condition(self, task, *, brick: bool, goal: bool):
+        """Crosshair on the brick and/or blue circle on the destination, exactly as the policy saw them in training.
+        A layout place or quadrant has no receptacle: the blue circle sits on the table (invisible-bin episodes)."""
+        from src.perception.canonical_view import CanonicalView, PolicyConditioning
+
+        e, sim = self.e, self.sim
+        rgb, depth, seg, K, T = e.camera("top")
+        normal = e.rnd.table_rotation[:, 2]
+        graph = sim.update_graph(sim.detections(rgb, seg), depth, K, T, lambda xy: -np.dot(normal[:2], xy) / normal[2])
+        cond = PolicyConditioning(CanonicalView(**e.cfg["canonical_view"]),
+                                  wrist_color_mode=getattr(e, "wrist_color_mode", "rgb"))
+        key = None
+        if brick:
+            key = next((k for k, n in graph["nodes"].items()
+                        if not n.get("missed") and sim.physical_id(n) == task["brick_source"]), None)
+            if key is None:
+                return f"{task['brick']} is not tracked by the top camera"
+        cond.select(graph, key, None)
+        if goal:
+            if task.get("goal_source") and task["goal_source"] in graph.get("bins", {}):
+                cond.set_bin(graph, task["goal_source"])
+            else:
+                cond.target_bin_id = f"place:{task['goal']}"
+                cond.bin_node = {"pos_3d": np.asarray(task["goal_xyz"], float)}
+        sim.conditioning = cond
+        return None
+
+    def _vla_pick(self, task) -> dict:
+        e, name = self.e, task["brick_source"]
+        self.lift_ref[name] = float(e.brick_position(name)[2])
+        self.sim.go_home()                                    # pick episodes start at home in training
+        problem = self._condition(task, brick=True, goal=False)
+        if problem:
+            return {"ok": False, "detail": problem}
+        from src.common import PROMPT_PICK
+
+        if not self.sim.policy_step(PROMPT_PICK, lambda: self.holding(name, .045), self.pick_limit):
+            return {"ok": False, "detail": "VLA pick did not reach bilateral contact + 45 mm lift"
+                    + (f" ({self.sim.guard.fault})" if self.sim.guard.fault else "")}
+        self.held = name
+        return {"ok": True, "detail": f"VLA holding {task['brick']}"}
+
+    def _vla_drop(self, task, prompt_name) -> dict:
+        from src.common import PROMPT_COMBINED, PROMPT_PLACE
+
+        e, name = self.e, task["brick_source"]
+        combined = prompt_name == PROMPT_COMBINED_NAME
+        if combined:
+            self.lift_ref[name] = float(e.brick_position(name)[2])
+            self.sim.go_home()
+        elif not self.holding(name, .02):
+            return {"ok": False, "detail": f"{task['brick']} is not in the gripper"}
+        problem = self._condition(task, brick=combined, goal=True)
+        if problem:
+            return {"ok": False, "detail": problem}
+        goal_xy = np.asarray(task["goal_xyz"][:2], float)
+        last = [None]
+
+        def done():
+            if task.get("goal_source"):
+                return e.settled_in_bin(name, task["goal_source"])
+            pos = e.brick_position(name)
+            still = last[0] is not None and np.linalg.norm(pos - last[0]) < .0008
+            last[0] = pos.copy()
+            return still and not self.t.contacts(name) and pos[2] < .03 and np.linalg.norm(pos[:2] - goal_xy) < .05
+
+        ok = self.sim.policy_step(PROMPT_COMBINED if combined else PROMPT_PLACE, done, self.place_limit)
+        self.held = None if ok else (name if self.holding(name, .02) else None)
+        if not ok:
+            return {"ok": False, "detail": "VLA drop did not finish" + (f" ({self.sim.guard.fault})" if self.sim.guard.fault else "")}
+        self.sim.retreat()
+        if task.get("goal_source"):
+            return {"ok": True, "detail": f"VLA: resting in {task['goal']}"}
+        pos = e.brick_position(name)
+        off = float(np.linalg.norm(pos[:2] - goal_xy))
+        return {"ok": True, "detail": f"VLA: on the table {1000 * off:.0f} mm from the {task['goal']} centre (any rotation)"}
+
+    def _pick(self, task) -> dict:
         """Scripted grasp with the teacher's own grasp logic (yaw choice, jaw pre-shape, roll branch, grasp depth)."""
         from src.sim.duplo import grasp_dz
 
@@ -83,21 +201,28 @@ class SimIKExecutor:
         return {"ok": True, "detail": f"holding {task['brick']}, lifted "
                 f"{1000 * (e.brick_position(name)[2] - self.lift_ref[name]):.0f} mm"}
 
-    def place(self, task) -> dict:
+    def _place(self, task) -> dict:
         e, t, c = self.e, self.t, self.e.cfg
         opened, closed = c["robot"]["open"], c["robot"]["closed"]
         name = task["brick_source"]
         if not self.holding(name, .02):
             return {"ok": False, "detail": f"{task['brick']} is not in the gripper"}
         x, y = task["goal_xyz"][:2]
+        target_yaw = (task.get("params") or {}).get("yaw_rad")
+        yaw, vw = None, .008
+        if target_yaw is not None:       # layout place: turn the wrist so the brick's long side ends at target_yaw
+            yaw, vw = self._wrist_yaw_for(name, float(target_yaw)), .05
         support = 0.0
         if task.get("goal_source"):
             spec = e.rnd.bin_specs.get(task["goal_source"], {})
             support = float(e.bin_position(task["goal_source"])[2] + spec.get("rim", .03))
         release = support + float(self._brick(name).size[2]) / 2 + .012
         high = max(c["teacher"]["transport_height"], release + .012)
+        # Carry height stays free-yaw/tilted (a vertical gripper is infeasible at .115 m); the yaw is applied on
+        # the way down, where the gripper can be vertical.
         if not t.move([x, y, high], None, closed, vertical_weight=.008) or \
-                not t.move([x, y, release], None, closed, vertical_weight=.008):
+                (yaw is not None and not t.move([x, y, release + .03], yaw, closed, vertical_weight=vw)) or \
+                not t.move([x, y, release], yaw, closed, vertical_weight=vw):
             return {"ok": False, "detail": "drop-off pose unreachable"}
         t.release(self._brick(name), opened, gentle=True)
         self.held = None
@@ -107,7 +232,30 @@ class SimIKExecutor:
             return {"ok": bool(ok), "detail": f"{'resting in' if ok else 'missed'} {task['goal']}"}
         pos = e.brick_position(name)
         off = float(np.linalg.norm(pos[:2] - np.asarray(task["goal_xyz"][:2])))
-        return {"ok": off < .04 and pos[2] < .03, "detail": f"on the table {1000 * off:.0f} mm from the {task['goal']} centre"}
+        ok, detail = off < .04 and pos[2] < .03, f"on the table {1000 * off:.0f} mm from the {task['goal']} centre"
+        if target_yaw is not None:
+            err = abs(self._yaw_error(name, float(target_yaw)))
+            ok, detail = ok and err < np.radians(20), detail + f", turned {np.degrees(err):.0f} deg off the layout"
+        return {"ok": bool(ok), "detail": detail}
+
+    # ---- yaw of a held brick ----------------------------------------------------------------------------------
+    def _brick_yaw(self, name):
+        from src.sim.geometry import brick_symmetry, footprint
+        brick = self._brick(name)
+        sym = max(1, int(brick_symmetry(brick)))
+        return float(footprint(self.e, brick)["yaw"]), 2 * np.pi / sym
+
+    def _yaw_error(self, name, target):
+        yaw, period = self._brick_yaw(name)
+        return (target - yaw + period / 2) % period - period / 2
+
+    def _wrist_yaw_for(self, name, target):
+        """IK yaw (long-axis direction between the jaws, pi-symmetric) that puts the held brick at ``target``:
+        current gripper yaw + the brick's remaining yaw error (measured in hand, so a slip in the grasp is absorbed)."""
+        e = self.e
+        jaw = e.data.site_xmat[e.site].reshape(3, 3)[:, 2]
+        gripper = float(np.arctan2(-jaw[0], jaw[1]))
+        return gripper + self._yaw_error(name, target)
 
     def investigate(self, brick_id, brick_source, version=1, extra_frames=0) -> dict:
         """IK inspection routine + the scorer on every sharp inspect-camera frame; evidence accumulates per brick."""

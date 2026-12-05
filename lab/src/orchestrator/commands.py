@@ -8,6 +8,7 @@ Canonical command lines (the parser also accepts close variants such as "Ik Inve
     IK investigate v2             (extended scripted inspection, see INVESTIGATE_ROUTINES)
     Drop off at goal object G1
     Drop off at quadrant Q22      (drop circle on the table at the quadrant centre)
+    Drop off at place P3          (a place of the shape Gemma laid out with the arrange tool, see layout.py)
 
 A chain is checked like a tiny state machine: one brick in the gripper at a time, investigate only while holding,
 every pick is followed by a drop-off. ``compile_chain`` turns a valid chain into the tasks the executor runs: VLA
@@ -41,21 +42,23 @@ PATTERNS = [
     ("pick_brick", re.compile(r"^pick(?:\s+up)?\s+(?:the\s+)?(?:brick\s+)?(B\s*\d+)$", re.I)),
     ("investigate", re.compile(r"^ik\s*investigat(?:e|ion)(?:\s+(?:version|ver\.?|v)\s*(\d+))?$", re.I)),
     ("drop_goal", re.compile(r"^(?:drop(?:\s+(?:it\s+)?off)?|place|put)(?:\s+it)?\s+(?:at|in|on|into|onto)\s+(?:the\s+)?(?:goal(?:\s+object)?\s+)?(G\s*\d+)$", re.I)),
+    ("drop_place", re.compile(r"^(?:drop(?:\s+(?:it\s+)?off)?|place|put)(?:\s+it)?\s+(?:at|in|on|into|onto)\s+(?:the\s+)?(?:place|slot|spot|position)?\s*(P\s*\d+|\d+)$", re.I)),
     ("drop_quadrant", re.compile(r"^(?:drop(?:\s+(?:it\s+)?off)?|place|put)(?:\s+it)?\s+(?:at|in|on|into|onto)\s+(?:the\s+)?quadrant\s+(Q?\s*\d\s*,?\s*\d)$", re.I)),
 ]
 
 
 @dataclass
 class Command:
-    op: str                 # pick_brick | pick_quadrant | investigate | drop_goal | drop_quadrant
-    ref: str | None = None  # B2 / Q12 / G1
+    op: str                 # pick_brick | pick_quadrant | investigate | drop_goal | drop_quadrant | drop_place
+    ref: str | None = None  # B2 / Q12 / G1 / P3
     version: int = 1        # investigate only
 
     def text(self) -> str:
         return {"pick_brick": f"Pick up brick {self.ref}", "pick_quadrant": f"Pick up quadrant {self.ref}",
                 "investigate": "IK investigate" + ("" if self.version == 1 else f" v{self.version}"),
                 "drop_goal": f"Drop off at goal object {self.ref}",
-                "drop_quadrant": f"Drop off at quadrant {self.ref}"}[self.op]
+                "drop_quadrant": f"Drop off at quadrant {self.ref}",
+                "drop_place": f"Drop off at place {self.ref}"}[self.op]
 
 
 class ChainError(ValueError):
@@ -76,12 +79,14 @@ def parse_line(line: str) -> Command:
         ref = normalize_id(m.group(1))
         if op.endswith("quadrant") and not ref.startswith("Q"):
             ref = "Q" + ref
+        if op == "drop_place" and not ref.startswith("P"):
+            ref = "P" + ref
         return Command(op, ref)
     raise ValueError(f"not a command: {line!r}. Use one of: " + "; ".join(EXAMPLES))
 
 
 EXAMPLES = ["Pick up brick B2", "Pick up quadrant Q12", "IK investigate", "IK investigate v2",
-            "Drop off at goal object G1", "Drop off at quadrant Q22"]
+            "Drop off at goal object G1", "Drop off at quadrant Q22", "Drop off at place P3"]
 
 
 def parse_chain(lines) -> list[Command]:
@@ -108,6 +113,7 @@ def validate(commands: list[Command], ids: SceneIds, *, holding: str | None = No
     """
     errors: list[str] = []
     moved: set[str] = set()             # bricks already dropped off in this chain
+    filled: set[str] = set()            # layout places already used in this chain
     if not commands:
         return ["the chain is empty"]
     for i, cmd in enumerate(commands, 1):
@@ -127,7 +133,19 @@ def validate(commands: list[Command], ids: SceneIds, *, holding: str | None = No
         else:
             if not holding:
                 errors.append(f"{where}: nothing is held; pick a brick before dropping off")
-            resolve_drop(cmd, ids, errors, where)
+            if resolve_drop(cmd, ids, errors, where) is not None and cmd.op == "drop_place":
+                place = ids.get(cmd.ref)
+                if cmd.ref in filled:
+                    errors.append(f"{where}: {cmd.ref} is already filled earlier in this chain")
+                elif blockers := [b.id for b in ids.bricks if b.id not in moved and b.id != holding and not b.in_goal
+                                  and np.linalg.norm(b.xyz[:2] - place.xyz[:2]) < 0.045]:
+                    errors.append(f"{where}: {cmd.ref} is still occupied by {', '.join(blockers)}; move "
+                                  f"{'it' if len(blockers) == 1 else 'them'} first (the chain from arrange has a safe order)")
+                elif holding and place.brick not in (None, holding):
+                    mine = next((p.id for p in ids.layout.places if p.brick == holding), None)
+                    errors.append(f"{where}: {cmd.ref} is planned for {place.brick}"
+                                  + (f"; {holding} goes to {mine}" if mine else f"; {holding} has no place in the layout"))
+                filled.add(cmd.ref)
             if holding:
                 moved.add(holding)
             holding = None
@@ -158,8 +176,8 @@ def resolve_pick(cmd: Command, ids: SceneIds, errors: list[str], where: str, exc
     if brick.id in exclude:
         errors.append(f"{where}: {brick.id} was already dropped off earlier in this chain")
         return None
-    if not brick.pickable:
-        errors.append(f"{where}: {brick.id} is not pickable ({'already in ' + brick.in_goal if brick.in_goal else 'hidden/buried'})")
+    if not brick.can_pick:
+        errors.append(f"{where}: {brick.id} is not pickable (hidden/buried)")
         return None
     return brick
 
@@ -172,6 +190,15 @@ def resolve_drop(cmd: Command, ids: SceneIds, errors: list[str], where: str):
             errors.append(f"{where}: {cmd.ref} is not a goal object; goals are {', '.join(g.id for g in ids.goals) or 'none'}")
             return None
         return goal, goal.xyz
+    if cmd.op == "drop_place":
+        from src.orchestrator.layout import Place
+        place = ids.get(cmd.ref)
+        if not isinstance(place, Place):
+            errors.append(f"{where}: {cmd.ref} is not a place" + (
+                f"; the layout has P1..P{len(ids.layout.places)}" if ids.layout is not None
+                else "; call arrange first to lay out the places"))
+            return None
+        return None, place.xyz
     q = ids.get(cmd.ref)
     if not isinstance(q, Quadrant):
         errors.append(f"{where}: {cmd.ref} is not a quadrant ID")
@@ -191,7 +218,7 @@ def resolve_drop(cmd: Command, ids: SceneIds, errors: list[str], where: str):
 @dataclass
 class VlaTask:
     kind: str                          # vla | ik
-    skill: str                         # pick | place | pick_place | inspect_v1 | inspect_v2
+    skill: str                         # pick | place | pick_place | inspect_v1 | inspect_v2 | place_ik
     prompt: str | None                 # VLA prompt (one of the trained wordings) or None for IK
     brick: str | None = None           # brick ID (B#) and its simulator / scene-graph name
     brick_source: str | None = None
@@ -206,8 +233,16 @@ class VlaTask:
         return asdict(self)
 
 
+LAYOUT_DROPS = ("ik", "vla")
+
+
 def compile_chain(commands: list[Command], ids: SceneIds, *, fuse_pick_place: bool = True,
-                  holding: str | None = None, open_end: bool = False) -> list[VlaTask]:
+                  holding: str | None = None, open_end: bool = False, layout_drop: str = "ik") -> list[VlaTask]:
+    """``layout_drop`` decides how bricks go onto layout places (P#):
+    'ik'  = the VLA picks, scripted IK puts the brick down at the exact spot and yaw (shapes look right);
+    'vla' = the VLA does pick + drop (blue circle at the place), any rotation (what the policy was trained on)."""
+    if layout_drop not in LAYOUT_DROPS:
+        raise ValueError(f"layout_drop must be one of {LAYOUT_DROPS}")
     errors = validate(commands, ids, holding=holding, open_end=open_end)
     if errors:
         raise ChainError(errors)
@@ -226,6 +261,17 @@ def compile_chain(commands: list[Command], ids: SceneIds, *, fuse_pick_place: bo
             goal, xyz = resolve_drop(cmd, ids, [], "")
             source = goal.source_id if cmd.op == "drop_goal" else None
             params = {"to": cmd.ref, "success": "brick released and resting at the destination"}
+            if cmd.op == "drop_place":
+                place = ids.get(cmd.ref)
+                params["virtual_goal"] = f"place {place.id} of the {ids.layout.shape} layout (drop circle on the table)"
+                if layout_drop == "ik":   # never fused: the drop is a scripted IK skill with the place's yaw
+                    params.update(yaw_rad=round(place.yaw, 4), rotation="exact",
+                                  success="brick resting at the place, long side at yaw_rad")
+                    tasks.append(VlaTask("ik", "place_ik", None, held.id, held.source_id, None, cmd.ref, None,
+                                         _r(xyz), params, [i]))
+                    held = None
+                    continue
+                params.update(rotation="any", success="brick resting at the place (any rotation)")
             if cmd.op == "drop_quadrant":
                 params["virtual_goal"] = "drop circle on the table (like the invisible-bin episodes in training)"
                 if goal is not None:

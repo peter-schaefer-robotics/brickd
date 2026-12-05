@@ -116,6 +116,38 @@ class OverheadView:
             _label(img, b.id, (c[0] + 13, c[1] - 9), color, scale=0.42)
         return img
 
+    def annotate_layout(self, rgb: np.ndarray, ids: SceneIds) -> np.ndarray:
+        """Preview of ``ids.layout``: brick/goal labels (no grid), a ghost outline in the assigned brick's colour at
+        every place with its P# label, empty places as small grey rings, faint lines from each brick to its place."""
+        from src.orchestrator.layout import DEFAULT_FOOTPRINT, FOOTPRINT, _rect
+        from src.sim.brick_colors import COLORS
+
+        img = self.annotate(rgb, ids, grid=False)
+        layout = ids.layout
+        if layout is None:
+            return img
+        faint = img.copy()
+        for p in layout.places:
+            if p.brick:
+                cv2.line(faint, tuple(np.round(self.project(ids.get(p.brick).xyz)).astype(int)),
+                         tuple(np.round(self.project(p.xyz)).astype(int)), (255, 255, 255), 1, cv2.LINE_AA)
+        img = cv2.addWeighted(faint, 0.4, img, 0.6, 0)
+        for p in layout.places:
+            c = np.round(self.project(p.xyz)).astype(int)
+            brick = ids.get(p.brick) if p.brick else None
+            if brick is None:
+                cv2.circle(img, tuple(c), 6, (170, 170, 170), 1, cv2.LINE_AA)
+                _label(img, p.id, (c[0] + 8, c[1] + 4), (170, 170, 170), scale=0.38)
+                continue
+            color = tuple(int(255 * v) for v in COLORS.get(brick.color, (0.9, 0.9, 0.9)))
+            corners = _rect(p.xyz[:2], p.yaw, *FOOTPRINT.get(brick.kind, DEFAULT_FOOTPRINT))
+            pts = np.round([self.project([x, y, 0.0]) for x, y in corners]).astype(np.int32)
+            cv2.polylines(img, [pts], True, (255, 255, 255), 3, cv2.LINE_AA)
+            cv2.polylines(img, [pts], True, color, 2, cv2.LINE_AA)
+            r = int(np.abs(pts - c).max())
+            _label(img, p.id, (c[0] + r + 3, c[1] + 4), color, scale=0.38)
+        return img
+
     def snapshot(self, env, grid_cfg=None, *, highlight=None):
         """Render, build IDs (visibility from the overhead view) and annotate: (ids, raw_rgb, annotated_rgb)."""
         rgb = self.render(env)

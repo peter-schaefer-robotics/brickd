@@ -36,6 +36,12 @@ def main():
     ap.add_argument("--interactive", action="store_true")
     ap.add_argument("--overlay-only", action="store_true")
     ap.add_argument("--task", type=int, default=4, help="scene task (4: 40%% of box bricks carry defect marks)")
+    ap.add_argument("--layout-drop", choices=("ik", "vla"), default="ik",
+                    help="layout places: 'ik' = scripted IK drop at the exact spot + rotation (default), "
+                         "'vla' = the VLA picks and drops at the place, any rotation")
+    ap.add_argument("--vla-checkpoint", help="VLA checkpoint for the pick/drop skills (default: IK stand-in)")
+    ap.add_argument("--vla-device", default="cpu", help="torch device for the VLA (cpu, cuda, xpu)")
+    ap.add_argument("--vla-ir", help="OpenVINO IR of the VLA (optional)")
     ap.add_argument("--execute", action="store_true", help="run the chain in MuJoCo (IK skills, inspection tool)")
     ap.add_argument("--anomaly-ir", type=Path, help="optional Anomalib OpenVINO model (.xml); default: sim-truth stub scorer")
     ap.add_argument("--anomaly-device", default="CPU")
@@ -64,7 +70,9 @@ def main():
         return
 
     orch = Orchestrator(ChatClient(args.base_url, args.model, think=args.think), max_turns=args.max_turns,
-                        fuse_pick_place=not args.no_fuse, send_image=not args.no_image)
+                        fuse_pick_place=not args.no_fuse, send_image=not args.no_image,
+                        preview=lambda scene: view.annotate_layout(raw, scene),   # late-bound: the current frame
+                        layout_drop=args.layout_drop)
     executor = None
     if args.execute:
         from src.orchestrator.executor import SimIKExecutor
@@ -77,7 +85,13 @@ def main():
         reject = args.reject if args.reject is not None else calibration.get("reject", 0.65)
         print(f"inspection: {'Anomalib ' + str(args.anomaly_ir) if scorer else 'sim-truth stub'}; "
               f"clean <= {clean}, defect >= {reject}")
-        executor = SimIKExecutor(env, scorer, clean=clean, reject=reject)
+        runner = None
+        if args.vla_checkpoint:
+            from src.control.policy import PolicyRunner
+            runner = PolicyRunner(args.vla_checkpoint, device=args.vla_device, ir=args.vla_ir)
+        print(f"skills: {'VLA ' + args.vla_checkpoint if runner else 'IK stand-in for the VLA'}; "
+              f"layout drops: {args.layout_drop}")
+        executor = SimIKExecutor(env, scorer, clean=clean, reject=reject, runner=runner)
         truth = {b.source_id: next(x for x in env.rnd.bricks if x.name == b.source_id) for b in ids.bricks}
 
         def on_event(kind, task, result):
@@ -107,6 +121,10 @@ def main():
         if plan.selection:
             print("  targets:", ", ".join(f"{p['brick']} -> {p['drop']}" for p in plan.selection["pairs"]),
                   "|", plan.selection["reasoning"])
+        if plan.layout:
+            print("  layout:", plan.layout["params"], "|", plan.layout["reasoning"])
+            for row in plan.layout["places"]:
+                print(f"     {row['place']}: {row['brick']} ({row['quadrant']}, x {row['x_cm']} cm, y {row['y_cm']} cm)")
         for i, line in enumerate(plan.commands, 1):
             print(f"  {i}. {line}")
         for t in plan.tasks:
@@ -131,6 +149,8 @@ def main():
                 chosen[t["brick"]] = (60, 255, 90)
             if t["goal"]:
                 chosen[t["goal"]] = (80, 140, 255)
+        if orch.last_preview is not None:   # exactly what Gemma saw, before the bricks moved
+            cv2.imwrite(str(args.out / f"layout_{n}.png"), cv2.cvtColor(orch.last_preview, cv2.COLOR_RGB2BGR))
         if chosen:
             img = view.annotate(raw, ids, highlight=chosen)
             cv2.imwrite(str(args.out / f"plan_{n}.png"), cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
