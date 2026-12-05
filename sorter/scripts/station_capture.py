@@ -544,13 +544,9 @@ class Mover:
         poly = plate['poly']
         yaw0 = self.kin.jaw_yaw(self.kin.fk(self.kin.m100_to_ticks(np.r_[LOAD, 0]))[1])
         lo, hi = poly.min(0), poly.max(0)
-        spots = []
-        for _ in range(100):
-            p_ = rng.uniform(lo, hi)
-            if inside(poly, p_) >= 0.03:
-                spots.append(p_)
-                if len(spots) == 3:
-                    break
+        spots = [p_ for p_ in rng.uniform(lo, hi, (200, 2)) if inside(poly, p_) >= 0.03]
+        # nearest to the base first (far out the arm cannot hold the tool down), some spread among the near ones
+        spots = sorted(spots, key=lambda p_: np.linalg.norm(p_) + rng.uniform(0, 0.02))[:10]
         spots.append(np.asarray(plate['xy'], float))
         load = self.kin.m100_to_ticks(np.r_[LOAD, 0])
         for xy in spots:
@@ -823,14 +819,16 @@ def run(a):
         usable = [b for b in found if b['why'] is None]
         say(f'top camera: moved {view.moved:.1f} px against the reference view ({view.inliers} features), corrected'
             + (f'; {view.note}' if view.note else ''))
+        cv2.imwrite(str(a.out / 'runs' / f'{run_id}_top.jpg'), annotate(top, view, found, plates, hull))
         say(f'{len(found)} bricks seen, {len(usable)} to take; plates: '
             + (', '.join(f"{pl['colour']} at {np.round(pl['xy'] * 100, 1)} cm" for pl in plates) or 'none'))
         for b in found:
             say(f"  {describe(b)}{'' if b['why'] is None else '  [left alone: ' + b['why'] + ']'}")
         spot = mv.spot_in(plates, a.plate, np.array([0.28, 0.0]), rng)
         if spot is None:
-            say(f'No reachable {"" if a.plate == "any" else a.plate + " "}plate seen: put one within reach (beside the '
-                f'bricks, x 20-32 cm) or choose another with --plate ({", ".join(pl["colour"] for pl in plates) or "none seen"}).')
+            say(f'No reachable {"" if a.plate == "any" else a.plate + " "}plate seen: put one within reach (its middle at '
+                f'most ~30 cm from the base, e.g. x 20-25 cm beside the bricks, y +-15..22 cm) or choose another with --plate '
+                f'({", ".join(pl["colour"] for pl in plates) or "none seen"}). Picture: {a.out / "runs" / (run_id + "_top.jpg")}')
             return
         say(f"captured bricks go into the {spot['colour']} plate (drop at {np.round(spot['xy'] * 100, 1)} cm, jaw tips "
             f"{spot['z'] * 100:.0f} cm; LOAD -> above it lowest {spot['z_way'] * 100:.1f} cm)")
@@ -845,7 +843,6 @@ def run(a):
             say(f"  {b['colour']} {b['shape']}: start {plan['z0'] * 100:.1f} cm, grasp at {plan['grasp_xyz'][2] * 100:.2f} cm, "
                 f"lowest {plan['z_min_cm']:.2f} cm, {len(ph)} frames, largest joint step {plan['max_step_deg']:.2f} deg/tick, "
                 f"LOAD -> above it lowest {plan['z_load_high'] * 100:.1f} cm, transfer {plan['z_high'] * 100:.1f} cm")
-        cv2.imwrite(str(a.out / 'runs' / f'{run_id}_top.jpg'), annotate(top, view, found, plates, hull))
         if not a.go:
             say(f'Dry run: nothing moved. Picture with the bricks: {a.out / "runs" / (run_id + "_top.jpg")}. '
                 'Add --go to capture.')

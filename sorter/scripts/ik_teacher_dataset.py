@@ -85,6 +85,8 @@ def encode(job):
 def select(sessions, a):
     eps, skipped = [], {}
     for s in sessions:
+        rv = Path(s).expanduser() / 'review.json'  # ik_teacher_review.py: episodes it flagged stay out
+        flagged = {r['episode'] for r in json.loads(rv.read_text()) if r['flags']} if rv.exists() and a.review else set()
         for d in sorted(Path(s).expanduser().glob('ep_*')):
             mp = d / 'meta.json'
             if not mp.exists():
@@ -92,7 +94,9 @@ def select(sessions, a):
                 continue
             m = json.loads(mp.read_text())
             why = None
-            if not m.get('success'):
+            if d.name in flagged:
+                why = 'flagged by the review'
+            elif not m.get('success'):
                 why = 'missed'
             elif m.get('slow') and not a.include_slow:
                 why = 'half speed'
@@ -332,6 +336,7 @@ def main():
     b.add_argument('--include-offline', action='store_true', help='for tests')
     b.add_argument('--max-tick-ms', type=float, default=60.0)
     b.add_argument('--min-frames', type=int, default=45)
+    b.add_argument('--no-review', dest='review', action='store_false', help='ignore review.json')
     b.add_argument('--max-age-ms', type=float, default=100.0, help='leave out episodes with an older camera frame')
     b.add_argument('--max-stale', type=float, default=0.4, help='share of ticks whose camera frame is older than 50 ms '
                    '(the hand camera gives ~16-30 fps in the evening light: 25 %% in the first grasp; the operators\' '
