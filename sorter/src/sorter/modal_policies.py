@@ -42,8 +42,9 @@ POLICY_ARGS = {  # starting presets after the lab's configs/act_local_grasp.yaml
 }
 
 
-def train_args(run, root, policy, out, device, steps=None):
-    """lerobot-train arguments for one run on the dataset at `root` (also used for a local smoke test)."""
+def train_args(run, root, policy, out, device, steps=None, cameras=None):
+    """lerobot-train arguments for one run on the dataset at `root` (also used for a local smoke test). cameras: the
+    dataset's camera names in slot order (camera1 = overhead, camera2 = wrist, ...); default: top first, others camera2."""
     args = dict(POLICY_ARGS[policy])
     if steps:
         args['steps'] = steps
@@ -55,7 +56,10 @@ def train_args(run, root, policy, out, device, steps=None):
                  'dataset.image_transforms.tfs': COLOR_TRANSFORMS})
     if policy == 'smolvla':  # the lab's camera slots: camera1 = overhead, camera2 = wrist
         features = json.loads((Path(root) / 'meta/info.json').read_text())['features']
-        keys = {k: f'observation.images.camera{1 if k.endswith("top") else 2}' for k in features if k.startswith('observation.images.')}
+        if cameras:
+            keys = {f'observation.images.{c}': f'observation.images.camera{i + 1}' for i, c in enumerate(cameras)}
+        else:
+            keys = {k: f'observation.images.camera{1 if k.endswith("top") else 2}' for k in features if k.startswith('observation.images.')}
         ins = {'observation.state': {'type': 'STATE', 'shape': [features['observation.state']['shape'][0]]}}
         ins.update({v: {'type': 'VISUAL', 'shape': features[k]['shape']} for k, v in keys.items()})
         args.update({'rename_map': keys, 'policy.input_features': ins, 'policy.use_amp': device == 'cuda',
@@ -127,6 +131,35 @@ def train(run: str, skills: list[str], policy: str, demos: str = 'demos', init: 
                                                  'frames': sum(len(e['frames']) for e in episodes)}))
     volume.commit()
     return len(episodes)
+
+
+@app.function(image=train_image, gpu=GPU, cpu=4.0, memory=16384, volumes={'/vol': volume}, timeout=3 * 3600)
+def train_dataset(run: str, root: str, policy: str = 'smolvla', steps: int = 0, batch: int = 0, init: str = '',
+                  cameras: str = 'top,hand'):
+    """Train on a LeRobot dataset already on the volume, e.g. the pieces export_segments.py cut from real recordings.
+    cameras: the dataset's camera names in slot order (camera1 overhead, camera2 wrist). Returns the logged losses."""
+    import re
+    volume.reload()
+    args = train_args(run, root, policy, f'/tmp/out_{run}', 'cuda', steps or None, cameras.split(','))
+    if batch:
+        args = [a for a in args if not a.startswith('--batch_size=')] + [f'--batch_size={batch}']
+    if init:
+        args = [a for a in args if not a.startswith('--policy.path=')] + [f'--policy.path=/vol/runs/policies/{init}']
+    proc = subprocess.run(['lerobot-train', *args], capture_output=True, text=True)
+    log = proc.stdout + proc.stderr
+    dest = Path(f'/vol/runs/policies/{run}')
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / 'train_log.txt').write_text(log)
+    losses = [float(x) for x in re.findall(r'loss:([0-9.]+)', log)]
+    if proc.returncode == 0:
+        import shutil
+        last = Path(f'/tmp/out_{run}/checkpoints/last/pretrained_model')
+        for f in last.resolve().iterdir():
+            shutil.copy2(f, dest / f.name) if f.is_file() else shutil.copytree(f, dest / f.name, dirs_exist_ok=True)
+        if policy == 'smolvla':
+            prune_cameras(dest)
+    volume.commit()
+    return {'returncode': proc.returncode, 'losses': losses, 'tail': log[-1500:]}
 
 
 @app.local_entrypoint()
