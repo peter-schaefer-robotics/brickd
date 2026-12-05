@@ -89,6 +89,7 @@ SIM_CLOSE_Z = 2.0      # cm: close fully only this low (the simulation grips at 
 #                        jaws would come down on the brick)
 SIM_HORIZON = 20       # actions per chunk in the simulation (its PolicyRunner: n_action_steps 20)
 GRIP_HOLDING = 6.0     # measured gripper (m100) above this after the lift: a brick is in the jaws (2x2 ~17, 1x2 ~9.5)
+GRIP_ON_BRICK = 25.0   # ... and below this (open jaws read 30-40)
 # Sorting (--sort): carry the brick to a plate and release it there with the policy's own release skill
 SIM_RELEASE_PROMPT = 'release the brick into the box'   # the simulation's release prompt
 SIM_CARRY, REAL_CARRY = 0.14, 0.10   # m: the simulation releases from its carry height (CARRY_HEIGHT 0.14)
@@ -489,7 +490,8 @@ def main():
     def set_down(xy, z_grip):
         """Put the held brick back near where it lay (up to 1.5 cm off, inside the recorded grasp area), let go
         6 mm above where it was gripped, and go up again."""
-        xy = np.clip(np.asarray(xy, float) + rng.uniform(-0.015, 0.015, 2), [0.24, -0.05], [0.31, 0.05])
+        lo_xy, hi_xy = ([0.22, -0.05], [0.27, 0.05]) if pol.sim else ([0.24, -0.05], [0.31, 0.05])  # s4 grasps at x 21-27
+        xy = np.clip(np.asarray(xy, float) + rng.uniform(-0.015, 0.015, 2), lo_xy, hi_xy)
         jaw = solver.pose(arm.cmd)[1][:, 2]
         z_drop = max((z_grip if z_grip is not None else 0.5) / 100 + 0.006, 0.010)
         hi, _ = solver.solve(np.r_[xy, 0.08], jaw, arm.cmd, vertical=0.02)
@@ -777,7 +779,8 @@ def main():
                   f'  log: {tdir}', flush=True)
             g_now = float(arm.kin.ticks_to_m100(arm.present())[5])
             z_now = float(arm.kin.fk_xyz(arm.present())[2]) * 100
-            got = g_now >= GRIP_HOLDING and z_now > 2.5
+            # the jaws were closed (an open gripper reads 30-40, also above GRIP_HOLDING) and stopped on a brick, lifted
+            got = closed_at is not None and GRIP_HOLDING <= g_now <= GRIP_ON_BRICK and z_now > 2.5
             if a.teleop:
                 ok = input(f'  ran {took:.1f} s, {chunks} predictions ({np.mean(lat):.2f} s each). Got the brick? y/n: ').strip().lower()
             else:
