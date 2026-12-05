@@ -16,7 +16,17 @@ import numpy as np
 from src.sim.real_align import grasp_release_from_gripper
 
 
-def segment_episode(state_m100: np.ndarray, tcp_xyz: np.ndarray, fps: float = 30.0) -> dict | None:
+def find_station(tcp_list, events, bin_m: float = 0.02, radius: float = 0.05) -> np.ndarray:
+    """Inspection station = where the arm spends most holding time in a session (3-D histogram mode, 2 cm bins)."""
+    P = np.concatenate([t[e["lifted"]:e["release"]] for t, e in zip(tcp_list, events) if e])
+    k = np.floor(P / bin_m).astype(int)
+    keys, cnt = np.unique(k, axis=0, return_counts=True)
+    c = (keys[cnt.argmax()] + 0.5) * bin_m
+    return P[np.linalg.norm(P - c, axis=1) < radius].mean(0)
+
+
+def segment_episode(state_m100: np.ndarray, tcp_xyz: np.ndarray, fps: float = 30.0, station_xyz=None,
+                    station_radius: float = 0.07) -> dict | None:
     s = np.asarray(state_m100, dtype=np.float64)
     n = len(s)
     ev = grasp_release_from_gripper(s[:, 5])
@@ -28,15 +38,21 @@ def segment_episode(state_m100: np.ndarray, tcp_xyz: np.ndarray, fps: float = 30
     z = tcp_xyz[:, 2]
     up = np.where(z[grasp:release] > z[grasp] + 0.035)[0]
     lifted = int(grasp + up[0]) if len(up) else min(grasp + int(fps), release)
-    # Leaving the station: last frame (between lifted and release) where the TCP is still >= 85 % of its maximum xy
-    # distance from the release point. Validated on NoDepth_1610 (43 eps vs auto-label cuts): |err| median 13 frames,
-    # 4/43 start > 1 s early (include some inspect motion), 13/43 > 1 s late (shorter PLACE). Prefer human/auto cuts
-    # when a session has them.
-    dd = np.linalg.norm(tcp_xyz[lifted:release, :2] - tcp_xyz[release, :2], axis=1)
-    place_start = int(lifted + np.where(dd >= 0.85 * dd.max())[0][-1]) if len(dd) else lifted
+    # Leaving the station. With the session's station point (find_station): last frame within 7 cm of it before the
+    # release (NoDepth_1610 vs auto-label cuts, 43 eps: 0 starts > 1 s early, 4 > 1 s late, |err| median 12 frames);
+    # never near the station = no inspection -> PLACE is the whole carry. Without a station point: last frame >= 85 %
+    # of the max xy distance from the release point (4/43 > 1 s early).
+    if station_xyz is not None:
+        w = np.where(np.linalg.norm(tcp_xyz[lifted:release] - np.asarray(station_xyz), axis=1) < station_radius)[0]
+        place_start = int(lifted + w[-1] + 1) if len(w) else lifted
+        inspected = bool(len(w))
+    else:
+        dd = np.linalg.norm(tcp_xyz[lifted:release, :2] - tcp_xyz[release, :2], axis=1)
+        place_start = int(lifted + np.where(dd >= 0.85 * dd.max())[0][-1]) if len(dd) else lifted
+        inspected = None
     return {
         "motion_start": motion, "grasp": int(grasp), "lifted": lifted, "place_start": place_start,
-        "release": int(release),
+        "release": int(release), "inspected": inspected,
         "pick": [max(0, motion - 10), min(n - 1, lifted + 10)],
         "place": [place_start, min(n - 1, release + 15)],
     }
