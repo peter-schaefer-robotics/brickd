@@ -324,6 +324,25 @@ class StillCameras:
         pass
 
 
+class FakeS4:
+    """--offline with --grasp s4: a stand-in for the policy: straight down 1 cm per prediction (IK), then close."""
+
+    def __init__(self, kin):
+        self.kin, self.ik = kin, iks.IK(kin)
+
+    def chunk(self, top, hand, state, prompt):
+        t = self.kin.m100_to_ticks(state)
+        p, R = self.kin.fk(t)
+        closing = state[5] < 22.0 or p[2] < 0.012
+        if not hasattr(self, 'xy'):
+            self.xy = p[:2].copy()
+        z = min(p[2] + 0.02, 0.07) if closing else max(p[2] - 0.012, 0.008)  # down, close, then lift as s4 does
+        q, _ = self.ik.solve(np.r_[self.xy, z], R[:, 2], t)
+        m = self.kin.ticks_to_m100(q)
+        m[5] = 10.0 if closing else state[5]
+        return np.array([state + (m - state) * (i + 1) / 20 for i in range(20)], np.float32)
+
+
 def devices_in_use():
     """Other processes holding the arm's serial ports or a camera (fuser), as 'device: pid (command)' lines."""
     devs = sorted(str(p) for pat in ('ttyACM*', 'video*') for p in Path('/dev').glob(pat))
@@ -596,6 +615,71 @@ class Mover:
         info['gripper_after_lift'] = round(g, 1)
         return HOLD_MIN <= g <= HOLD_MAX, g, info
 
+    def grasp_s4(self, b, pol, g, cams):
+        """The sort demo's grasp (~/sort-fallback, smolvla_grasp_test.py with -c s4, as it ran 22:39-22:59): IK to the
+        simulation's start 5.5 cm over the brick's top, then the simulation-trained SmolVLA s4 on the hand picture, 20
+        actions per prediction; it counts as closing only below 2 cm, then the jaws are shut and held still until they
+        stop (grip settle); low without closing for RESCUE_S: closed by script; held but not lifted: lifted by script.
+        Returns (held, gripper, info) like grasp()."""
+        kin, arm, a = self.kin, self.arm, self.a
+        solver = iks.IK(kin)
+        g0 = g.SIM_GRIP_START
+        seed = np.append(kin.m100_to_ticks(np.r_[LOAD, 0])[:5], self.grip_ticks(g0))
+        plan = iks.plan_start(solver, b, True, seed, (0.0, 0.0), (0.0, 0.0), iks.BRICK_HEIGHT)
+        info = {'start_target_cm': np.round(plan['target'] * 100, 1).tolist(), 'start_ik_err_mm': round(plan['err_mm'], 1)}
+        if plan['err_mm'] > 10:
+            info['why'] = 'start out of reach'
+            return False, float('nan'), info
+        self.joint_move(np.append(kin.m100_to_ticks(np.r_[LOAD, 0])[:5], seed[5]), 1.0, 0.04, 'to the loading pose')
+        self.joint_move(plan['high'], 1.2, 0.05, 'above the brick')
+        self.joint_move(plan['start'], 1.0, float(plan['target'][2]) - 0.01, 'down to the start')
+        self.hold(plan['start'])
+        shut = self.grip_ticks(g.ss.GRIP_CLOSED)
+        closed_at = z_close = settled = low_since = close_chunk = None
+        rows, t_start, chunks = [], time.monotonic(), 0
+        self.trace = rows
+        while time.monotonic() - t_start < 10.0 / max(a.speed, 0.5):
+            top = cams.top()
+            hand = cv2.cvtColor(cams.hand(), cv2.COLOR_BGR2RGB)
+            acts = pol.chunk(top, hand, kin.ticks_to_m100(arm.present()), g.SIM_PROMPT)
+            for i, x in enumerate(acts[:g.SIM_HORIZON]):
+                t0 = time.monotonic()
+                tgt = kin.m100_to_ticks(x)
+                if closed_at is not None:
+                    tgt[5] = shut  # closed stays closed (the simulation's pipeline)
+                safe, floor = kin.filter_safe_ticks(arm.cmd, tgt, a.max_step_deg)
+                arm.bus.write_goal_positions_ticks(safe)
+                arm.cmd = safe
+                z_meas = float(kin.fk(arm.present())[0][2]) * 100
+                rows.append((round(t0 - t_start, 3), chunks, round(float(x[5]), 1), round(float(kin.fk(safe)[0][2]) * 100, 2),
+                             round(z_meas, 2)))
+                if closed_at is None and x[5] < g.SIM_CLOSE and z_meas <= g.SIM_CLOSE_Z:
+                    g_set = self.settle_close(0.8)  # hold still, shut fully, wait for the jaws, then go on
+                    closed_at, z_close, settled, close_chunk = time.monotonic(), z_meas, g_set, chunks
+                    self.say(f'    s4 closes at {z_meas:.1f} cm: held still, jaws stopped at {g_set:.0f}')
+                if closed_at is None:  # low and not closing: close by script
+                    low_since = (low_since or time.monotonic()) if z_meas <= g.RESCUE_Z else None
+                    if low_since and time.monotonic() - low_since >= g.RESCUE_S:
+                        g_set = self.settle_close(0.8)
+                        closed_at, z_close, settled, close_chunk = time.monotonic(), z_meas, g_set, chunks
+                        self.say(f'    s4 hovered low without closing: closed by script at {z_meas:.1f} cm (jaws at {g_set:.0f})')
+                arm.sleep(max(0.0, 1 / C.FPS - (time.monotonic() - t0)))
+            chunks += 1
+            if closed_at is not None and (time.monotonic() - closed_at > 2.0 or (a.offline and chunks - close_chunk >= 3)):
+                break
+        gr = self.gripper_median()
+        z_now = float(kin.fk(arm.present())[0][2]) * 100
+        if closed_at is not None and HOLD_MIN <= gr <= HOLD_MAX and z_now <= 2.5:  # held but not lifted: lift by script
+            here = kin.fk(arm.cmd)[0]
+            up, _ = solver.solve(np.r_[here[:2], 0.06], solver.pose(arm.cmd)[1][:, 2], arm.cmd, vertical=0.02)
+            up[5] = arm.cmd[5]
+            self.joint_move(up, 0.8, z_now / 100 - 0.01, 'lift by script')
+            gr = self.gripper_median()
+            z_now = float(kin.fk(arm.present())[0][2]) * 100
+        info.update(predictions=chunks, closed_at_cm=None if z_close is None else round(z_close, 2),
+                    jaws_stopped_at=settled, gripper_after_lift=round(gr, 1), z_after_cm=round(z_now, 1))
+        return closed_at is not None and HOLD_MIN <= gr <= HOLD_MAX and z_now > 2.5, gr, info
+
     def plate_spot(self, plate, rng, z_list=(0.08, 0.07, 0.06, 0.05)):
         """Where to drop the brick into the plate: a random spot at least 3 cm inside it (else its middle), the
         highest drop height the arm reaches there with the tool down (jaw tips), and the way down from LOAD, checked
@@ -757,6 +841,8 @@ def main():
     p.add_argument('--min-gap-cm', type=float, default=2.5, help='edge to edge to the next brick; closer ones wait')
     p.add_argument('--area-margin-cm', type=float, default=0.0,
                    help='also take bricks this far outside the operators\' grasp area (the map and the grasp are less sure there)')
+    p.add_argument('--grasp', default='s4', choices=('s4', 'ik'),
+                   help='s4: the sort demo\'s SmolVLA grasp (~/sort-fallback; default); ik: the IK teacher\'s scripted grasp')
     p.add_argument('--grasp-above-mm', type=float, default=5.0, help='grasp height over the operators\' plane (IK teacher)')
     p.add_argument('--start-z', type=float, default=0.045, help='jaw tips at the start of the grasp, m')
     p.add_argument('--grip-open', type=float, default=28.0, help='opening for the grasp, m100 (operators 26.5)')
@@ -844,6 +930,19 @@ def run(a):
     arm = C.Arm(kin, bus, SimpleNamespace(offline=bool(a.offline), torque_pct=a.torque_pct, max_step_deg=a.max_step_deg,
                                           body_torque_pct=a.body_torque_pct))
     mv = Mover(arm, kin, teacher, a, say)
+    pol = g4 = None
+    if a.grasp == 's4':  # the sort demo's code as it ran (~/sort-fallback/home), its Policy and constants
+        fb = Path.home() / 'sort-fallback/home'
+        if fb.exists():
+            sys.path.insert(0, str(fb))
+        import smolvla_grasp_test as g4  # noqa: E402
+        g4.ss = sys.modules['station_shots']
+        if a.offline:
+            pol = FakeS4(kin)
+        else:
+            t_ = time.time()
+            pol = g4.Policy(g4.checkpoint_path('s4'), 'xpu', json.loads(Path(a.calib).read_text()))
+            say(f's4 loaded from {g4.__file__} ({pol.device}) in {time.time() - t_:.0f} s')
     if a.offline:
         cams.roll_now = lambda: (arm.cmd[4] - kin.m100_to_ticks(np.r_[STATION, 0])[4]) / TPD if arm.cmd is not None else 0.0
     now = kin.ticks_to_m100(arm.present())
@@ -896,6 +995,11 @@ def run(a):
             f"{spot['z'] * 100:.0f} cm; LOAD -> above it lowest {spot['z_way'] * 100:.1f} cm)")
         plans_ok = 0
         for b in usable:
+            if a.grasp == 's4':
+                ok4 = b['xy'][0] <= 0.28
+                plans_ok += int(ok4)
+                say(f"  {b['colour']} {b['shape']}: s4 grasp" + ('' if ok4 else ' - beyond x 28 cm, outside s4\'s zone: left alone'))
+                continue
             plan, why = plan_for(teacher, mv, b, rng)
             if plan is None:
                 say(f'  {b["colour"]} {b["shape"]}: no plan ({why})')
@@ -952,7 +1056,10 @@ def run(a):
             usable = sorted((b for b in found if b['why'] is None), key=lambda b: np.linalg.norm(b['xy'] - [0.28, 0]))
             plan = b = None
             for cand in usable:
-                plan, why = plan_for(teacher, mv, cand, rng)
+                if a.grasp == 's4':  # s4 grasps at x 21-28 cm (failed at 29.4 on the arm)
+                    plan, why = ({'s4': True}, None) if cand['xy'][0] <= 0.28 else (None, 'beyond x 28 cm, outside s4\'s zone')
+                else:
+                    plan, why = plan_for(teacher, mv, cand, rng)
                 if plan is not None:
                     b = cand
                     break
@@ -969,9 +1076,12 @@ def run(a):
             say(f'[brick {idx}] {describe(b)}')
             t_b = time.time()
             mv.survey_to_load()
-            teacher.go_above(arm, plan['start_xyz'], plan['start_yaw'], plan['grip_open'], plan['q0'],
-                             final=plan['ticks'][0], path=plan['approach'])
-            held, g, ginfo = mv.grasp(plan)
+            if a.grasp == 's4':
+                held, g, ginfo = mv.grasp_s4(b, pol, g4, cams)
+            else:
+                teacher.go_above(arm, plan['start_xyz'], plan['start_yaw'], plan['grip_open'], plan['q0'],
+                                 final=plan['ticks'][0], path=plan['approach'])
+                held, g, ginfo = mv.grasp(plan)
             with open(a.out / 'runs' / f'{run_id}_grasp_b{idx:02d}_{datetime.now():%H%M%S}.csv', 'w', newline='') as f_:
                 w_ = csv.writer(f_)
                 w_.writerow(['t', 'phase', 'z_plan_cm', 'z_command_cm', 'z_measured_cm'])
