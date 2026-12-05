@@ -57,7 +57,8 @@ def _segment_distance(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
 
 def plan_hand(center: np.ndarray, size: np.ndarray, yaw: float,
               obstacles: list[tuple[np.ndarray,float]], rng: np.random.Generator,
-              kind: str='hand_steal', preferred: np.ndarray | None=None) -> HandPlan | None:
+              kind: str='hand_steal', preferred: np.ndarray | None=None,
+              avoid: np.ndarray | None=None, avoid_clearance: float=.05, inscribed: bool=False) -> HandPlan | None:
     """Find a conservative lateral push corridor inside the training workspace.
 
     Obstacles are table-frame centers and conservative bounding-circle radii.
@@ -65,34 +66,54 @@ def plan_hand(center: np.ndarray, size: np.ndarray, yaw: float,
     """
     center=np.asarray(center,float); size=np.asarray(size,float)
     if kind=='hand_occlude':
-        d=np.array([0.,-1. if center[1]>0 else 1.]); p=center.copy(); p[2]+=.10
-        return HandPlan(np.array([p-np.r_[d*.12,0],p,p,p-np.r_[d*.12,0]]),d,0.)
+        for sign in ((-1.,1.) if center[1]>0 else (1.,-1.)):
+            d=np.array([0.,sign]); p=center.copy(); p[2]+=.10
+            pts=np.array([p-np.r_[d*.12,0],p,p,p-np.r_[d*.12,0]])
+            if avoid is None or not len(avoid) or np.min(np.linalg.norm(interpolate_path(pts,30)[:,None,:]-np.asarray(avoid)[None,:,:],axis=-1))>=avoid_clearance:
+                return HandPlan(pts,d,0.)
+        return None
     angles=rng.permutation(np.arange(16)*2*np.pi/16)
     choices=[]
     for angle in angles:
         d=np.array([np.cos(angle),np.sin(angle)]); n=np.array([-d[1],d[0]])
-        if preferred is not None and np.dot(d,preferred)<.65:continue
+        # neighbor_move: roughly toward the target (was >=.65, which with conservative bounding circles left
+        # no corridor in 25/25 scenes); any non-backward push still changes the target's surroundings.
+        if preferred is not None and np.dot(d,preferred)<.0:continue
         ux=np.array([np.cos(yaw),np.sin(yaw)]); uy=np.array([-ux[1],ux[0]])
         extent=(abs(d@ux)*size[0]+abs(d@uy)*size[1])/2
         lateral=(abs(n@ux)*size[0]+abs(n@uy)*size[1])/2
         off=n*(.60*lateral if kind=='hand_rotate' else 0.)+n*.008 # align pad (local y=-8mm)
-        shift=float(rng.uniform(.035,.065)) if kind!='hand_rotate' else .032
-        start=center[:2]-d*(extent+.017)+off
-        end=start+d*(shift+.012)
-        new=center[:2]+d*shift
-        if not (.115<new[0]<.335 and abs(new[1])<.10):continue
-        if not (.07<start[0]<.43 and abs(start[1])<.18):continue
-        radius=float(np.linalg.norm(size[:2])/2)
-        gaps=[]
-        for p,r in obstacles:
-            gaps.append(_segment_distance(np.asarray(p)[:2],center[:2],new)-r-radius)
-            gaps.append(_segment_distance(np.asarray(p)[:2],start,end)-r-.009)
-        gap=min(gaps,default=.15)
-        if gap<.003:continue
+        sampled=float(rng.uniform(.035,.065)) if kind!='hand_rotate' else .032
+        extra=(.02,) if kind=='neighbor_move' else ()
+        # Try the sampled push first, then shorter ones: in cluttered scenes a fixed 3.5-6.5 cm push hit a
+        # neighbour in every direction.
+        found=None
+        for shift in [sampled]+[x for x in (.045,.035,.025,*extra) if x<sampled and kind!='hand_rotate']:
+            start=center[:2]-d*(extent+.017)+off
+            end=start+d*(shift+.012)
+            new=center[:2]+d*shift
+            if not (.115<new[0]<.335 and abs(new[1])<.10):continue
+            if not (.07<start[0]<.43 and abs(start[1])<.18):continue
+            # neighbor_move deliberately brings the pushed brick close to the target: use its inscribed half-width.
+            radius=float(min(size[:2])/2 if inscribed else np.linalg.norm(size[:2])/2)
+            gaps=[]
+            for p,r in obstacles:
+                gaps.append(_segment_distance(np.asarray(p)[:2],center[:2],new)-r-radius)
+                gaps.append(_segment_distance(np.asarray(p)[:2],start,end)-r-.009)
+            gap=min(gaps,default=.15)
+            if gap>=.003:found=(gap,shift,start,end);break
+        if found is None:continue
+        gap,shift,start,end=found
         z=max(.010,center[2]-.003)
         pre=np.r_[start,z]; post=np.r_[end,z]
         # Start high above the outside of the target, lower, contact, lift, depart.
         points=np.array([pre-np.r_[d*.11,-.11],pre+[0,0,.065],pre,post,post+[0,0,.065],post-np.r_[d*.11,-.11]])
+        if avoid is not None and len(avoid):
+            # Keep the whole hand path (palm sits behind/above the fingertip keyframes) clear of the arm.
+            path=interpolate_path(points,30)
+            clear=float(np.min(np.linalg.norm(path[:,None,:]-np.asarray(avoid)[None,:,:],axis=-1)))
+            if clear<avoid_clearance:continue
+            gap=min(gap,clear)
         choices.append((gap,HandPlan(points,d,shift)))
     return max(choices,key=lambda p:p[0])[1] if choices else None
 
@@ -119,17 +140,31 @@ class HandActor:
         from src.sim.geometry import footprint
         e=self.e; target=next(b for b in e.rnd.bricks if b.name==self.target); brick=target; preferred=None
         if self.kind=='neighbor_move':
-            others=[b for b in e.rnd.bricks if b.name!=target.name and not any(e.in_bin(b.name,d) for d in e.rnd.bins)]
+            tz=footprint(e,target)['pos_3d']
+            # Not the brick the target is stacked on (pushing it collapses the stack) nor one stacked on it.
+            others=[b for b in e.rnd.bricks if b.name!=target.name and not any(e.in_bin(b.name,d) for d in e.rnd.bins)
+                    and abs(footprint(e,b)['pos_3d'][2]-tz[2])<.010]
             if not others:return False
             brick=min(others,key=lambda b:np.linalg.norm(e.brick_position(b.name)-e.brick_position(target.name)))
             v=footprint(e,target)['pos_3d'][:2]-footprint(e,brick)['pos_3d'][:2];preferred=v/max(np.linalg.norm(v),1e-8)
         self.moved=brick.name; fp=footprint(e,brick); obstacles=[]
         for b in e.rnd.bricks:
             if b.name!=brick.name and not any(e.in_bin(b.name,d) for d in e.rnd.bins):
-                ob=footprint(e,b);obstacles.append((ob['pos_3d'],float(np.linalg.norm(b.size[:2])/2)))
+                ob=footprint(e,b)
+                # A brick the moved one is stacked ON is below the finger/brick push plane: not an obstacle
+                # (it blocked every direction in stack scenes).
+                if ob['pos_3d'][2]<fp['pos_3d'][2]-.010 and np.linalg.norm(ob['pos_3d'][:2]-fp['pos_3d'][:2])<float(np.linalg.norm(b.size[:2])/2+np.linalg.norm(brick.size[:2])/2):continue
+                obstacles.append((ob['pos_3d'],float(np.linalg.norm(b.size[:2])/2)))
         for name in e.rnd.bins:
             obstacles.append((e.rnd.table_rotation.T@e.bin_position(name),max(e.rnd.bin_specs[name]['radius'],.078)))
-        plan=plan_hand(fp['pos_3d'],brick.size,fp['yaw'],obstacles,self.rng,self.kind,preferred)
+        # Arm geometry in the table frame (after the teacher has yielded): sampled along every robot body.
+        robot=[i for i in range(e.model.nbody) if (n:=e.model.body(i).name) and n!=HAND_NAME and not n.startswith(('brick_','bin_','table','world','inspect','novel'))]
+        R=e.rnd.table_rotation.T; pts=[R@e.data.xpos[i] for i in robot]+[R@e.xyz]
+        avoid=np.array(pts+[(a+b)/2 for a,b in zip(pts,pts[1:])])  # body origins + link midpoints
+        if self.kind=='neighbor_move':
+            # The target is the brick we push toward: inscribed clearance (bounding circles left no corridor).
+            obstacles=[(p,(float(min(target.size[:2])/2) if np.allclose(p,footprint(e,target)['pos_3d']) else r)) for p,r in obstacles]
+        plan=plan_hand(fp['pos_3d'],brick.size,fp['yaw'],obstacles,self.rng,self.kind,preferred,avoid=avoid,inscribed=self.kind=='neighbor_move')
         if plan is None:return False
         self.plan=plan;self.origin=e.brick_position(brick.name);self.yaw0=fp['yaw'];self.frames=interpolate_path(plan.points,e.fps);self.index=0;self.active=True;self.finished=False;self.repetitions+=1
         R=e.rnd.table_rotation@Rotation.from_euler('z',np.arctan2(plan.direction[1],plan.direction[0])).as_matrix()

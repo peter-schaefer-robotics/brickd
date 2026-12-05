@@ -21,6 +21,7 @@ class Brick:
     yaw: float
     fused: bool = False
     kind: str = "duplo"
+    prefill: bool = False
 
 class Randomizer:
     def __init__(self,cfg,seed,profile='full_dr',held_out=False):
@@ -42,6 +43,91 @@ class Randomizer:
             out=np.array([('brick_2x2','brick_2x4')[i%2] for i in range(n)]); r.shuffle(out); return [str(k) for k in out]
         p=np.array([kinds[k] for k in names],float); p/=p.sum()
         return [str(k) for k in r.choice(names,size=n,p=p)]
+
+    def edge_bin_positions(self, k: int) -> list[np.ndarray]:
+        """bins at random positions along the reachable edge of the workspace (left side, far edge,
+        right side of bins.edge.x/y_max), moved inward by up to bins.edge.inward, within bins.edge.r_max of the robot
+        base, at least bins.edge.separation apart. Separate RNG stream so brick layouts stay seed-stable."""
+        e=self.c['bins']['edge']; (x0,x1),ym=e['x'],float(e['y_max']); rmax=float(e['r_max']); inward=float(e['inward']); sep=float(e['separation'])
+        r=np.random.default_rng(np.random.SeedSequence([int(self.seed),83]))
+        segs=[(np.array([x0,ym]),np.array([x1,ym]),np.array([0.,-1.])),(np.array([x1,ym]),np.array([x1,-ym]),np.array([-1.,0.])),
+              (np.array([x1,-ym]),np.array([x0,-ym]),np.array([0.,1.]))]
+        lens=np.array([np.linalg.norm(b-a) for a,b,_ in segs])
+        for _ in range(500):
+            out=[]
+            for _ in range(k):
+                for _ in range(200):
+                    j=int(r.choice(len(segs),p=lens/lens.sum())); a,b,n=segs[j]; pt=a+r.uniform()*(b-a)+n*r.uniform(0,inward)
+                    if np.hypot(*pt)<=rmax and all(np.linalg.norm(pt-q)>=sep for q in out): out.append(pt); break
+            if len(out)==k: return out
+        raise RuntimeError('no edge layout for the bins')
+
+    def uniform_placement(self) -> bool:
+        return self.c['brick'].get('placement', 'slots') == 'uniform'
+
+    def area_point(self, margin: float = 0.) -> np.ndarray:
+        """Brick centre drawn evenly over the reachable table area (brick.area_x/area_y, shrunk by margin).
+
+        Each axis is uniform, except that with probability brick.edge_bias the value comes from the outer
+        brick.edge_band of that axis (half from each side): the reach-limit rows and the sides near the bins
+        are where policies fail, so they are slightly oversampled instead of being averaged away.
+        """
+        b=self.c['brick']; r=self.r; out=[]
+        for lo,hi in (b['area_x'],b['area_y']):
+            lo,hi=lo+margin,hi-margin
+            if hi<=lo: out.append((lo+hi)/2); continue
+            band=min(float(b.get('edge_band',.012)),(hi-lo)/2)
+            if r.random()<float(b.get('edge_bias',.25)):
+                out.append(r.uniform(lo,lo+band) if r.random()<.5 else r.uniform(hi-band,hi))
+            else:
+                out.append(r.uniform(lo,hi))
+        return np.array(out)
+
+    def clear_of_bins(self, node: dict, clearance: float = .008) -> bool:
+        """True when a brick footprint stays outside every bin footprint (bins are built before the bricks)."""
+        from src.perception.scene_graph import corners
+        pts=corners(node)
+        for name,xy in getattr(self,'bins',{}).items():
+            spec=self.bin_specs.get(name,{}); d=pts-np.asarray(xy)[:2]
+            if spec.get('kind')=='bowl':
+                if np.min(np.linalg.norm(d,axis=1))<spec['radius']+clearance+.004: return False
+            else:
+                half=np.asarray(self.c['bins']['inner_half'])+.004+clearance
+                if np.any((np.abs(d[:,0])<half[0])&(np.abs(d[:,1])<half[1])): return False
+        return True
+
+    def clear_of_bins_circle(self, xy, radius: float, clearance: float = .008) -> bool:
+        """Conservative bin check for a footprint of unknown yaw: a circle of `radius` around xy."""
+        for name,bxy in getattr(self,'bins',{}).items():
+            spec=self.bin_specs.get(name,{}); d=np.asarray(xy)[:2]-np.asarray(bxy)[:2]
+            if spec.get('kind')=='bowl':
+                if np.linalg.norm(d)<spec['radius']+.004+clearance+radius: return False
+            else:
+                half=np.asarray(self.c['bins']['inner_half'])+.004+clearance+radius
+                if abs(d[0])<half[0] and abs(d[1])<half[1]: return False
+        return True
+
+    def uniform_layout(self, n: int) -> list[tuple[str, np.ndarray, float]] | None:
+        """n bricks placed independently and evenly over the table area, full yaw, rejection-sampled for jaw
+        clearance and bin clearance. No slots: every position in the reachable area is equally likely.
+        Returns None if no layout fits (caller falls back to the slot layout and counts it)."""
+        from src.perception.scene_graph import xy_gap
+        from src.sim.duplo import SHAPES
+        b=self.c['brick']; r=self.r; clearance=float(b.get('min_clearance',.018))
+        kinds=self.scatter_kinds(n); sizes=[SHAPES[k].size for k in kinds]
+        # Target-first placement. Brick 0 (the scene's designated target) is drawn uniformly ONCE and never moved;
+        # the others are placed sequentially at the first random pose that clears it, the bins and each other, and
+        # a distractor that doesn't fit is dropped. Re-drawing whole scenes on failure (tried first) silently rejects
+        # central targets in dense scenes; best-candidate packing pushed bricks into the corners.
+        placed={}
+        for i in range(n):
+            for _ in range(300 if i==0 else 120):
+                node={'pos_3d':np.r_[self.area_point(),0.],'size_3d':sizes[i],'yaw':float(r.uniform(-np.pi,np.pi))}
+                if self.clear_of_bins(node) and all(xy_gap(node,o)>=clearance for o in placed.values()):
+                    placed[i]=node; break
+            if 0 not in placed: return None
+        keep=sorted(placed)
+        return [(kinds[i],placed[i]['pos_3d'][:2].copy(),placed[i]['yaw']) for i in keep]
 
     def scatter_layout(self, n: int, slots: np.ndarray) -> list[tuple[str, np.ndarray, float]]:
         """Sizes, jittered slot positions and yaws for scattered bricks, rejection-sampled for jaw clearance.
@@ -79,7 +165,7 @@ class Randomizer:
                 return [(kinds[i],placed[i]['pos_3d'][:2].copy(),placed[i]['yaw']) for i in range(n)]
         return [(kinds[i],np.asarray(slots[i],float).copy(),legacy_yaw(idxs[i])) for i in range(n)]
 
-    def build(self, path, task, *, brick_count=None, include_novel_objects: bool=False, include_hand: bool=False, scenario: str|None=None):
+    def build(self, path, task, *, brick_count=None, include_novel_objects: bool=False, include_hand: bool=False, scenario: str|None=None, brick_xy=None):
         c=self.c; r=self.r; b=c['brick']; rob=c['robot']; dr=c['randomization']; root=ET.parse(path).getroot()
         root.find('compiler').set('meshdir',str(path.parent/'assets'))
         opt=root.find('option'); opt.set('timestep',str(c['physics_dt'])); opt.set('gravity',s([0,0,-9.81*(1+self.jitter(dr['gravity_fraction'],1)[0])]))
@@ -97,6 +183,42 @@ class Randomizer:
         table=add(world,'body',name='table_frame',quat=quat(tilt))
         contact=dict(condim='4', friction=s([(b['table_friction'][0] if self.held and self.dr else self.u(b['table_friction'])),.005,.0001]),solref=s([self.u(b['solref_time']),1]),solimp=s([.9,.95,self.u(b['solimp_width'])]))
         add(table,'geom',priority='1',name='table',type='box',pos='0.25 0 -0.018',size='.30 .29 .018',rgba='.63 .65 .67 1',**contact)
+        if c.get('table_markers', False):
+            # Visual-only white paper sheets + bold black ArUco-like squares (matching real calibration sheets under bricks).
+            mr = np.random.default_rng(np.random.SeedSequence([int(self.seed), 404]))
+            if mr.random() < 0.55:
+                for si in range(int(mr.integers(1, 3))):
+                    sx = float(mr.uniform(0.14, 0.36))
+                    sy = float(mr.uniform(-0.14, 0.14))
+                    add(table, 'geom', name=f'paper_{si}', type='box',
+                        pos=s([sx, sy, 0.00015]), size=s([0.09, 0.07, 0.00015]),
+                        rgba='0.93 0.93 0.92 1', contype='0', conaffinity='0')
+                    for mi in range(4):
+                        mx = sx + ((mi % 2) - 0.5) * 0.085 + float(mr.uniform(-0.008, 0.008))
+                        my = sy + ((mi // 2) - 0.5) * 0.065 + float(mr.uniform(-0.008, 0.008))
+                        add(table, 'geom', name=f'marker_b_{si}_{mi}', type='box',
+                            pos=s([mx, my, 0.00025]), size=s([0.022, 0.022, 0.0001]),
+                            rgba='0.06 0.06 0.06 1', contype='0', conaffinity='0')
+                        add(table, 'geom', name=f'marker_w_{si}_{mi}', type='box',
+                            pos=s([mx + float(mr.uniform(-0.005, 0.005)), my + float(mr.uniform(-0.005, 0.005)), 0.00032]),
+                            size=s([0.009, 0.009, 0.00008]),
+                            rgba='0.93 0.93 0.92 1', contype='0', conaffinity='0')
+        if c.get('background',{}).get('random',False):
+            # Random room instead of a black void (wrist/inspect cameras see past the table). Separate RNG stream:
+            # scene layouts stay seed-identical. Visual only (contype/conaffinity 0).
+            import colorsys
+            br=np.random.default_rng(np.random.SeedSequence([int(self.seed),78])); asset=root.find('asset') if root.find('asset') is not None else add(root,'asset')
+            def col(v=(.15,.85)): return s(colorsys.hsv_to_rgb(br.uniform(0,1),br.uniform(0,.6),br.uniform(*v)))
+            add(asset,'texture',name='bg_sky',type='skybox',builtin='gradient',rgb1=col((.4,.95)),rgb2=col((.05,.5)),width='256',height='256')
+            add(asset,'texture',name='bg_floor',type='2d',builtin=str(br.choice(['flat','checker','gradient'])),rgb1=col(),rgb2=col(),mark='random',random=f'{br.uniform(0,.25):.3f}',markrgb=col(),width='256',height='256')
+            add(asset,'material',name='bg_floor',texture='bg_floor',texrepeat=f'{br.uniform(1,8):.2f} {br.uniform(1,8):.2f}',reflectance=f'{br.uniform(0,.15):.3f}')
+            add(world,'geom',name='bg_floor',type='plane',pos=s([.25,0,-br.uniform(.55,.8)]),size='3 3 .1',material='bg_floor',contype='0',conaffinity='0')
+            if br.random()<c['background'].get('wall_probability',.6):
+                # A wall behind the workspace at a random distance/height (lab wall, screen, curtain...).
+                add(asset,'texture',name='bg_wall',type='2d',builtin=str(br.choice(['flat','checker','gradient'])),rgb1=col(),rgb2=col(),mark='random',random=f'{br.uniform(0,.2):.3f}',markrgb=col(),width='256',height='256')
+                add(asset,'material',name='bg_wall',texture='bg_wall',texrepeat=f'{br.uniform(1,6):.2f} {br.uniform(1,6):.2f}')
+                ang=br.uniform(-np.pi,np.pi); d=br.uniform(.7,1.6)
+                add(world,'geom',name='bg_wall',type='box',pos=s([.25+d*np.cos(ang),d*np.sin(ang),.2]),size=s([.02,1.5,1.2]),quat=quat(Rotation.from_euler('z',ang)),material='bg_wall',contype='0',conaffinity='0')
         for p in ([0.1,-.2,.65],[.42,.25,.5]):
             v=self.u(dr['light_scale']); add(world,'light',pos=s(p),diffuse=s([v]*3),dir='0 0 -1',directional='false')
         camera_tilt=Rotation.from_euler('xy',self.jitter(c['cameras'].get('top_tilt_deg',0),2),degrees=True); axes=camera_tilt.apply(np.array(top['xyaxes']).reshape(2,3)).ravel()
@@ -143,14 +265,27 @@ class Randomizer:
             cr=np.random.default_rng(np.random.SeedSequence([int(self.seed),77]))  # separate stream: scene layouts stay seed-identical
             labels=[(label,list(colorsys.hsv_to_rgb(cr.uniform(0,1),cr.uniform(.15,.9),cr.uniform(.3,.9)))) for label,_ in labels]
         swap=r.random()<c['bins'].get('swap_probability',0.0)
-        for label,col in labels:
+        edge=c['bins'].get('placement')=='edge'
+        edge_xy=self.edge_bin_positions(len(labels)) if edge else None
+        for li,(label,col) in enumerate(labels):
             name='bin_'+label; xy=np.array(c['bins'][label+'_center'])+r.uniform(-c['bins']['jitter'],c['bins']['jitter'],2)
-            if label!='structural':
+            if edge: xy=edge_xy[li].copy()
+            elif label!='structural':
                 xy[0]=r.uniform(*c['bins']['perimeter_x']); xy[1]*=-1 if swap else 1
             if self.held and label!='structural': xy[0]+=.015
             self.bins[name]=xy; binbody=add(world,'body',name=name,mocap='true',pos=s(tilt.apply([*xy,0])),quat=quat(tilt))
-            bowl=bool(r.random()<c['bins']['bowl_probability']) or label=='structural'; wall=c['bins']['bowl_rim_height'] if bowl else c['bins']['wall_height']; radius=c['bins']['bowl_radius']; self.bin_specs[name]={'kind':'bowl' if bowl else 'box','radius':radius,'rim':wall+.004}
-            if bowl:
+            bowl=bool(r.random()<c['bins']['bowl_probability']) or label=='structural'; wall=c['bins']['bowl_rim_height'] if bowl else c['bins']['wall_height']; radius=c['bins']['bowl_radius']
+            pr=np.random.default_rng(np.random.SeedSequence([int(self.seed),79,len(self.bin_specs)]))  # separate stream: layouts stay seed-identical
+            if label!='structural' and pr.random()<c['bins'].get('plate_probability',0.) and not (c['bins'].get('bowl_probability',0)>=1.):
+                # Flat plate (the real kit's guess): circular, low lip; containment/drop logic as bowls.
+                bowl=True; wall=c['bins']['plate_rim_height']; radius=float(pr.uniform(*c['bins']['plate_radius']))
+            # invisible drop spot = only the blue circle, no physical receptacle ("drop roughly at the
+            # circle"). Contained/placed like a flat plate (same bowl containment check), but no geometry at all.
+            invisible=label!='structural' and pr.random()<float(c['bins'].get('invisible_probability',0.))
+            if invisible: bowl=True; wall=.0; radius=float(pr.uniform(*c['bins']['plate_radius']))
+            self.bin_specs[name]={'kind':'bowl' if bowl else 'box','radius':radius,'rim':wall+.004,'plate':bool(bowl and wall<c['bins']['bowl_rim_height']),'invisible':bool(invisible)}
+            if invisible: pass
+            elif bowl:
                 # Flat-bottomed, circular receptacle with a 16-facet collision rim.
                 add(binbody,'geom',name=name+'_base',priority='1',type='cylinder',pos='0 0 .002',size=s([radius+t,.002]),rgba=s([*col,1]),**contact)
                 for j in range(16):
@@ -164,7 +299,11 @@ class Randomizer:
                         add(binbody,'geom',name=f'{name}_wall{axis}_{sign}',priority='1',type='box',pos=s(p),size=s(size),rgba=s([*col,1]),**contact)
         # Task-specific scenes remain available for focused benchmark episodes.
         if scenario is None:
-            scenario=str(r.choice(['single','edge','scattered','stack','cluster','double'],p=[.12,.08,.28,.18,.27,.07])) if task in (0,-1) else ('cluster' if task==1 else ('double' if task==3 and r.random()<.35 else str(r.choice(['single','edge','scattered','stack']))))
+            if task in (2,3,4) and self.uniform_placement():
+                # clicked-together pairs (one rigid piece) in ~12% of every pick task, not only rejects.
+                scenario='double' if r.random()<float(b.get('double_probability',.12)) else str(r.choice(['single','edge','scattered','stack']))
+            else:
+                scenario=str(r.choice(['single','edge','scattered','stack','cluster','double'],p=[.12,.08,.28,.18,.27,.07])) if task in (0,-1) else ('cluster' if task==1 else ('double' if task==3 and r.random()<.35 else str(r.choice(['single','edge','scattered','stack']))))
         elif scenario not in ('single','edge','scattered','stack','cluster','double'):
             raise ValueError(f'unknown scenario {scenario!r}')
         self.scenario=scenario; self.bricks=[]
@@ -174,7 +313,31 @@ class Randomizer:
                 raise ValueError(f'expected 1 to {SCATTER_CAPACITY} scattered bricks')
             self.scenario=scenario='scattered'
             n=brick_count
-        center=np.array([r.uniform(.225,.245),r.uniform(-.012,.012)]) if scenario!='edge' else np.array([r.uniform(.30,.32),r.uniform(-.035,.035)])
+        if scenario=='scattered' and self.uniform_placement():
+            # Six full-yaw bricks with jaw clearance fill ~86% of the reachable area: random packing falls back to
+            # slots for ~10% of scenes at ~4 s each. Five always fit (~0.4 s), so uniform scenes cap at uniform_max_bricks.
+            n=min(n,int(b.get('uniform_max_bricks',5)))
+        if self.uniform_placement():
+            # Evenly over the reachable area (no centre box, no slots). A cluster's 3x3 grid
+            # spans +-.0355 m around its centre, so its centre keeps that margin; edge scenes keep the far strip.
+            # A rotated cluster grid reaches .0355*sqrt(2) = .050 m from its centre; keep it clear of the bins.
+            # Every scene footprint (any yaw) must clear the bins: a 2x4 at y=-.055 overlapped a plate rim and
+            # physics shoved the brick 39 mm onto it. Radius = 2x4 half-diagonal (+ cluster grid reach).
+            radius=.036+(.0502 if scenario=='cluster' else 0.)
+            best=None
+            for k in range(600):
+                # A far-edge bin can cover the whole edge strip: after 200 tries the scene centre goes anywhere free.
+                strip=scenario=='edge' and k<200
+                center=np.array([r.uniform(.30,.32),r.uniform(*b['area_y'])]) if strip else self.area_point(margin=.052 if scenario=='cluster' else 0.)
+                if self.clear_of_bins_circle(center,radius): break
+                if best is None: best=center
+            else:
+                # Large clusters may not fit beside both bins: keep a centre; bricks that overlap a bin are dropped below.
+                center=best
+        else:
+            center=np.array([r.uniform(.225,.245),r.uniform(-.012,.012)]) if scenario!='edge' else np.array([r.uniform(.30,.32),r.uniform(-.035,.035)])
+        # Stacks share one yaw and clusters rotate as a whole (was: always axis-aligned, yaw 0).
+        group_yaw=float(r.uniform(-np.pi,np.pi)) if self.uniform_placement() and scenario in ('cluster','stack') else 0.
         if c['bins'].get('structural_bin') and scenario=='edge': center[0]=min(center[0],.285)
         # Piles use a near-contact grid with an outward-accessible perimeter. Scatter cells
         # fit even a 2x4 brick at arbitrary yaw without initial interpenetration.
@@ -185,32 +348,68 @@ class Randomizer:
         if c['bins'].get('structural_bin'): scatter[:,0]=np.minimum(scatter[:,0],.29)
         r.shuffle(scatter)
         fused_index=0 if scenario=='double' else (int(r.integers(n)) if scenario=='cluster' and r.random()<.30 else -1)
-        layout=self.scatter_layout(n,scatter) if scenario=='scattered' else None
+        layout=None; self.layout_fallback=False
+        if scenario=='scattered' and self.uniform_placement():
+            layout=self.uniform_layout(n); self.layout_fallback=layout is None
+        if scenario=='scattered' and layout is None: layout=self.scatter_layout(n,scatter)
+        if scenario=='scattered': n=len(layout)
+        if brick_xy is not None and layout:
+            # Position-grid eval: brick_0 at an exact table position (other draws unchanged, same seed otherwise).
+            layout[0]=(layout[0][0],np.asarray(brick_xy,float)[:2].copy(),layout[0][2])
+        # bins don't always start empty. Each bin gets 1-2 loose bricks with bins.prefill_probability.
+        prefill=[]
+        pr=np.random.default_rng(np.random.SeedSequence([int(self.seed),89]))
+        for bname,bxy in (self.bins.items() if c['bins'].get('prefill_probability',0) else []):
+            if pr.random()<float(c['bins']['prefill_probability']):
+                spec=self.bin_specs[bname]
+                for _ in range(1):   # one loose brick: two in one bin overlapped and were ejected up to 190 mm at reset
+                    if n+len(prefill)>=MAX_BRICKS: break
+                    # >= 40 mm inside the rim: a rotated 2x4 reaches 36 mm from its centre.
+                    if spec['kind']=='bowl': a=pr.uniform(0,2*np.pi); d=pr.uniform(0,max(spec['radius']-.040,0.)); off=d*np.array([np.cos(a),np.sin(a)])
+                    else: off=pr.uniform(-1,1,2)*np.maximum(half-.040,0.)
+                    prefill.append((np.asarray(bxy)[:2]+off,float(pr.uniform(-np.pi,np.pi))))
         last_top=0.
         for i in range(MAX_BRICKS):
-            active=i<n
+            active=i<n+len(prefill); pre=active and i>=n
             from src.sim.duplo import SHAPES
-            shape=SHAPES[layout[i][0]] if layout is not None and active else None
-            idx=0 if scenario in ('stack','cluster') else ((1 if shape.size[0]>1.3*shape.size[1] else 0) if shape is not None else int(r.integers(2))); size=np.array(b['sizes'][idx]) if shape is None else shape.size.copy(); double=active and i==fused_index; size[2]=b['double_height'] if double else size[2]
+            shape=SHAPES[layout[i][0]] if layout is not None and active and not pre else None
+            if task==3 and i==0 and shape is not None and shape.name not in ('brick_2x2','brick_2x4'):
+                # The marked target needs a box surface. Fit it inside the sampled
+                # footprint so the scatter layout and all clearances stay valid.
+                shape=SHAPES['brick_2x4' if shape.length>=SHAPES['brick_2x4'].length else 'brick_2x2']
+            if shape is None and active and scenario in ('single','edge') and self.c['brick'].get('kinds_in_single',True) and not (task==3 and i==0):
+                # All shapes in single/edge scenes too (was: generic box only). Separate RNG stream keeps layouts
+                # seed-identical; stacks/clusters/doubles stay box bricks (slopes/curves don't stack), and task-3
+                # reject targets stay box shapes (only those carry defect marks).
+                kinds=self.c['brick'].get('kinds') or {'brick_2x2':1.,'brick_2x4':1.}; names=sorted(kinds); w=np.array([kinds[k] for k in names],float)
+                shape=SHAPES[str(np.random.default_rng(np.random.SeedSequence([int(self.seed),91,i])).choice(names,p=w/w.sum()))]
+            if pre: shape=None
+            idx=0 if scenario in ('stack','cluster') and not pre else ((1 if shape.size[0]>1.3*shape.size[1] else 0) if shape is not None else int(r.integers(2))); size=np.array(b['sizes'][idx]) if shape is None else shape.size.copy(); double=active and not pre and i==fused_index; size[2]=b['double_height'] if double else size[2]
             kind=('cap' if i%2==0 else 'l_bracket') if include_novel_objects and active and scenario in ('single','scattered','edge') and i<2 and not double else (shape.name if shape is not None else 'duplo')
             if kind in ('cap','l_bracket'): shape=None
             if kind=='cap': size=np.array([.032,.032,.022])
             elif kind=='l_bracket': size=np.array([.035,.035,.021])
             xy=center.copy()
-            if scenario=='cluster' and active: xy+=grid[i]*.0355
-            elif scenario=='scattered' and active:
-                self.scatter_slots[f'brick_{i}']=int(np.argmin(np.linalg.norm(np.array([[x,y] for x in b['scatter_x'] for y in b['scatter_y']])-scatter[i],axis=1)))
+            if scenario=='cluster' and active and not pre: xy+=Rotation.from_euler('z',group_yaw).apply([*grid[i],0])[:2]*.0355
+            elif scenario=='scattered' and active and not pre:
+                # Uniform layouts have no slots: the id is just the brick index (counterfactual targets pick by it).
+                self.scatter_slots[f'brick_{i}']=i if self.uniform_placement() and not self.layout_fallback else int(np.argmin(np.linalg.norm(np.array([[x,y] for x in b['scatter_x'] for y in b['scatter_y']])-scatter[i],axis=1)))
                 xy=layout[i][1].copy()
-            if scenario=='scattered' and active:
+            if scenario=='scattered' and active and not pre:
                 yaw=layout[i][2]
             else:
-                yaw=0. if scenario in ('cluster','stack') else r.uniform(-np.pi,np.pi)
-            z=(last_top if scenario=='stack' else 0)+size[2]/2+.0008; last_top=z+size[2]/2
+                yaw=group_yaw if scenario in ('cluster','stack') else r.uniform(-np.pi,np.pi)
+            if pre:
+                xy,yaw=prefill[i-n]; z=.004+size[2]/2+.0008   # lying on the bin floor
+            else:
+                z=(last_top if scenario=='stack' else 0)+size[2]/2+.0008; last_top=z+size[2]/2
             defect=double or (task==3 and i==(n-1 if scenario=='stack' else 0)) or (task in (-1,0,4) and r.random()<.40); side_defect=(task==4 and i==(n-1 if scenario=='stack' else 0)) or (task!=3 and bool(r.integers(2)))
             name=f'brick_{i}'; pos=tilt.apply([*xy,z]) if active else np.array([0.,i*.12,-1.])
             # Marks are drawn for box bricks only (novel objects, slopes and curves stay clean).
             if kind not in ('duplo','brick_2x2','brick_2x4'): defect=False;side_defect=False
-            if active: self.bricks.append(Brick(name,size,pos,defect,side_defect,yaw,double,kind))
+            if active and not pre and i>0 and self.uniform_placement() and not self.clear_of_bins({'pos_3d':np.r_[xy,0.],'size_3d':size,'yaw':yaw},clearance=0.):
+                active=False; pos=np.array([0.,i*.12,-1.])   # owner: bricks that would spawn under a bin are deleted
+            if active: self.bricks.append(Brick(name,size,pos,defect,side_defect,yaw,double,kind,prefill=pre))
             body=add(world,'body',name=name,pos=s(pos),quat=quat(tilt*Rotation.from_euler('z',yaw)),gravcomp='0' if active else '1'); add(body,'freejoint',name=name+'_free')
             mass=(b['mass_ranges'][idx][1] if self.held and not double else self.u(b['double_mass'] if double else b['mass_ranges'][idx])) if self.dr else (0.03 if double else b['masses'][idx]); color=r.choice(b['colors']) if not self.held else r.choice([[.48,.13,.67],[.13,.72,.72]])
             # Base height excludes 4.7mm studs. Rigid fused double uses one body.

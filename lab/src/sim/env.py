@@ -40,6 +40,9 @@ class SO101Env(gym.Env):
     def __init__(self,cfg=None,assets=None,dr_profile='full_dr',telemetry_mode='full_smoothed_force',wrist_color_mode='grayscale',held_out=False,render=True,*,gripper_model=None,cameras=CAMERAS):
         self.cfg=copy.deepcopy(cfg or config())
         if gripper_model is not None: self.cfg.setdefault('gripper',{})['model']=gripper_model
+        servo=os.environ.get('SO101_SERVO_DR')   # v2: servo error size; default = full_dr config (+-1.5 deg)
+        if servo=='calibrated': self.cfg['robot'].update(zero_offset_deg=.4,backlash_deg=[.15,.4]); self.cfg['randomization']['telemetry_drift']=.003
+        elif servo=='uncal1': self.cfg['robot'].update(zero_offset_deg=1.,backlash_deg=[.3,.8]); self.cfg['randomization']['telemetry_drift']=.006
         self.cameras=tuple(cameras); self.assets=Path(assets or ROOT/'assets/so101/menagerie/so101.xml'); self.profile=dr_profile; self.telemetry_mode=telemetry_mode; self.wrist_color_mode=wrist_color_mode; self.held_out=held_out; self.render_enabled=render
         if not self.assets.is_file(): raise FileNotFoundError(f'{self.assets}; run python assets/so101/fetch.py')
         self.renderer=None; self.model=None; self.model_key=None; self.fps=self.cfg['fps']; self.h=self.cfg['height']; self.w=self.cfg['width']; self.task=0
@@ -47,7 +50,7 @@ class SO101Env(gym.Env):
         self.action_space=gym.spaces.Box(np.array([-1.91986,-1.74533,-1.69,-1.65806,-2.74385,-.17453],np.float32),np.array([1.91986,1.74533,1.69,1.65806,2.84121,1.74533],np.float32))
     def reset(self,*,seed=None,options=None):
         super().reset(seed=seed); self.close(); self.task=(options or {}).get('task',0); self.seed_value=int(seed if seed is not None else self.np_random.integers(2**31)); self.rnd=Randomizer(self.cfg,self.seed_value,self.profile,self.held_out)
-        xml=self.rnd.build(self.assets,self.task,brick_count=(options or {}).get('brick_count'),include_novel_objects=(options or {}).get('include_novel_objects',False),include_hand=(options or {}).get('include_hand',False),scenario=(options or {}).get('scenario')); key=(self.seed_value,self.task,self.profile,self.held_out,xml)
+        xml=self.rnd.build(self.assets,self.task,brick_count=(options or {}).get('brick_count'),include_novel_objects=(options or {}).get('include_novel_objects',False),include_hand=(options or {}).get('include_hand',False),scenario=(options or {}).get('scenario'),brick_xy=(options or {}).get('brick_xy')); key=(self.seed_value,self.task,self.profile,self.held_out,xml)
         # Repeated identical seeds reuse the compiled model. New geometry/inertial
         # randomization is compiled to preserve MuJoCo collision BVH correctness.
         if self.model_key!=key:
@@ -140,7 +143,8 @@ class SO101Env(gym.Env):
         jaws=set(self.jaw_bodies)
         containing={self.model.body(brick.name).id for brick in self.rnd.bricks
                     if self.in_bin(brick.name,destination)}
-        support={bin_id}
+        # Invisible drop spot (only the blue circle): no receptacle geometry, the brick rests on the table itself.
+        support={self.model.geom_bodyid[self.model.geom('table').id]} if self.rnd.bin_specs.get(destination,{}).get('invisible') else {bin_id}
         contacts=[tuple(int(self.model.geom_bodyid[g]) for g in (c.geom1,c.geom2))
                   for c in self.data.contact[:self.data.ncon] if c.dist<=0.0005]
         if any(brick_id in pair and not jaws.isdisjoint(pair) for pair in contacts):
