@@ -33,6 +33,14 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+try:  # needs mujoco, pyserial and pyrealsense2: on the robot laptop only ~/so101-vla-env has all three
+    import mujoco  # noqa: F401
+except ModuleNotFoundError:
+    VLA = Path.home() / 'so101-vla-env/bin/python'
+    if VLA.exists() and Path(sys.prefix).resolve() != VLA.parent.parent.resolve():  # another environment
+        os.execv(str(VLA), [str(VLA), *sys.argv])  # start again with that Python
+    sys.exit('This needs mujoco, pyserial and pyrealsense2: run it with ~/so101-vla-env/bin/python')
+
 import cv2
 import numpy as np
 
