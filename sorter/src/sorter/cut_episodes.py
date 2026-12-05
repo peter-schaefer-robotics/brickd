@@ -22,6 +22,13 @@ Keys: space play/pause, left/right one frame (shift: ten), 1-5 set a mark at the
 n/p next/previous episode. Every change is saved at once next to the dataset: <dataset>.cuts.json (everything),
 <dataset>.labels.csv (one row per episode) and <dataset>.segments.csv (the pieces: frame ranges, path, prompt).
 Correction episodes give no path A pieces; failed parts give none.
+
+Labelling as a team:
+
+    python cut_episodes.py split <dataset> --people anna,ben,carl     # blocks of episodes, prints each one's commands
+    python cut_episodes.py pack <dataset> <copy> --episodes 0-29      # light copy: colour videos those episodes need
+    python cut_episodes.py <copy> --labeller anna --episodes 0-29     # labels go to <copy>.cuts.anna.json
+    python cut_episodes.py merge <dataset> *.cuts.*.json              # one .cuts.json + tables; gaps, double work
 """
 import argparse
 import csv
@@ -199,6 +206,135 @@ def label_missing(cut):
     return [k for k in need if not label.get(k)]
 
 
+def table_paths(cuts_path):
+    """<stem>.cuts[.<labeller>].json -> <stem>.labels[.<labeller>].csv and <stem>.segments[.<labeller>].csv"""
+    m = re.match(r'(.*)\.cuts(\.[^./]+)?\.json$', str(cuts_path))
+    stem, who = (m.group(1), m.group(2) or '') if m else (str(cuts_path), '')
+    return f'{stem}.labels{who}.csv', f'{stem}.segments{who}.csv'
+
+
+def write_tables(store, cuts_path):
+    labels_csv, segments_csv = table_paths(cuts_path)
+    flags = ['route', 'pick_ok', 'place_ok', 'inspected', 'correction', 'disturbed', 'discard']
+    with open(labels_csv, 'w', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(['episode', 'done', 'labeller', 'task'] + LABEL_FIELDS + flags + ['notes', 'pick_prompt',
+                                                                                     'place_prompt'] + [k for k, _ in MARKS])
+        for e in sorted(store['episodes'], key=int):
+            c = store['episodes'][e]
+            label = c.get('label') or {}
+            w.writerow([e, c.get('done'), c.get('labeller', ''), c.get('task', '')] + [label.get(k, '') for k in LABEL_FIELDS]
+                       + [c.get(k, '') for k in flags] + [c.get('notes', ''), c.get('pick_prompt', ''), c.get('place_prompt', '')]
+                       + [(c.get('marks') or {}).get(k) for k, _ in MARKS])
+    with open(segments_csv, 'w', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(['episode', 'segment', 'path', 'start_frame', 'end_frame', 'prompt'])
+        for e in sorted(store['episodes'], key=int):
+            for seg in store['episodes'][e].get('segments', []):
+                w.writerow([e, seg['name'], seg['path'], seg['start'], seg['end'], seg['prompt']])
+
+
+def parse_episodes(spec):
+    """'0-29,35,40-44' -> {0..29, 35, 40..44}"""
+    out = set()
+    for part in filter(None, (x.strip() for x in (spec or '').split(','))):
+        a, _, b = part.partition('-')
+        out.update(range(int(a), int(b or a) + 1))
+    return out
+
+
+def episode_rows(root):
+    """The rows of meta/episodes (v3) without loading any frames."""
+    files = sorted(glob.glob(str(Path(root) / 'meta/episodes/**/*.parquet'), recursive=True))
+    return sorted((r for f in files for r in pq.read_table(f).to_pylist()), key=lambda r: r['episode_index'])
+
+
+def ranges(eps):
+    """[0,1,2,5,6] -> '0-2,5-6'"""
+    out, eps = [], sorted(eps)
+    for e in eps:
+        if out and e == out[-1][1] + 1:
+            out[-1][1] = e
+        else:
+            out.append([e, e])
+    return ','.join(f'{a}-{b}' if b > a else f'{a}' for a, b in out)
+
+
+def cmd_split(a):
+    """Contiguous blocks of episodes, one per person, with the commands each of them runs."""
+    root = Path(a.dataset).resolve()
+    eps = [r['episode_index'] for r in episode_rows(root)]
+    people = [x.strip() for x in a.people.split(',') if x.strip()]
+    blocks = [list(b) for b in np.array_split(np.array(eps), len(people))]
+    plan = {who: ranges(b) for who, b in zip(people, blocks)}
+    out = root.parent / f'{root.name}.assignments.json'
+    out.write_text(json.dumps({'dataset': root.name, 'episodes': len(eps), 'assignments': plan}, indent=1))
+    print(f'{len(eps)} episodes for {len(people)} people -> {out}')
+    for who, spec in plan.items():
+        n = len(parse_episodes(spec))
+        print(f'\n{who}: episodes {spec} ({n})')
+        print(f'  copy for labelling:  python cut_episodes.py pack {root} {root.name}_{who} --episodes {spec}')
+        print(f'  label:               python cut_episodes.py {root.name}_{who} --labeller {who} --episodes {spec}')
+        print(f'  send back:           {root.name}_{who}.cuts.{who}.json')
+    print(f'\nall back in one folder: python cut_episodes.py merge {root} <the .cuts.<name>.json files>')
+
+
+def cmd_pack(a):
+    """A copy for labelling: metadata, joint data and only the colour videos the chosen episodes need, no depth."""
+    import shutil
+    root, dest = Path(a.dataset).resolve(), Path(a.dest).resolve()
+    info = json.loads((root / 'meta/info.json').read_text())
+    keys = [k for k, f in info['features'].items() if f.get('dtype') == 'video'
+            and not (f.get('info') or {}).get('is_depth_map') and not k.endswith('_depth')]
+    want = parse_episodes(a.episodes) if a.episodes else None
+    for sub in ('meta', 'data'):
+        shutil.copytree(root / sub, dest / sub, dirs_exist_ok=True)
+    files = set()
+    for r in episode_rows(root):
+        if want is None or r['episode_index'] in want:
+            for k in keys:
+                if r.get(f'videos/{k}/chunk_index') is not None:
+                    files.add(info['video_path'].format(video_key=k, chunk_index=r[f'videos/{k}/chunk_index'],
+                                                        file_index=r[f'videos/{k}/file_index']))
+    for rel in sorted(files):
+        (dest / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(root / rel, dest / rel)
+    size = sum(f.stat().st_size for f in dest.rglob('*') if f.is_file())
+    print(f'{dest}: {len(files)} video files, {size / 1e9:.2f} GB (depth left out)')
+
+
+def cmd_merge(a):
+    """Everyone's .cuts.<name>.json into one .cuts.json with its tables; reports gaps and double work."""
+    root = Path(a.dataset).resolve()
+    eps = [r['episode_index'] for r in episode_rows(root)]
+    merged, origin, clashes = {}, {}, []
+    for f in a.files:
+        store = json.loads(Path(f).read_text())
+        who = store.get('labeller') or re.sub(r'.*\.cuts\.([^./]+)\.json$', r'\1', str(f))
+        for e, c in store.get('episodes', {}).items():
+            c = dict(c, labeller=c.get('labeller') or who)
+            if e in merged:
+                clashes.append(f'episode {e}: {origin[e]} and {who}')
+                if (c.get('done'), c.get('updated', '')) <= (merged[e].get('done'), merged[e].get('updated', '')):
+                    continue
+            merged[e], origin[e] = c, who
+        print(f'{who}: {sum(bool(c.get("done")) for c in store.get("episodes", {}).values())} done of '
+              f'{len(store.get("episodes", {}))} touched ({f})')
+    out = Path(a.out) if a.out else root.parent / f'{root.name}.cuts.json'
+    store = {'dataset': root.name, 'marks': [k for k, _ in MARKS], 'merged_from': [str(f) for f in a.files],
+             'updated': time.strftime('%Y-%m-%dT%H:%M:%S'), 'episodes': dict(sorted(merged.items(), key=lambda x: int(x[0])))}
+    if out.exists() and not a.force:
+        raise SystemExit(f'{out} exists; --force to overwrite it')
+    out.write_text(json.dumps(store, indent=1))
+    write_tables(store, out)
+    missing = [e for e in eps if str(e) not in merged]
+    open_ = [int(e) for e, c in merged.items() if not c.get('done')]
+    print(f'-> {out}: {sum(bool(c.get("done")) for c in merged.values())} of {len(eps)} episodes done')
+    print(f'   not labelled: {ranges(missing) or "none"}; started, not done: {ranges(open_) or "none"}')
+    if clashes:
+        print('   labelled twice (kept the finished or newer one): ' + '; '.join(clashes))
+
+
 class Cuts:
     def __init__(self, data, path):
         self.data, self.path, self.lock = data, Path(path), threading.Lock()
@@ -236,6 +372,7 @@ class Cuts:
         segs, done = self.segments(e, cut)
         with self.lock:
             self.store['episodes'][str(e)] = dict(cut, task=self.data.episodes[e]['task'], segments=segs, done=done,
+                                                  labeller=self.store.get('labeller', ''),
                                                   updated=time.strftime('%Y-%m-%dT%H:%M:%S'))
             self.store['updated'] = time.strftime('%Y-%m-%dT%H:%M:%S')
             tmp = self.path.with_suffix('.tmp')
@@ -245,25 +382,7 @@ class Cuts:
         return segs, done
 
     def write_csv(self):
-        stem = str(self.path)[:-len('.cuts.json')] if str(self.path).endswith('.cuts.json') else str(self.path)
-        flags = ['route', 'pick_ok', 'place_ok', 'inspected', 'correction', 'disturbed', 'discard']
-        with open(stem + '.labels.csv', 'w', newline='') as f:
-            w = csv.writer(f)
-            w.writerow(['episode', 'done', 'task'] + LABEL_FIELDS + flags + ['notes', 'pick_prompt', 'place_prompt']
-                       + [k for k, _ in MARKS])
-            for e in sorted(self.store['episodes'], key=int):
-                c = self.store['episodes'][e]
-                label = c.get('label') or {}
-                w.writerow([e, c.get('done'), c.get('task', '')] + [label.get(k, '') for k in LABEL_FIELDS]
-                           + [c.get(k, '') for k in flags] + [c.get('notes', ''), c.get('pick_prompt', ''),
-                                                              c.get('place_prompt', '')]
-                           + [(c.get('marks') or {}).get(k) for k, _ in MARKS])
-        with open(stem + '.segments.csv', 'w', newline='') as f:
-            w = csv.writer(f)
-            w.writerow(['episode', 'segment', 'path', 'start_frame', 'end_frame', 'prompt'])
-            for e in sorted(self.store['episodes'], key=int):
-                for s in self.store['episodes'][e].get('segments', []):
-                    w.writerow([e, s['name'], s['path'], s['start'], s['end'], s['prompt']])
+        write_tables(self.store, self.path)
 
     def summary(self, e):
         c = self.store['episodes'].get(str(e))
@@ -510,14 +629,37 @@ init();
 
 
 def main():
+    import sys
+    if len(sys.argv) > 1 and sys.argv[1] in ('split', 'pack', 'merge'):
+        p = argparse.ArgumentParser(prog=f'cut_episodes.py {sys.argv[1]}')
+        p.add_argument('dataset', help='folder of the full LeRobot dataset')
+        if sys.argv[1] == 'split':
+            p.add_argument('--people', required=True, help='names, comma separated: anna,ben,carl')
+        elif sys.argv[1] == 'pack':
+            p.add_argument('dest', help='folder for the labelling copy')
+            p.add_argument('--episodes', help="e.g. 0-29,35; default all")
+        else:
+            p.add_argument('files', nargs='+', help='the .cuts.<name>.json files')
+            p.add_argument('--out', help='default <dataset>.cuts.json next to the dataset')
+            p.add_argument('--force', action='store_true', help='overwrite an existing merged file')
+        a = p.parse_args(sys.argv[2:])
+        return {'split': cmd_split, 'pack': cmd_pack, 'merge': cmd_merge}[sys.argv[1]](a)
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('dataset', help='folder of a LeRobot dataset (with meta/info.json)')
-    p.add_argument('--out', help='cuts file, default <dataset>.cuts.json next to the dataset')
+    p.add_argument('--labeller', help='your name: labels go to <dataset>.cuts.<name>.json, for merging later')
+    p.add_argument('--episodes', help="only these episodes, e.g. 0-29,35 (from 'split')")
+    p.add_argument('--out', help='cuts file, default <dataset>.cuts.json (or .cuts.<labeller>.json) next to the dataset')
     p.add_argument('--port', type=int, default=8092)
     p.add_argument('--host', default='127.0.0.1', help='0.0.0.0 to let other machines label too')
     a = p.parse_args()
     data = Dataset(a.dataset)
-    cuts = Cuts(data, a.out or data.root.parent / f'{data.root.name}.cuts.json')
+    if a.episodes:
+        keep = parse_episodes(a.episodes)
+        data.episodes = {e: v for e, v in data.episodes.items() if e in keep}
+    name = f'{data.root.name}.cuts.{a.labeller}.json' if a.labeller else f'{data.root.name}.cuts.json'
+    cuts = Cuts(data, a.out or data.root.parent / name)
+    if a.labeller:
+        cuts.store['labeller'] = a.labeller
     marks = [{'name': k, 'label': label} for k, label in MARKS]
 
     class Handler(BaseHTTPRequestHandler):
