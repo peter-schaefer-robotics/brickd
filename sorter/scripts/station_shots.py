@@ -9,8 +9,9 @@ The arm starts from its rest pose (as at the start of every recorded episode) an
 the jaws and press Enter, it closes. The arm moves in joint space to the station pose of the recordings: the hold of
 episode 65, the most typical of the 50 station holds in episodes 44-102 (forward kinematics: the gripper stays above
 11.8 cm on the way). The sorter should use the same joint pose, so its pictures match these. At the station the
-wrist turns in --step-deg steps over +-roll-deg; at each step the arm stands still and the side and hand cameras
-save a picture. Then it goes back to the loading pose; Enter opens the gripper. Next take: Enter (same brick gripped
+measured pose is corrected until it matches (the arm sags a few cm under its weight otherwise), then the wrist turns
+in --step-deg steps over +-roll-deg (default 150, nearly to both end stops, at most --roll-speed deg/s); at each
+step the arm stands still for --settle seconds and the side and hand cameras save a picture. Then it goes back to the loading pose; Enter opens the gripper. Next take: Enter (same brick gripped
 anew), or `b <name>` (new brick), `l <label>` (new class), q quits and parks the arm.
 
 Pictures: ~/so101-data/stills/station_<date>/<label>/<brick>_t<take>_r<roll>_{side,hand}.png, list in shots.csv.
@@ -73,13 +74,14 @@ class Arm:
             self.bus._txrx(sid, 0x03, [40, 1], 0)  # Torque_Enable
         self.torque, self.cmd = True, cur
 
-    def move(self, target_ticks, seconds):
+    def move(self, target_ticks, seconds, max_step_deg=None):
         """Min-jerk in joint space from the last command to target_ticks; every step through the safety filter."""
+        step = max_step_deg or self.a.max_step_deg
         start, n = self.cmd.copy(), max(2, int(seconds * self.a.hz))
         for i in range(1, n + 1):
             s = i / n
             s = 10 * s ** 3 - 15 * s ** 4 + 6 * s ** 5
-            safe, floor = self.kin.filter_safe_ticks(self.cmd, start + (target_ticks - start) * s, self.a.max_step_deg)
+            safe, floor = self.kin.filter_safe_ticks(self.cmd, start + (target_ticks - start) * s, step)
             if floor:
                 raise RuntimeError('floor guard: the next step would take the gripper below the table')
             self.bus.write_goal_positions_ticks(safe)
@@ -88,10 +90,23 @@ class Arm:
         for _ in range(int(0.8 * self.a.hz)):  # let the clamped steps catch up with the target
             if np.abs(self.cmd - target_ticks).max() < 1:
                 break
-            safe, _ = self.kin.filter_safe_ticks(self.cmd, target_ticks, self.a.max_step_deg)
+            safe, _ = self.kin.filter_safe_ticks(self.cmd, target_ticks, step)
             self.bus.write_goal_positions_ticks(safe)
             self.cmd = safe
             time.sleep(1.0 / self.a.hz)
+
+    def hold_at(self, target_ticks, tries=4, tol=8.0, max_fix=60.0):
+        """Correct the sag: command target + (target - measured) for the four arm joints until the measured pose is
+        within tol ticks. Returns the corrected command, the base for the wrist steps."""
+        cmd = target_ticks.copy()
+        for _ in range(tries):
+            time.sleep(0.3)
+            err = target_ticks[:4] - self.present()[:4]
+            if np.abs(err).max() <= tol:
+                break
+            cmd[:4] = cmd[:4] + np.clip(err, -max_fix, max_fix)
+            self.move(cmd, 0.4)
+        return cmd
 
     def ticks(self, body, grip):
         return self.kin.m100_to_ticks(np.append(body, grip))
@@ -142,9 +157,11 @@ def main():
     p.add_argument('--label', required=True, help='class: good, circle, cross, mark, tape, stain')
     p.add_argument('--brick', required=True, help='a name for the physical brick, e.g. g2x2a')
     p.add_argument('--go', action='store_true', help='move the arm (default: dry run)')
-    p.add_argument('--roll-deg', type=float, default=60.0, help='wrist turns +- this much (first run 60, later 90)')
-    p.add_argument('--step-deg', type=float, default=15.0)
-    p.add_argument('--torque-pct', type=int, default=40)
+    p.add_argument('--roll-deg', type=float, default=150.0, help='wrist turns +- this much, kept 10 deg off the end stops')
+    p.add_argument('--step-deg', type=float, default=20.0)
+    p.add_argument('--roll-speed', type=float, default=150.0, help='wrist speed between pictures, deg/s')
+    p.add_argument('--settle', type=float, default=0.2, help='seconds standing still before each picture')
+    p.add_argument('--torque-pct', type=int, default=60)
     p.add_argument('--max-step-deg', type=float, default=1.5, help='per control step (30 Hz: 45 deg/s at most)')
     p.add_argument('--hz', type=float, default=30.0)
     p.add_argument('--tolerance', type=float, default=12.0, help='start pose vs recorded rest pose, normalised units')
@@ -164,9 +181,15 @@ def main():
     zmin = min(path_min_z(arm.kin, np.append(now[:5], GRIP_CLOSED), load_m100),
                path_min_z(arm.kin, load_m100, station_m100)) * 100
     xyz = arm.kin.fk_xyz(arm.kin.m100_to_ticks(station_m100)) * 100
-    rolls = np.arange(-a.roll_deg, a.roll_deg + 1e-6, a.step_deg)
+    station_roll = arm.kin.m100_to_ticks(np.append(STATION, GRIP_CLOSED))[4]
+    lo, hi = arm.kin.cmin[4] + 10 * TICKS_PER_DEG, arm.kin.cmax[4] - 10 * TICKS_PER_DEG
+    k = int(a.roll_deg // a.step_deg)  # symmetric around 0 (the recorded orientation), as far as the range allows
+    rolls = [i * a.step_deg for i in range(-k, k + 1) if lo <= station_roll + i * a.step_deg * TICKS_PER_DEG <= hi]
+    if not rolls:
+        sys.exit('No wrist step lies inside the calibrated range.')
     print(f'station gripper at {np.round(xyz, 1)} cm; lowest point on the way rest -> load -> station {zmin:.1f} cm; '
-          f'wrist steps {rolls.tolist()} deg')
+          f'wrist steps {[int(r) for r in rolls]} deg (end stops at {round((lo - station_roll) / TICKS_PER_DEG - 10)} and '
+          f'+{round((hi - station_roll) / TICKS_PER_DEG + 10)} deg)')
     if zmin < 2.0:
         sys.exit('The planned path dips below 2 cm: not moving.')
     cams = Cameras()
@@ -195,11 +218,15 @@ def main():
             arm.move(arm.ticks(arm.kin.ticks_to_m100(arm.cmd)[:5], GRIP_CLOSED), 1.0)
             station = arm.ticks(STATION, GRIP_CLOSED)
             arm.move(station, 3.0)
+            station = arm.hold_at(station)  # sag corrected
+            fast = max(a.max_step_deg, 2.0 * a.roll_speed / a.hz)  # only the wrist turns now
+            prev = 0.0
             for r in rolls:
                 target = station.copy()
                 target[4] = station[4] + r * TICKS_PER_DEG
-                arm.move(target, 0.8)
-                time.sleep(0.5)  # stand still for the picture
+                arm.move(target, max(0.15, abs(r - prev) / a.roll_speed), fast)
+                prev = r
+                time.sleep(a.settle)  # stand still for the picture
                 side, hand = cams.grab()
                 stem = f'{brick}_t{take}_r{int(r):+d}'
                 cv2.imwrite(str(folder / f'{stem}_side.png'), side)
@@ -210,7 +237,7 @@ def main():
                     csv.writer(f).writerow([datetime.now().isoformat(timespec='seconds'), label, brick, take, int(r),
                                             f'{label}/{stem}_side.png', f'{label}/{stem}_hand.png', pose])
             print(f'  {len(rolls)} pictures in {folder}')
-            arm.move(station, 0.8)
+            arm.move(station, max(0.3, abs(prev) / a.roll_speed), fast)
             arm.move(arm.ticks(LOAD, GRIP_CLOSED), 3.0)
             input('  Back at the loading pose. Hold the brick, Enter opens the gripper: ')
             arm.move(arm.ticks(LOAD, GRIP_OPEN), 1.0)
