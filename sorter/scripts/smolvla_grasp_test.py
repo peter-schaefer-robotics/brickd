@@ -10,9 +10,10 @@
 (~/grasp is a link to ~/smolvla_grasp_test.py.)
 
 --selftest loads the policy and times a few predictions on blank images; no camera, no arm.
-Per trial, from the rest pose: the arm is free (torque off), only the gripper is held open; you guide the arm by
-hand until the open jaws are about 5 cm above a brick, square to it (the start of the grasp pieces in training), and
-KEEP HOLDING IT while you press Enter: the arm then holds itself and you let go. The policy then sees the raw top (1280x720) and hand (640x480) images, the joint state and the
+Per trial, from the rest pose: name the brick, then move the LEADER arm as when recording: the follower follows
+(slowly until it has caught up) until its open jaws are about 5 cm above the brick, square to it (the start of the
+grasp pieces in training); open the gripper with the leader's trigger. Enter: the follower holds there, the leader
+can be let go. The policy then sees the raw top (1280x720) and hand (640x480) images, the joint state and the
 prompt, predicts 50 actions and the arm follows the first --horizon of them at 30 Hz, then it predicts again. It
 stops when the gripper has been closing for --after-close s (the lift), or after --max-seconds. You answer whether
 it got the brick; the arm goes up to the loading pose, Enter opens the gripper, and it parks in the rest pose (the
@@ -25,7 +26,9 @@ Log: ~/so101-data/grasp_tests/<date>.csv with the first frames of each trial.
 """
 import argparse
 import csv
+import json
 import os
+import threading
 import sys
 import time
 from datetime import datetime
@@ -37,6 +40,7 @@ import station_shots as ss  # noqa: E402  (re-starts with ~/so101-vla-env's Pyth
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
+from so101_real_deploy import LEADER_SERIAL, map_leader_to_follower_ticks  # noqa: E402
 
 TOP_SERIAL = '349222060289'
 MODELS = Path.home() / 'so101-models'
@@ -131,11 +135,31 @@ class Cameras:
         self.hand.release()
 
 
-def gripper_open_only(arm, grip_m100):
-    """Torque on the gripper servo alone, holding it at grip_m100; the arm stays free to be guided by hand."""
-    ticks = int(round(float(arm.kin.m100_to_ticks(np.append(ss.REST[:5], grip_m100))[5])))
-    arm.bus._txrx(6, 0x03, [42, ticks & 0xFF, (ticks >> 8) & 0xFF], 0)
-    arm.bus._txrx(6, 0x03, [40, 1], 0)
+class Leader:
+    """The leader arm (passive, torque off), mapped onto the follower's calibrated ranges as Studio's teleop does."""
+
+    def __init__(self, calib):
+        self.bus = ss.SafeSTS3215(ss.find_serial_port(LEADER_SERIAL, '/dev/ttyACM0'))
+        self.bus.disable_torque_all()
+        self.cal = json.loads(Path(calib).read_text())
+
+    def target(self, follower_cal):
+        return map_leader_to_follower_ticks(self.bus.read_positions_ticks(), self.cal, follower_cal)
+
+
+def teleop_until_enter(arm, leader, hz, max_step_deg):
+    """The follower follows the leader until Enter; at 1 deg per step until it has caught up (within 5 deg)."""
+    done = threading.Event()
+    threading.Thread(target=lambda: (input(), done.set()), daemon=True).start()
+    caught_up = False
+    while not done.is_set():
+        t0 = time.time()
+        target = leader.target(arm.kin.cal)
+        caught_up = caught_up or np.abs(target - arm.cmd).max() / ss.TICKS_PER_DEG < 5
+        safe, _ = arm.kin.filter_safe_ticks(arm.cmd, target, max_step_deg if caught_up else 1.0)
+        arm.bus.write_goal_positions_ticks(safe)
+        arm.cmd = safe
+        time.sleep(max(0.0, 1.0 / hz - (time.time() - t0)))
 
 
 def main():
@@ -152,6 +176,8 @@ def main():
     p.add_argument('--max-step-deg', type=float, default=4.0, help='per control step (30 Hz: 120 deg/s at most)')
     p.add_argument('--torque-pct', type=int, default=60)
     p.add_argument('--calib', type=Path, default=Path.home() / 'so101-lab/calibration/latest_follower_arm.json')
+    p.add_argument('--leader-calib', type=Path, default=Path.home() / 'so101-lab/calibration/latest_leader_arm.json')
+    p.add_argument('--teleop-step-deg', type=float, default=3.0, help='follower speed limit while following the leader')
     p.add_argument('--xml', type=Path, default=Path.home() / 'so101-lab/assets/so101/menagerie/so101.xml')
     p.add_argument('--log', type=Path, default=Path.home() / f'so101-data/grasp_tests/{datetime.now():%Y-%m-%d}.csv')
     a = p.parse_args()
@@ -173,6 +199,7 @@ def main():
         return
 
     arm = ss.Arm(a)
+    leader = Leader(a.leader_calib)
     cams = Cameras()
     a.log.parent.mkdir(parents=True, exist_ok=True)
     new = not a.log.exists()
@@ -183,9 +210,7 @@ def main():
     try:
         while True:
             trial += 1
-            arm.bus.disable_torque_all()  # only ever in the rest pose
-            arm.torque = False
-            gripper_open_only(arm, ss.GRIP_OPEN)
+            arm.torque_on()  # holds the rest pose
             words = input(f'\n[trial {trial}] Brick (colour shape, e.g. red 2x2){" [Enter = " + prompt + "]" if prompt else ""}: ').split()
             if words:
                 prompt = prompt_for(words)
@@ -194,9 +219,9 @@ def main():
                 trial -= 1
                 continue
             print(f'  prompt: "{prompt}"')
-            input(f'[trial {trial}] Guide the arm by hand: open jaws ~5 cm above the brick, square to it. '
-                  'KEEP HOLDING it and press Enter; then let go: ')
-            arm.torque_on()  # holds the pose the hand put it in
+            print(f'[trial {trial}] Move the LEADER: follower ~5 cm above the brick, square to it, gripper open '
+                  '(leader trigger). Enter when it is there:', flush=True)
+            teleop_until_enter(arm, leader, a.hz, a.teleop_step_deg)  # the follower now holds this pose
             top, hand = cams.grab()
             state = arm.kin.ticks_to_m100(arm.present())
             if not a.go:
@@ -252,6 +277,7 @@ def main():
         arm.park_and_release()
         cams.close()
         arm.bus.ser.close()
+        leader.bus.ser.close()
 
 
 if __name__ == '__main__':
