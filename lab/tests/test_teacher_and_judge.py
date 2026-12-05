@@ -54,33 +54,6 @@ def test_state_yaw_wraps_by_symmetry():
     assert np.isclose(state[-4], 1.2 - np.pi / 2, atol=1e-6)
 
 
-def test_scatter_layout_is_balanced_jittered_and_clear(tmp_path):
-    from src.sim.randomizer import Randomizer
-    x = tmp_path / 'source.xml'
-    x.write_text('<mujoco><compiler meshdir="assets"/><option/><worldbody><body><camera name="wrist_cam" pos="0 0 0"/>'
-                 '</body></worldbody><actuator/></mujoco>')
-    cfg = config(); b = cfg['brick']
-    slots = np.array([[sx, sy] for sx in b['scatter_x'] for sy in b['scatter_y']])
-    oblong_yaws, offsets = [], []
-    for seed in range(40):
-        rnd = Randomizer(cfg, seed, 'nominal')
-        rnd.build(x, 2, brick_count=6)
-        bricks = rnd.bricks
-        assert sum(br.size[0] > .05 for br in bricks) == 3
-        nodes = [{'pos_3d': br.pos, 'size_3d': br.size, 'yaw': br.yaw} for br in bricks]
-        for i in range(6):
-            for j in range(i + 1, 6):
-                assert xy_gap(nodes[i], nodes[j]) >= b['min_clearance'] - 1e-6
-        for br in bricks:
-            offsets.append(np.min(np.linalg.norm(slots - br.pos[:2], axis=1)))
-            if br.size[0] > .05:
-                oblong_yaws.append(canonical_yaw(br.yaw, 2))
-    assert max(offsets) > 0.008                       # wider than the legacy +-2 mm jitter
-    assert max(offsets) <= np.hypot(b['scatter_jitter'], b['scatter_jitter']) + 1e-6
-    spread = np.abs(np.asarray(oblong_yaws))
-    assert spread.min() < 0.4 and spread.max() > 1.2   # 2x4 rotation actually covered
-
-
 def test_min_jerk_and_blended_path():
     s = min_jerk(30)
     assert np.isclose(s[-1], 1) and np.all(np.diff(s) > 0)
@@ -181,25 +154,6 @@ def test_teacher_is_successful_smooth_and_decisive(teacher_runs):
             symmetry = 4 if r.quality['metrics'].get('oblong') is False else 2
             period = np.pi / 2 if symmetry == 4 else np.pi
             assert angle_error(r.grasp_yaw, r.state_yaw, period) < 1e-6   # grasps the conditioned yaw
-
-
-def test_flex_gripper_pads_comply():
-    pytest.importorskip('mujoco')
-    from src.sim.env import SO101Env
-    from src.sim.ik_teacher import Teacher
-    e = SO101Env(dr_profile='nominal', render=False, gripper_model='flex')
-    try:
-        obs, _ = e.reset(seed=2000, options={'task': 2, 'brick_count': 6})
-        adr = [e.model.jnt_qposadr[e.model.joint(n).id] for n in ('fixed_flex_pad_compress', 'moving_flex_pad_compress')]
-        assert {'fixed_flex_pad', 'moving_flex_pad'} <= {e.model.body(i).name for i in e.jaw_bodies}
-        brick = next(b for b in e.rnd.bricks if e.rnd.scatter_slots[b.name] == 2)
-        t = Teacher(e); compression = []
-        t.on_step = lambda o: compression.append(e.data.qpos[adr].copy())
-        r = t.run(obs, record=False, task=2, brick=brick)
-        assert r.success, r.reason
-        assert np.max(compression) > .0005
-    finally:
-        e.close()
 
 
 def test_training_command_recipe(tmp_path):

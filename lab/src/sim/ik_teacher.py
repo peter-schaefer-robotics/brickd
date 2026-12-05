@@ -307,6 +307,8 @@ class Teacher:
         e=self.e; self.frames=[]; self.local=[]; self.record=record; self.obs=e.observe() if obs is None else obs; task=max(0,e.task) if task is None else task
         remaining=unsorted(e); visible=exposed(e,remaining); brick=brick or (self.choose(task,remaining) if task else None); self.prompt=target_prompt(task,brick.name,{b.name:e.brick_position(b.name) for b in visible}) if brick else TASKS[task]
         self.active_brick=brick.name if brick else None
+        # Ground-truth target as presented at the start of the skill, not after transport into a bin.
+        start_xy=e.brick_position(brick.name)[:2].tolist() if brick else None
         if self.contact_recorder:self.contact_recorder.reset_episode()
         rng=np.random.default_rng(np.random.SeedSequence([e.seed_value,e.frame,300]))
         disturbance=str(rng.choice(self.disturbance_kinds)) if task>=2 and rng.random()<self.disturbance_prob else None
@@ -332,7 +334,7 @@ class Teacher:
                 quality=judge(self.tracer.trace(),config_from(e.cfg.get('quality')),success=success)
                 self.tracer=None
             state_yaw=target_yaw(self.conditioning.target) if self.conditioning.target is not None else None
-            return Rollout(self.prompt,self.frames,success,reason,e.seed_value,self.local,task,brick.name if brick else None,len(remaining),self.conditioning.target_bin_id,disturbance,e.rnd.scatter_slots.get(brick.name) if brick else None,e.brick_position(brick.name)[:2].tolist() if brick else None,disturbance_metrics=disturbance_metrics,localization_error_mm=localization_error_mm,grasp_yaw=meta['grasp_yaw'],state_yaw=state_yaw,yaw_flip=self.yaw_flip,quality=quality)
+            return Rollout(self.prompt,self.frames,success,reason,e.seed_value,self.local,task,brick.name if brick else None,len(remaining),self.conditioning.target_bin_id,disturbance,e.rnd.scatter_slots.get(brick.name) if brick else None,start_xy,disturbance_metrics=disturbance_metrics,localization_error_mm=localization_error_mm,grasp_yaw=meta['grasp_yaw'],state_yaw=state_yaw,yaw_flip=self.yaw_flip,quality=quality)
         if record and task and brick is not None and e.renderer is not None:
             # Match the runtime's depth-derived OBB features, not perfect object transforms.
             from src.perception.detector import GTDetector

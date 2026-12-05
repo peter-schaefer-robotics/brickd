@@ -79,13 +79,17 @@ class Randomizer:
                 return [(kinds[i],placed[i]['pos_3d'][:2].copy(),placed[i]['yaw']) for i in range(n)]
         return [(kinds[i],np.asarray(slots[i],float).copy(),legacy_yaw(idxs[i])) for i in range(n)]
 
-    def build(self, path, task, *, brick_count=None, include_novel_objects: bool=False, include_hand: bool=False):
+    def build(self, path, task, *, brick_count=None, include_novel_objects: bool=False, include_hand: bool=False, scenario: str|None=None):
         c=self.c; r=self.r; b=c['brick']; rob=c['robot']; dr=c['randomization']; root=ET.parse(path).getroot()
         root.find('compiler').set('meshdir',str(path.parent/'assets'))
         opt=root.find('option'); opt.set('timestep',str(c['physics_dt'])); opt.set('gravity',s([0,0,-9.81*(1+self.jitter(dr['gravity_fraction'],1)[0])]))
         flag=opt.find('flag')
         if flag is None: flag=add(opt,'flag')
         flag.set('multiccd','enable')
+        # MuJoCo 3.3 native CCD misses mesh-vs-thin-box contact: hull bricks (slopes/curves) dropped into
+        # a box bin's 4 mm base sink through it and wedge on the table. libccd resolves it; box bricks are
+        # unaffected (analytic box colliders).
+        flag.set('nativeccd','disable')
         world=root.find('worldbody'); top=c['cameras']['top']; side=c['cameras']['inspect']
         # Randomize table tilt while retaining the arm base in the world frame.
         tilt=Rotation.from_euler('xy',self.jitter(dr['table_tilt_deg'],2),degrees=True)
@@ -144,7 +148,10 @@ class Randomizer:
                         p=np.zeros(3); p[axis]=sign*(half[axis]+t/2); p[2]=wall/2+.004; size=np.r_[half+t,wall/2]; size[axis]=t/2
                         add(binbody,'geom',name=f'{name}_wall{axis}_{sign}',priority='1',type='box',pos=s(p),size=s(size),rgba=s([*col,1]),**contact)
         # Task-specific scenes remain available for focused benchmark episodes.
-        scenario=str(r.choice(['single','edge','scattered','stack','cluster','double'],p=[.12,.08,.28,.18,.27,.07])) if task in (0,-1) else ('cluster' if task==1 else ('double' if task==3 and r.random()<.35 else str(r.choice(['single','edge','scattered','stack']))))
+        if scenario is None:
+            scenario=str(r.choice(['single','edge','scattered','stack','cluster','double'],p=[.12,.08,.28,.18,.27,.07])) if task in (0,-1) else ('cluster' if task==1 else ('double' if task==3 and r.random()<.35 else str(r.choice(['single','edge','scattered','stack']))))
+        elif scenario not in ('single','edge','scattered','stack','cluster','double'):
+            raise ValueError(f'unknown scenario {scenario!r}')
         self.scenario=scenario; self.bricks=[]
         n={'single':1,'edge':1,'double':1,'stack':int(r.integers(2,4)),'scattered':int(r.integers(3,7)),'cluster':int(r.integers(4,MAX_BRICKS+1))}[scenario]
         if brick_count is not None:

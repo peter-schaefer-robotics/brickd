@@ -1,5 +1,6 @@
 """Spawn independent MuJoCo workers; one canonical LeRobot v3 writer."""
 import argparse
+from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
 from pathlib import Path
@@ -117,7 +118,7 @@ def generate(root,episodes=1000,workers=2,seed=1000,profile='full_dr',telemetry=
     if mode=='counterfactual': tasks=(2,)
     cf_budget=episodes if mode=='counterfactual' else counterfactual_episodes if mode=='mixed' else 0
     if cf_budget and cf_budget<6:raise ValueError('counterfactual coverage requires >=6 episodes')
-    slot_counts={i:0 for i in range(6)}
+    slot_counts={i:0 for i in range(6)}; planned={i:0 for i in range(6)}
     if contact_root:Path(contact_root).mkdir(parents=True,exist_ok=True)
     root=Path(root); root.parent.mkdir(parents=True,exist_ok=True); failures=root.parent/(root.name+'_failed.jsonl'); manifest=root.parent/(root.name+'_accepted.jsonl'); weights_path=root.parent/(root.name+'_chunk_weights.jsonl'); quotas={t:episodes//len(tasks)+(i<episodes%len(tasks)) for i,t in enumerate(tasks)}; counts={t:0 for t in tasks};
     if mode=='mixed' and (2 not in quotas or cf_budget>quotas[2]):raise ValueError('counterfactual budget must fit skill 2 quota')
@@ -143,57 +144,66 @@ def generate(root,episodes=1000,workers=2,seed=1000,profile='full_dr',telemetry=
     manifest_mode='a' if resume else 'w'
     try:
         with ProcessPoolExecutor(max_workers=workers,mp_context=get_context('spawn')) as pool, failures.open(manifest_mode) as bad, manifest.open(manifest_mode) as good, weights_path.open(manifest_mode) as weight_file:
-            while sum(counts.values())<episodes and attempt<episodes*max_attempts_per_episode:
-                if stop_file and Path(stop_file).exists():break
-                pending=[t for t in tasks if counts[t]<quotas[t]]; batch=[]
-                for i in range(min(workers,episodes*max_attempts_per_episode-attempt)):
-                    t=-1 if mode in ('clearing','mixed') else pending[i%len(pending)]
+            # Rolling submission: keep 2x workers rollouts in flight and consume them in submission order, so
+            # no worker waits for the slowest rollout of a batch or for the main process writing episodes.
+            inflight=deque(); stop=False; limit=episodes*max_attempts_per_episode; window=max(2*workers,workers+1)
+            while True:
+                while not stop and len(inflight)<window and attempt<limit and sum(counts.values())<episodes:
+                    if stop_file and Path(stop_file).exists(): stop=True; break
+                    pending=[t for t in tasks if counts[t]<quotas[t]]
+                    t=-1 if mode in ('clearing','mixed') else pending[attempt%len(pending)]
                     if sum(slot_counts.values())<cf_budget:
                         open_slots=[k for k,n in slot_counts.items() if n<cf_budget//6+(k<cf_budget%6)]
-                        slots=tuple(sorted(open_slots,key=lambda k:(slot_counts[k],(k-attempt)%6))[:3])
-                        batch.append((seed+attempt,2,profile,telemetry,wrist,disturbance_prob,contact_root,include_novel_objects,slots,teacher_options))
-                    else: batch.append((seed+attempt,t,profile,telemetry,wrist,disturbance_prob,contact_root,include_novel_objects,teacher_options))
-                    attempt+=1
-                for args,results in zip(batch,pool.map(rollout,batch)):
-                    for segment,result in enumerate(results):
-                        t=result.skill; gt_xy=getattr(result,'target_xy',None); loc_err_mm=getattr(result,'localization_error_mm',None)
-                        item={'seed':result.seed,'task':result.task,'skill':t,'target':result.target,'target_brick_id':result.target,'target_bin_id':result.destination,'remaining':result.remaining,'segment_index':segment,'initial_count':results[0].remaining,'reason':result.reason,'frames':len(result.frames),'scatter_slot':getattr(result,'scatter_slot',None),'target_xy':gt_xy,'gt_target_xy':gt_xy,'localization_error_mm':loc_err_mm,'counterfactual':getattr(result,'counterfactual',False),'disturbance':result.disturbance,'grasp_yaw':result.grasp_yaw,'state_yaw':result.state_yaw,'yaw_flip':result.yaw_flip,**(result.disturbance_metrics or {})}
-                        quality=result.quality
-                        if quality is not None:
-                            from src.data.quality import summary
-                            item.update(summary(quality))
-                        if not result.success:
-                            bad.write(json.dumps(item)+'\n'); bad.flush(); continue
-                        if t not in quotas or counts[t]>=quotas[t]: continue
-                        if quality is not None and quality_gate and (quality['rejected'] or quality['score']<min_quality_score):
-                            reason='quality gate: '+('; '.join(quality['reject_reasons']) or f"score {quality['score']:.1f}<{min_quality_score:g}")
-                            bad.write(json.dumps({**item,'reason':reason})+'\n'); bad.flush(); continue
-                        try: validate_frames(result.frames,dim,config()['height'],config()['width'],wrist,cameras=cameras,wrist_size=wrist_size)
-                        except ValueError as exc: bad.write(json.dumps({**item,'reason':str(exc)})+'\n'); bad.flush(); continue
-                        state_xy=decode_frame(result.frames[0])['observation.state'][-7:-5]
-                        if loc_err_mm is not None and loc_err_mm>max_localization_error_mm:
-                            bad.write(json.dumps({**item,'reason':f'localization error {loc_err_mm:.1f}mm exceeds {max_localization_error_mm:.1f}mm gate'})+'\n'); bad.flush(); continue
-                        if gt_xy is not None and t in (1,2,3,4):
-                            state_err_mm=float(np.linalg.norm(np.asarray(gt_xy)-state_xy)*1000.0)
-                            jitter_margin=12.0 if (modality_augmentation and wrist=='rgb') else 0.0
-                            if state_err_mm>max_localization_error_mm+jitter_margin:
-                                bad.write(json.dumps({**item,'localization_error_mm':state_err_mm,'reason':f'state target_xy error {state_err_mm:.1f}mm exceeds gate'})+'\n'); bad.flush(); continue
-                        if item['scatter_slot'] is not None and t in (2,3,4):
-                            item['target_xy']=state_xy.tolist()
-                        if result.counterfactual:
-                            slot=result.scatter_slot; cap=cf_budget//6+(slot<cf_budget%6)
-                            if slot_counts[slot]>=cap:continue
-                            item['target_xy']=state_xy.tolist();slot_counts[slot]+=1
-                        if delay_augmentation:
-                            from src.data.delay import delay_rows
-                            delay=int(np.random.default_rng(result.seed+segment).integers(1,delay_augmentation+1));result.frames=delay_rows(result.frames,delay);item['observation_delay']=delay
-                        write_episode(writer,result.frames); counts[t]+=1
-                        if quality is not None:
-                            weight_file.write(json.dumps({'episode_index':sum(counts.values())-1,'weights':quality['chunk_weights'][:len(result.frames)]})+'\n'); weight_file.flush()
-                        if local_writer and result.local_frames: write_episode(local_writer,result.local_frames,True)
-                        good.write(json.dumps({**item,'episode_index':sum(counts.values())-1})+'\n'); good.flush(); print('accepted',counts,flush=True)
-                        if stop_file and Path(stop_file).exists():break
-                    if stop_file and Path(stop_file).exists():break
+                        slots=tuple(sorted(open_slots,key=lambda k:(slot_counts[k]+planned[k],(k-attempt)%6))[:3])
+                        for k in slots: planned[k]+=1
+                        args=(seed+attempt,2,profile,telemetry,wrist,disturbance_prob,contact_root,include_novel_objects,slots,teacher_options)
+                    else: args=(seed+attempt,t,profile,telemetry,wrist,disturbance_prob,contact_root,include_novel_objects,teacher_options)
+                    inflight.append((args,pool.submit(rollout,args))); attempt+=1
+                if not inflight: break
+                args,future=inflight.popleft(); results=future.result()
+                if len(args)==10:
+                    for k in args[8]: planned[k]-=1
+                for segment,result in enumerate(results):
+                    t=result.skill; gt_xy=getattr(result,'target_xy',None); loc_err_mm=getattr(result,'localization_error_mm',None)
+                    item={'seed':result.seed,'task':result.task,'skill':t,'target':result.target,'target_brick_id':result.target,'target_bin_id':result.destination,'remaining':result.remaining,'segment_index':segment,'initial_count':results[0].remaining,'reason':result.reason,'frames':len(result.frames),'scatter_slot':getattr(result,'scatter_slot',None),'target_xy':gt_xy,'gt_target_xy':gt_xy,'localization_error_mm':loc_err_mm,'counterfactual':getattr(result,'counterfactual',False),'disturbance':result.disturbance,'grasp_yaw':result.grasp_yaw,'state_yaw':result.state_yaw,'yaw_flip':result.yaw_flip,**(result.disturbance_metrics or {})}
+                    quality=result.quality
+                    if quality is not None:
+                        from src.data.quality import summary
+                        item.update(summary(quality))
+                    if not result.success:
+                        bad.write(json.dumps(item)+'\n'); bad.flush(); continue
+                    if t not in quotas or counts[t]>=quotas[t]: continue
+                    if quality is not None and quality_gate and (quality['rejected'] or quality['score']<min_quality_score):
+                        reason='quality gate: '+('; '.join(quality['reject_reasons']) or f"score {quality['score']:.1f}<{min_quality_score:g}")
+                        bad.write(json.dumps({**item,'reason':reason})+'\n'); bad.flush(); continue
+                    try: validate_frames(result.frames,dim,config()['height'],config()['width'],wrist,cameras=cameras,wrist_size=wrist_size)
+                    except ValueError as exc: bad.write(json.dumps({**item,'reason':str(exc)})+'\n'); bad.flush(); continue
+                    state_xy=decode_frame(result.frames[0])['observation.state'][-7:-5]
+                    if loc_err_mm is not None and loc_err_mm>max_localization_error_mm:
+                        bad.write(json.dumps({**item,'reason':f'localization error {loc_err_mm:.1f}mm exceeds {max_localization_error_mm:.1f}mm gate'})+'\n'); bad.flush(); continue
+                    if gt_xy is not None and t in (1,2,3,4):
+                        state_err_mm=float(np.linalg.norm(np.asarray(gt_xy)-state_xy)*1000.0)
+                        jitter_margin=12.0 if (modality_augmentation and wrist=='rgb') else 0.0
+                        if state_err_mm>max_localization_error_mm+jitter_margin:
+                            bad.write(json.dumps({**item,'localization_error_mm':state_err_mm,'reason':f'state target_xy error {state_err_mm:.1f}mm exceeds gate'})+'\n'); bad.flush(); continue
+                    if item['scatter_slot'] is not None and t in (2,3,4):
+                        item['target_xy']=state_xy.tolist()
+                    if result.counterfactual:
+                        slot=result.scatter_slot; cap=cf_budget//6+(slot<cf_budget%6)
+                        if slot_counts[slot]>=cap:continue
+                        item['target_xy']=state_xy.tolist();slot_counts[slot]+=1
+                    if delay_augmentation:
+                        from src.data.delay import delay_rows
+                        delay=int(np.random.default_rng(result.seed+segment).integers(1,delay_augmentation+1));result.frames=delay_rows(result.frames,delay);item['observation_delay']=delay
+                    write_episode(writer,result.frames); counts[t]+=1
+                    if quality is not None:
+                        weight_file.write(json.dumps({'episode_index':sum(counts.values())-1,'weights':quality['chunk_weights'][:len(result.frames)]})+'\n'); weight_file.flush()
+                    if local_writer and result.local_frames: write_episode(local_writer,result.local_frames,True)
+                    good.write(json.dumps({**item,'episode_index':sum(counts.values())-1})+'\n'); good.flush(); print('accepted',counts,flush=True)
+                    if stop_file and Path(stop_file).exists(): stop=True; break
+                if stop or sum(counts.values())>=episodes:
+                    for _,pending_future in inflight: pending_future.cancel()
+                    break
     finally:
         writer.finalize()
         if local_writer: local_writer.finalize()
