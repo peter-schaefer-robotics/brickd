@@ -186,11 +186,11 @@ def fetch_main(out: str = 'runs/sorter'):
     print(json.dumps(summarize(sorted(results, key=lambda r: r['seed']), ms, out_dir), indent=1))
 
 
-@app.function(image=image, cpu=2.0, memory=4096, volumes={'/vol': volume}, timeout=1800, max_containers=40)
-def grasp_trial(kind: str, pose: str, seed: int, models: str = 'vision_v5b', video: bool = False):
+@app.function(image=image, cpu=4.0, memory=8192, volumes={'/vol': volume}, timeout=3600, max_containers=40, retries=1)
+def grasp_trial(kind: str, pose: str, seed: int, models: str = 'vision_v5b', video: bool = False, policy: str = ''):
     """One brick of one kind and resting pose alone on the table: survey, grasp and carry it to the green box with
-    the scripted skills, station off. Returns what happened, the measured footprint against the truth, and a video
-    (overhead and wrist) if asked."""
+    the scripted skills, station off (policy: variant A's SmolVLA run for grasp and release instead). Returns what
+    happened, the measured footprint against the truth, and a video (overhead and wrist) if asked."""
     import copy
     import os
     os.chdir('/root/lab')
@@ -199,7 +199,7 @@ def grasp_trial(kind: str, pose: str, seed: int, models: str = 'vision_v5b', vid
     from src.common import config
     import src.sorter.scenes as scenes
     from src.sorter.pipeline import Sorter, lying_on_side
-    from src.sorter.run import Video, final_place, paint_special_box
+    from src.sorter.run import Video, final_place, load_skills, paint_special_box
     from src.vision.train import Inspector
     scenes.POSES = {pose: 1.0}
     scenes.PLATE_POSES = {pose: 1.0} if pose in ('upright', 'upside_down') else scenes.PLATE_POSES
@@ -211,7 +211,8 @@ def grasp_trial(kind: str, pose: str, seed: int, models: str = 'vision_v5b', vid
         env.reset(seed=seed, options={'task': 0, 'brick_count': 1})
         paint_special_box(env)
         b = env.rnd.bricks[0]
-        s = Sorter(env, Inspector(Path(f'/vol/runs/{models}'), 'CPU'), log=lambda *_: None, station=False)
+        skills = load_skills('A', '/vol/runs/policies', 'cpu', policy) if policy else None
+        s = Sorter(env, Inspector(Path(f'/vol/runs/{models}'), 'CPU'), log=lambda *_: None, skills=skills, station=False)
         s.arm.obs = env.observe()
         recorder = Video(env, Path('/tmp/trial.mp4'), s) if video else None
         if recorder:
@@ -242,15 +243,20 @@ def grasp_trial(kind: str, pose: str, seed: int, models: str = 'vision_v5b', vid
 
 @app.local_entrypoint()
 def grasp_main(kinds: str = 'slope_2x2,curved_2x2,curved_2x3,curved_2x4,brick_2x4,plate_2x4', poses: str = 'upright',
-               trials: int = 20, first_seed: int = 96000, videos: int = 2, out: str = 'runs/grasp_trials', seeds: str = ''):
+               trials: int = 20, first_seed: int = 96000, videos: int = 2, out: str = 'runs/grasp_trials', seeds: str = '',
+               policy: str = ''):
     """modal run src/sorter/modal_eval.py::grasp_main --kinds slope_2x2,curved_2x2 --trials 20
-    --seeds 96008,96014 replays exactly these seeds (with video)."""
+    --seeds 96008,96014 replays exactly these seeds (with video); --policy grasp_release_smolvla_v3 uses variant A."""
     out_dir = LAB / out
     out_dir.mkdir(parents=True, exist_ok=True)
     picked = [int(s) for s in seeds.split(',')] if seeds else [first_seed + i for i in range(trials)]
-    jobs = [(k, p, s, 'vision_v5b', bool(seeds) or i < videos) for k in kinds.split(',') for p in poses.split(',') for i, s in enumerate(picked)]
+    jobs = [(k, p, s, 'vision_v5b', bool(seeds) or i < videos, policy) for k in kinds.split(',') for p in poses.split(',') for i, s in enumerate(picked)]
     rows = []
-    for row, clip in grasp_trial.starmap(jobs, order_outputs=False):
+    for got in grasp_trial.starmap(jobs, order_outputs=False, return_exceptions=True):
+        if isinstance(got, BaseException):
+            print(f'a trial failed: {got!r}', flush=True)
+            continue
+        row, clip = got
         rows.append(row)
         if clip:
             (out_dir / f'{row["kind"]}_{row["pose"]}_{row["seed"]}.mp4').write_bytes(clip)
