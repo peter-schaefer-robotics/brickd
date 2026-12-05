@@ -41,8 +41,8 @@ class PolicyRunner:
                     d,h=verified_route(path,Path(item['device_map']),core)
                     self.ir_variants[int(key)]=core.compile_model(str(path),d,{'INFERENCE_PRECISION_HINT':h})
         else:
-            self.policy=get_policy_class(self.kind).from_pretrained(checkpoint,config=self.cfg,strict=self_contained).to(device).eval()
-            if self_contained:
+            self.policy=get_policy_class(self.kind).from_pretrained(checkpoint,config=self.cfg,strict=self_contained and self.kind=='smolvla').to(device).eval()
+            if self_contained and self.kind=='smolvla':
                 from safetensors import safe_open
                 path=Path(checkpoint)/'model.safetensors'
                 if not path.is_file():raise ValueError('self-contained inference requires local model.safetensors')
@@ -56,6 +56,13 @@ class PolicyRunner:
                 self.policy.eval()
     def reset(self):
         if self.policy is not None: self.policy.reset()
+    def reset_peak_vram(self):
+        if self.torch.cuda.is_available() and str(self.device).startswith('cuda'):
+            self.torch.cuda.reset_peak_memory_stats(self.device)
+    def peak_vram_mb(self) -> float | None:
+        if self.torch.cuda.is_available() and str(self.device).startswith('cuda'):
+            return float(self.torch.cuda.max_memory_allocated(self.device) / (1024 * 1024))
+        return None
     def preprocess(self,obs,task):
         t=self.torch; state=np.asarray(obs['observation.state']); dim=self.cfg.input_features['observation.state'].shape[0]
         if state.shape[-1]==25 and dim in (13,19):state=np.concatenate([state[:dim-7],state[-7:]])
@@ -119,7 +126,8 @@ class PolicyRunner:
                     finally:setattr(self.cfg,attr,previous)
                 else:actions=fn(batch,**kw)
             result=self.post(actions).detach().float().cpu().numpy()[0]
-        if self.kind=='xvla' and result.ndim==2 and result.shape[1]>6:result=result[:,:6]
+        if result.ndim==1:result=result[None,:]
+        if self.kind in ('xvla','evo1','nat_vla') and result.ndim==2 and result.shape[1]>6:result=result[:,:6]
         if result.ndim!=2 or result.shape[1]!=6:raise ValueError('policy must output six joint commands')
         if not np.isfinite(result).all():raise ValueError('nonfinite policy action')
         return result if full else result[:self.cfg.n_action_steps]

@@ -25,6 +25,16 @@ def jaw_body_map(model) -> dict[int,str]:
     return out
 
 
+def bowl_contains(p,R,size,radius):
+    """Every footprint corner of the oriented brick lies inside the bowl radius (bin frame).
+
+    The axis-aligned bound norm(|p|+|R|@size/2) is only exact for box bins; for a long brick rotated in a
+    bowl it rejects bricks that are physically inside.
+    """
+    corners=np.array([[sx,sy,sz] for sx in (-.5,.5) for sy in (-.5,.5) for sz in (-.5,.5)])*size
+    xy=p[:2]+(corners@np.asarray(R).T)[:,:2]
+    return bool(np.max(np.linalg.norm(xy,axis=1))<radius)
+
 class SO101Env(gym.Env):
     metadata={'render_modes':['rgb_array'],'render_fps':30}
     def __init__(self,cfg=None,assets=None,dr_profile='full_dr',telemetry_mode='full_smoothed_force',wrist_color_mode='grayscale',held_out=False,render=True,*,gripper_model=None,cameras=CAMERAS):
@@ -37,7 +47,7 @@ class SO101Env(gym.Env):
         self.action_space=gym.spaces.Box(np.array([-1.91986,-1.74533,-1.69,-1.65806,-2.74385,-.17453],np.float32),np.array([1.91986,1.74533,1.69,1.65806,2.84121,1.74533],np.float32))
     def reset(self,*,seed=None,options=None):
         super().reset(seed=seed); self.close(); self.task=(options or {}).get('task',0); self.seed_value=int(seed if seed is not None else self.np_random.integers(2**31)); self.rnd=Randomizer(self.cfg,self.seed_value,self.profile,self.held_out)
-        xml=self.rnd.build(self.assets,self.task,brick_count=(options or {}).get('brick_count'),include_novel_objects=(options or {}).get('include_novel_objects',False),include_hand=(options or {}).get('include_hand',False)); key=(self.seed_value,self.task,self.profile,self.held_out,xml)
+        xml=self.rnd.build(self.assets,self.task,brick_count=(options or {}).get('brick_count'),include_novel_objects=(options or {}).get('include_novel_objects',False),include_hand=(options or {}).get('include_hand',False),scenario=(options or {}).get('scenario')); key=(self.seed_value,self.task,self.profile,self.held_out,xml)
         # Repeated identical seeds reuse the compiled model. New geometry/inertial
         # randomization is compiled to preserve MuJoCo collision BVH correctness.
         if self.model_key!=key:
@@ -120,7 +130,7 @@ class SO101Env(gym.Env):
     def brick_position(self,name): return self.data.body(name).xpos.copy()
     def bin_position(self,name): return self.data.body(name).xpos.copy()
     def in_bin(self,name,destination):
-        center=self.brick_position(name); p=self.rnd.table_rotation.T@(center-self.bin_position(destination)); half=np.array(self.cfg['bins']['inner_half']); brick=next(b for b in self.rnd.bricks if b.name==name); R=self.rnd.table_rotation.T@self.data.body(name).xmat.reshape(3,3); extent=abs(R)@(brick.size/2); bottom=p[2]-extent[2]; bid=self.model.body(name).id; speed=np.linalg.norm(self.data.cvel[bid]); spec=self.rnd.bin_specs[destination]; inside=(np.linalg.norm(abs(p[:2])+extent[:2])<spec['radius']+.001 if spec['kind']=='bowl' else np.all(abs(p[:2])+extent[:2]<half+.001)); return bool(inside and -.004<bottom<spec['rim']+.065 and speed<.12)
+        center=self.brick_position(name); p=self.rnd.table_rotation.T@(center-self.bin_position(destination)); half=np.array(self.cfg['bins']['inner_half']); brick=next(b for b in self.rnd.bricks if b.name==name); R=self.rnd.table_rotation.T@self.data.body(name).xmat.reshape(3,3); extent=abs(R)@(brick.size/2); bottom=p[2]-extent[2]; bid=self.model.body(name).id; speed=np.linalg.norm(self.data.cvel[bid]); spec=self.rnd.bin_specs[destination]; inside=(bowl_contains(p,R,brick.size,spec['radius']+.001) if spec['kind']=='bowl' else np.all(abs(p[:2])+extent[:2]<half+.001)); return bool(inside and -.004<bottom<spec['rim']+.065 and speed<.12)
     def settled_in_bin(self,name,destination):
         """Require a released brick and a contact path to the receptacle."""
         if not self.in_bin(name,destination):

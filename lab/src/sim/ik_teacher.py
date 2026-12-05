@@ -9,6 +9,7 @@ from src.sim.geometry import exposed,clearance,footprint,unsorted,safe_on_table,
 from src.perception.canonical_view import target_yaw
 from src.sim.duplo import grasp_dz
 from src.sim.geometry import brick_symmetry
+from src.perception.scene_graph import canonical_yaw,yaw_symmetry
 
 
 def blended_polyline(points, radius: float=.02, step: float=.002) -> np.ndarray:
@@ -215,7 +216,14 @@ class Teacher:
     def grasp_target_yaw(self,brick):
         """Canonical yaw the policy is conditioned on: the measured node when available, else ground truth."""
         node=self.conditioning.target if self.conditioning.target_brick_id==brick.name and self.conditioning.target is not None else footprint(self.e,brick)
-        return target_yaw(node)
+        yaw=target_yaw(node)
+        if brick_symmetry(brick)==2 and yaw_symmetry(brick.size)==4:
+            # Square footprint with one grasp axis (slope / curved 2x2): the node yaw is wrapped 4-fold, so it
+            # can be pi/2 off and close the jaws on the sloped faces. Use the 2-fold representative of the true
+            # axis nearest the conditioned yaw (ground truth is permitted for teacher supervision).
+            true=canonical_yaw(footprint(self.e,brick)['yaw'],2)
+            yaw=min((true+k*np.pi for k in (-1,0,1)),key=lambda a:abs(a-yaw))
+        return yaw
     def grasp_yaw(self, brick, position, yaw, opened, approach_height):
         """Keep the conditioned yaw; flip a square's grasp by pi/2 only when that approach is infeasible."""
         self.yaw_flip = False

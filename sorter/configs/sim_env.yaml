@@ -87,7 +87,7 @@ gripper:
     slide_stiffness: 4000.0  # N/m normal compliance (~2 mm at a 8 N squeeze)
     slide_damping: 4.0       # N s/m
     slide_armature: 0.05     # kg, numerical stability at dt=2 ms
-    hinge_stiffness: 1.0     # N m/rad fin-ray wrap about the gripper axis
+    hinge_stiffness: 4.0     # N m/rad fin-ray wrap about the gripper axis (1.0 let thin plates roll out: 6/26 vs 18/26)
     hinge_damping: 0.004
     hinge_armature: 2.0e-5   # kg m^2
     hinge_range_deg: 12
