@@ -50,6 +50,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import station_shots as ss  # noqa: E402  (re-starts with ~/so101-vla-env's Python if needed)
 import ik_start as iks  # noqa: E402
+import arm_view as av  # noqa: E402
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
@@ -281,6 +282,10 @@ def main():
     p.add_argument('--offset-cm', type=float, default=0.0,
                    help='IK start: this far off the brick in a random direction (to measure how far the policy corrects)')
     p.add_argument('--brick-height-mm', type=float, default=19.2, help='Duplo brick 19.2, plate 9.6')
+    p.add_argument('--map', default='fitted', choices=('fitted', 'refit', 'old'),
+                   help='top camera -> table: fitted = to the 78 recorded grasps (ik_teacher, 6 mm; default), refit = the '
+                        '09:46 homography in today\'s joint readings, old = the 09:46 homography as it is (53 mm off)')
+    p.add_argument('--view-port', type=int, default=8790, help='web view port on the laptop (0 = none)')
     p.add_argument('--xml', type=Path, default=Path.home() / 'so101-lab/assets/so101/menagerie/so101.xml')
     p.add_argument('--log', type=Path, default=Path.home() / f'so101-data/grasp_tests/{datetime.now():%Y-%m-%d}.csv')
     a = p.parse_args()
@@ -309,12 +314,36 @@ def main():
     hint = START_SIM if pol.sim else START_REAL
     leader = Leader(a.leader_calib) if a.teleop else None
     cams = Cameras()
+    vs, views = None, {}
     if not a.teleop:
-        view, solver = iks.top_view_for(cams.pipe), iks.IK(arm.kin)
-        print(f'IK start: top camera centre {np.round(view.C, 2) if view.C is not None else "unknown"} m; '
+        solver = iks.IK(arm.kin)
+        K_cur, K640 = iks.color_intrinsics(cams.pipe), iks.color_intrinsics(cams.pipe, 640, 480)
+        views['old'] = iks.TopView(K_cur, K640)  # the colleague's 09:46 homography
+        try:
+            views['refit'] = iks.TopView(K_cur, K640, iks.refit_homography(solver, json.loads(a.calib.read_text())))
+        except Exception as ex:
+            print(f'  (no refit of the 09:46 homography: {ex})')
+        try:
+            views['fitted'] = iks.fitted_view(views['old'])
+        except Exception as ex:
+            print(f'  (no map fitted to the recorded grasps in ~/ik_teacher: {ex})')
+        if a.map not in views:
+            sys.exit(f'map "{a.map}" not available, only: {", ".join(views)}')
+        view = views[a.map]
+        print(f'IK start on the {a.map} map ({", ".join(views)} available); '
               f'start {"5.5 cm over the brick top" if pol.sim else "4.3 cm high (recorded starts)"}'
               + (f', shifted {a.shift_cm} cm' if any(a.shift_cm) else '')
               + (f', {a.offset_cm} cm off in a random direction' if a.offset_cm else ''), flush=True)
+        if a.view_port:
+            try:
+                vs = av.ViewServer(a.view_port)
+                print(f'web view: http://localhost:{a.view_port} on the laptop (from the Mac: ssh -N -L '
+                      f'{a.view_port}:localhost:{a.view_port} intel@<laptop>, then the same address)', flush=True)
+            except OSError as ex:
+                print(f'  (no web view: {ex})')
+
+    def fk_path(acts):
+        return [arm.kin.fk_xyz(arm.kin.m100_to_ticks(x)) for x in acts]
     rng = np.random.default_rng()
     a.log.parent.mkdir(parents=True, exist_ok=True)
     new = not a.log.exists()
@@ -353,7 +382,20 @@ def main():
                         break
                 placed = False
                 top, _ = cams.grab()  # the arm is parked: it hides nothing
-                bricks, td, _ = iks.find_bricks(top, view, a.brick_height_mm / 1000)
+                try:
+                    bricks, td, _ = iks.find_bricks(top, view, a.brick_height_mm / 1000)
+                except RuntimeError as ex:  # the fitted map's drift check: the camera moved too far
+                    print(f'  {ex}; try --map refit')
+                    trial -= 1
+                    continue
+                seen = {a.map: bricks[0] if bricks else None}
+                for name, v in views.items():  # where the other maps put it, for the web view
+                    if name != a.map:
+                        try:
+                            other = iks.find_bricks(top, v, a.brick_height_mm / 1000)[0]
+                            seen[name] = other[0] if other else None
+                        except Exception:
+                            seen[name] = None
                 offset = np.zeros(2)
                 if a.offset_cm:
                     ang = rng.uniform(0, 2 * np.pi)
@@ -361,6 +403,15 @@ def main():
                 plan = iks.plan_start(solver, bricks[0], pol.sim, arm.ticks(ss.LOAD, GRIP_START), offset,
                                       np.array(a.shift_cm) / 100, a.brick_height_mm / 1000) if bricks else None
                 cv2.imwrite(str(tdir / 'detect.jpg'), iks.draw(top, view, bricks, td, plan))
+                if vs:
+                    fmt = lambda b: f'x {b["xy"][0] * 100:.1f}, y {b["xy"][1] * 100:.1f} cm ({b["colour"]} {b["shape"]})' if b else '-'
+                    vs.update(top=top, hand=None, view=view, map=a.map, bricks=seen, brick_height=a.brick_height_mm / 1000,
+                              target=plan['target'] if plan else None, path=None, close_index=None,
+                              gripper=arm.kin.fk_xyz(arm.present()), lines=[f'trial {trial}: brick found, arm parked'])
+                    vs.note(trial=trial, phase='brick found, arm parked', map=a.map,
+                            **{f'brick by {n}': fmt(b) for n, b in seen.items()},
+                            **{'IK target': f'{np.round(plan["target"] * 100, 1)} cm' if plan else '-',
+                               'gripper (FK)': '-', 'hand: brick vs training start': '-', 'policy plan': '-'})
                 if not bricks:
                     print(f'  no brick found (picture: {tdir / "detect.jpg"}): one brick, 20-35 cm in front of the base, '
                           'nothing else colourful there.')
@@ -393,6 +444,15 @@ def main():
                 arm.hold_at(plan['start'])  # take out the sag
                 at = arm.kin.fk_xyz(arm.present()) * 100
                 print(f'  at the start: gripper frame {np.round(at, 1)} cm (target {np.round(plan["target"] * 100, 1)})', flush=True)
+                if vs:
+                    top_now, hand_now = cams.grab()
+                    blob = av.hand_blob(hand_now)
+                    h_, w_ = hand_now.shape[:2]
+                    off = (f'{blob[0][0] - av.HAND_START[0] * w_:+.0f} px right, {blob[0][1] - av.HAND_START[1] * h_:+.0f} px down'
+                           if blob else 'no brick in the hand picture')
+                    vs.update(top=top_now, hand=hand_now, gripper=at / 100, lines=[f'trial {trial}: at the start pose'])
+                    vs.note(phase='at the start pose', **{'gripper (FK)': f'{np.round(at, 1)} cm',
+                                                          'hand: brick vs training start': off})
                 (tdir / 'start.json').write_text(json.dumps({
                     'brick': {k: (np.round(v, 4).tolist() if isinstance(v, np.ndarray) else v) for k, v in b.items() if k != 'box'},
                     'target_cm': np.round(plan['target'] * 100, 2).tolist(), 'reached_cm': np.round(at, 2).tolist(),
@@ -408,6 +468,14 @@ def main():
                 print(f'present {np.round(state, 1)}\nfirst   {np.round(acts[0], 1)}\nstep 25 {np.round(acts[min(24, len(acts) - 1)], 1)}'
                       f'\nlast    {np.round(acts[-1], 1)}\ngripper height now / after 25 / after 50: {z[0]:.1f} / {z[1]:.1f} / '
                       f'{z[2]:.1f} cm; gripper command first/last {acts[0][5]:.0f}/{acts[-1][5]:.0f}; prediction {dt:.2f} s')
+                if vs:
+                    close = next((i for i, x in enumerate(acts) if x[5] < 10), None)
+                    path = fk_path(acts)
+                    vs.update(top=top, hand=hand, path=path, close_index=close, gripper=arm.kin.fk_xyz(arm.present()),
+                              lines=[f'trial {trial}: dry run, the plan of one prediction (cyan)'])
+                    vs.note(phase='dry run: planned', **{'policy plan': (
+                        f'lowest {min(p[2] for p in path) * 100:.1f} cm, closes at step {close}' if close is not None
+                        else f'lowest {min(p[2] for p in path) * 100:.1f} cm, no close within 50 steps')})
                 again = input('Enter = park and try again, q = park and quit: ').strip() != 'q'
                 arm.park_and_release()  # slowly back to rest, torque off there
                 if not again:
@@ -431,6 +499,12 @@ def main():
                 t = time.time()
                 acts = pol.chunk(top, hand, state, prompt)
                 lat.append(time.time() - t)
+                if vs:
+                    close = next((i for i, x in enumerate(acts) if x[5] < 10), None)
+                    vs.update(top=top, hand=hand, path=fk_path(acts), close_index=close,
+                              lines=[f'trial {trial}: prediction {chunks}'])
+                    vs.note(phase=f'running, prediction {chunks}',
+                            **{'policy plan': f'closes at step {close}' if close is not None else 'no close in this chunk'})
                 for i, x in enumerate(acts[:a.horizon]):
                     tick0 = time.time()
                     safe, floor = arm.kin.filter_safe_ticks(arm.cmd, arm.kin.m100_to_ticks(x), a.max_step_deg)
@@ -445,6 +519,8 @@ def main():
                                  *np.round(arm.kin.ticks_to_m100(meas), 2), int(bool(floor)), round(z_sent, 2), round(z_meas, 2)])
                     if x[5] < 10 and closed_at is None:
                         closed_at, z_close = time.time(), z_meas
+                    if vs and i % 6 == 0:
+                        vs.update(gripper=arm.kin.fk_xyz(meas))
                     time.sleep(max(0.0, 1.0 / a.hz - (time.time() - tick0)))
                 chunks += 1
                 if closed_at and time.time() - closed_at > a.after_close:
@@ -481,6 +557,8 @@ def main():
         arm.bus.ser.close()
         if leader:
             leader.bus.ser.close()
+        if vs:
+            vs.close()
 
 
 if __name__ == '__main__':

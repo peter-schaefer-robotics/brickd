@@ -70,7 +70,8 @@ class TopView:
     640x480 mode (same lens: the two modes differ only by their intrinsics)."""
 
     def __init__(self, K_cur, K640, path=HOMOGRAPHY):
-        d = json.loads(Path(path).read_text())
+        d = path if isinstance(path, dict) else json.loads(Path(path).read_text())
+        self.source = d
         H = np.array(d['H_raw_to_topdown'], float)
         (x0, x1), (y0, _), n = d['topdown_x_range'], d['topdown_y_range'], int(d['topdown_size'])
         self.size, self.x1, self.y0, self.s = n, x1, y0, (x1 - x0) / (n - 1)
@@ -92,6 +93,41 @@ class TopView:
         if self.C is None:
             return np.asarray(xy, float)
         return self.C[:2] + (np.asarray(xy, float) - self.C[:2]) * (1 - h / self.C[2])
+
+    def project(self, xyz):
+        """Robot base point (x, y, z) -> pixel of the stream in use (the inverse of lift and the homography)."""
+        x, y, z = (float(v) for v in xyz)
+        if self.C is not None and z:
+            f = self.C[2] / (self.C[2] - z)
+            x, y = self.C[0] + (x - self.C[0]) * f, self.C[1] + (y - self.C[1]) * f
+        u, v = self.to_px((x, y))
+        p = np.linalg.solve(self.H_td, np.array([u, v, 1.]))
+        return p[:2] / p[2]
+
+
+def refit_homography(ik, cal_now, path=HOMOGRAPHY):
+    """The homography refitted in today's joint readings. Its touch samples hold the servo readings under the
+    calibration named in the file (follower_calib); the servos' homing offsets were rewritten since, and a servo reads
+    raw - homing, so the same touch poses read t - (h_now - h_then) today. Their FK today gives the table points the
+    touched pixels belong to. (This sign brings the six touches to -0.1..0.6 cm above the table; the file's own FK
+    had them at 0.7-1.9 cm.)"""
+    d = json.loads(Path(path).read_text())
+    then = json.loads(Path(d['follower_calib']).read_text())
+    dh = np.array([cal_now[j]['homing_offset'] - then[j]['homing_offset'] for j in JOINTS], float)
+    (x0, x1), (y0, y1), n = d['topdown_x_range'], d['topdown_y_range'], int(d['topdown_size'])
+    src, dst, samples = [], [], []
+    for s in d['samples']:
+        ticks = np.asarray(s['ticks'], float) - dh
+        pos, _ = ik.pose(ticks)
+        src.append([s['u'], s['v']])
+        dst.append([(x1 - pos[0]) / (x1 - x0) * (n - 1), (pos[1] - y0) / (y1 - y0) * (n - 1)])
+        samples.append({**s, 'ticks': ticks.round(1).tolist(), 'xyz_m': pos.round(5).tolist()})
+    src, dst = np.array(src, np.float64), np.array(dst, np.float64)
+    H, _ = cv2.findHomography(src, dst, 0)
+    err = np.linalg.norm(cv2.perspectiveTransform(src.reshape(-1, 1, 2), H).reshape(-1, 2) - dst, axis=1) * (x1 - x0) / (n - 1) * 1000
+    return {**d, 'H_raw_to_topdown': H.tolist(), 'samples': samples, 'refit': 'touch ticks converted to today\'s homing offsets',
+            'touch_heights_cm': [round(s['xyz_m'][2] * 100, 2) for s in samples],
+            'rms_err_mm': round(float(np.sqrt((err ** 2).mean())), 2), 'max_err_mm': round(float(err.max()), 2)}
 
 
 def find_bricks(rgb, view, brick_height=BRICK_HEIGHT):
@@ -244,7 +280,33 @@ def color_intrinsics(pipe, width=None, height=None):
 
 
 def top_view_for(pipe, path=HOMOGRAPHY):
+    """path: the homography file, or a dict (e.g. from refit_homography)."""
     return TopView(color_intrinsics(pipe), color_intrinsics(pipe, 640, 480), path)
+
+
+FITTED = Path.home() / 'ik_teacher'  # the IK-teacher session's map, fitted to the operators' 78 grasps
+
+
+def fitted_view(old_view, folder=FITTED, plane=0.6 * BRICK_HEIGHT):
+    """The map fitted to the recorded grasps (ik_teacher_lib.FittedTopView: 1280x720 pixel -> grasp xy in today's FK,
+    camera drift taken out per picture; 6 mm median against those grasps, the 09:46 homography 53 mm). project()
+    for the web view puts 3-D points onto its plane (the blob centres, about 0.6 brick heights up) through the camera
+    centre that the 09:46 homography gives (a few cm off do not matter 60 cm away)."""
+    import sys
+    sys.path.insert(0, str(folder))
+    from ik_teacher_lib import FittedTopView  # noqa: E402
+    view = FittedTopView(folder / 'ik_teacher_calib.json', folder / 'ref_top.jpg')
+    C = old_view.C
+
+    def project(xyz):
+        x, y, z = (float(v) for v in xyz)
+        if C is not None:
+            f = (C[2] - plane) / (C[2] - z)
+            x, y = C[0] + (x - C[0]) * f, C[1] + (y - C[1]) * f
+        return view.map.px(np.array([x, y]))
+
+    view.project = project
+    return view
 
 
 def draw(rgb, view, bricks, td, plan=None):
