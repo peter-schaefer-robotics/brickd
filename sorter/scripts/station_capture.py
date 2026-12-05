@@ -694,7 +694,9 @@ class Mover:
             z_now = float(kin.fk(arm.present())[0][2]) * 100
         info.update(predictions=chunks, closed_at_cm=None if z_close is None else round(z_close, 2),
                     jaws_stopped_at=settled, gripper_after_lift=round(gr, 1), z_after_cm=round(z_now, 1))
-        return closed_at is not None and HOLD_MIN <= gr <= HOLD_MAX and z_now > 2.5, gr, info
+        # held: the jaws closed and stopped on a brick. No height test: far out (x 30.6 at 00:21) s4 and the scripted lift
+        # got only 2.5 cm up with the brick held at 17.8, and it was counted as a miss; rise() takes it up anyway
+        return closed_at is not None and HOLD_MIN <= gr <= HOLD_MAX, gr, info
 
     def plate_spot(self, plate, rng, z_list=(0.08, 0.07, 0.06, 0.05)):
         """Where to drop the brick into the plate: a random spot at least 3 cm inside it (else its middle), the
