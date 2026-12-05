@@ -19,7 +19,7 @@ def check(path: Path,gravity: Path,sysid: Path,ir: Path|None,device_map: Path|No
     def load_sysid():
         data=yaml.safe_load(sysid.read_text());j=data['joints'];return {'passed':len(j)==6 and all(0<=v['latency_frames']<=2 and np.isfinite(v['rmse_rad']) for v in j),'model':data.get('model')}
     run('gravity',load_gravity);run('sysid',load_sysid)
-    c=config();w=np.asarray(c['workspace']);s=c['safety'];rows['watchdog']={'passed':bool(w.shape==(2,3) and np.all(w[1]>w[0]) and all(float(s[k])>0 for k in ('tracking_error','load_residual','stall_ticks','max_observation_age')) and c['robot']['max_relative_target']>0),'workspace':w.tolist(),'settings':s,'hardware_estop_verified':False}
+    c=config();w=np.asarray(c['workspace']);s=c['safety'];rows['watchdog']={'passed':bool(w.shape==(2,3) and np.all(w[1]>w[0]) and all(np.all(np.asarray(s[k],float)>0) for k in ('tracking_error','load_residual','stall_ticks','max_observation_age')) and c['robot']['max_relative_target']>0),'workspace':w.tolist(),'settings':s,'hardware_estop_verified':False}
     if ir and device_map:
         def route():
             import openvino as ov

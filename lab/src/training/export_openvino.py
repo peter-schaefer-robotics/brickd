@@ -29,11 +29,34 @@ def convert(model,examples,path,names,precision='fp16',device='CPU',calibration=
         got=np.asarray(compiled({k:v.detach().cpu().numpy() for k,v in zip(names,x)})[compiled.output(0)]); np.testing.assert_allclose(got,ref,atol=atol,rtol=rtol); errors.append(float(np.max(abs(got-ref))))
     report={'inputs':{k:list(v.shape) for k,v in zip(names,first)},'precision':precision,'parity_device':device,'max_abs_error':max(errors),'atol':atol,'rtol':rtol,'parity_examples':len(errors),'flow_steps':flow_steps}; path.with_suffix('.json').write_text(json.dumps(report,indent=2)); return report
 
+def _traceable_kv_cache():
+    """LeRobot 0.7.0 SmolVLA uses transformers' DynamicCache, whose first update concatenates onto an
+    empty rank-1 tensor; OpenVINO cannot convert that Concat. During export the first write assigns
+    the K/V directly (numerically identical), later writes concatenate as usual."""
+    import contextlib
+    from transformers.cache_utils import DynamicLayer
+    original=DynamicLayer.update
+    def update(self,key_states,value_states,*args,**kwargs):
+        if not self.is_initialized or self.keys is None or self.keys.numel()==0:
+            if not self.is_initialized: self.lazy_initialization(key_states,value_states)
+            self.keys,self.values=key_states,value_states; return self.keys,self.values
+        return original(self,key_states,value_states,*args,**kwargs)
+    @contextlib.contextmanager
+    def patched():
+        DynamicLayer.update=update
+        try: yield
+        finally: DynamicLayer.update=original
+    return patched()
+
 def policy_export(checkpoint,root,repo_id,path,precision,device,samples,route_map=None,flow_steps=None):
+    with _traceable_kv_cache(): return _policy_export(checkpoint,root,repo_id,path,precision,device,samples,route_map,flow_steps)
+
+def _policy_export(checkpoint,root,repo_id,path,precision,device,samples,route_map=None,flow_steps=None):
     import torch
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
     from src.control.policy import PolicyRunner
     runner=PolicyRunner(checkpoint); policy=runner.policy; cfg=runner.cfg
+    policy.float()  # FP32 reference for parity (the VLM loads in bf16); the IR is FP16-compressed separately
     if cfg.type not in ('smolvla','act'):raise ValueError('full IR export supports SmolVLA/ACT only')
     if flow_steps is not None:
         if cfg.type!='smolvla' or not hasattr(cfg,'num_steps'):raise ValueError('unsupported flow-step export')

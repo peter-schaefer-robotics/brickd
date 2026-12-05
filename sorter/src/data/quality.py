@@ -29,6 +29,7 @@ class Trace:
     gripper_open: float
     gripper_closed: float
     recorded: np.ndarray | None = None  # (N,) bool; False = unrecorded verification frames
+    exempt: np.ndarray | None = None    # (N,) bool; recorded but deliberately waiting (e.g. yielding to a human hand)
     tcp_rot: np.ndarray | None = None   # (N, 3, 3) TCP frame (x approach, z jaw-closing axis)
     target_pos: np.ndarray | None = None  # (N, 3) target brick position
     target_rot: np.ndarray | None = None  # (N, 3, 3)
@@ -77,6 +78,10 @@ class JudgeConfig:
     settle_s: tuple = (0.5, 1.0)
     bounce_mm: tuple = (8.0, 20.0)
     tilt_deg: tuple = (15.0, 35.0)
+    # ("fork" picks): the brick must be clamped by BOTH jaws while carried and stay level right
+    # after the lift; a brick hanging on one jaw / skewered and tilting is rejected, not taught.
+    carry_one_jaw_frac: tuple = (0.03, 0.10)
+    carry_tilt_deg: tuple = (12.0, 20.0)
     bin_offset: tuple = (0.6, 0.9)
     drag_mm: tuple = (3.0, 8.0)
     # Reference phase durations (s) of a decisive demo; recalibrate with reference_phase_s().
@@ -89,9 +94,10 @@ class JudgeConfig:
     # Collateral bumps are a soft penalty only: close-packed scenes legitimately nudge neighbours
     # (knocking one into a bin / off the table already fails the physical success check).
     gates: tuple = ('dead_hold_s', 'pace_ratio', 'fumbles', 'robot_force_n', 'slip_mm',
-                    'grasp_lateral_mm', 'tracking_error_rad', 'oscillation_s')
+                    'grasp_lateral_mm', 'tracking_error_rad', 'oscillation_s', 'carry_one_jaw_frac')
     weights: dict = field(default_factory=lambda: {
         'dead_hold_s': 2.0, 'idle_fraction': 1.5, 'approach_dwell_s': 1.0, 'oscillation_s': 1.5,
+        'carry_one_jaw_frac': 2.0,   # carry_tilt_deg is logged only: clean bilateral grasps pivot 8-27 deg in the jaws
         'submovements': 1.0, 'fumbles': 2.0, 'progress_reversals': 1.0, 'pace_ratio': 2.0,
         'path_efficiency': 1.0, 'grasp_lateral_mm': 1.5, 'grasp_yaw_deg': 1.0, 'lift_lag_mm': 1.0,
         'slip_mm': 1.5, 'slip_deg': 1.0, 'robot_force_n': 2.0, 'jaw_table_force_n': 1.0,
@@ -143,14 +149,17 @@ def phases(trace: Trace) -> dict:
             k -= 1
         return k
 
-    edges = np.flatnonzero(np.diff(closed.astype(int)) == 1) + 1
-    edges = np.array([onset(int(k), -1) for k in edges], int)
+    crossings = np.flatnonzero(np.diff(closed.astype(int)) == 1) + 1
+    edges = np.array([onset(int(k), -1) for k in crossings], int)
     if closed[0]:
-        edges = np.r_[0, edges]
+        edges = np.r_[0, edges]; crossings = np.r_[0, crossings]
     close = int(edges[0]) if len(edges) else None
     lift = None
     if close is not None:
-        z0 = trace.tcp[close, 2]
+        # Lift is measured from where the jaws actually crossed to closed: the onset walk-back can run
+        # through a pre-shape that merges with the close (e.g. a re-approach after a disturbance) and
+        # land at hover height, which made every later lift invisible.
+        z0 = trace.tcp[int(crossings[0]), 2]
         up = np.flatnonzero((trace.tcp[close:, 2] > z0 + 0.02) & closed[close:])
         lift = int(close + up[0]) if len(up) else None
     release = None
@@ -221,22 +230,39 @@ def _path_ratio(points: np.ndarray, chord_extra: float = 0.0) -> float | None:
 # ---------------------------------------------------------------- judge
 
 def judge(trace: Trace, cfg: JudgeConfig | None = None, *, success: bool | None = None) -> dict:
+    """Judge only the frames that are actual demonstration behaviour.
+
+    Dropped for pace / dead-hold / phase timing: unrecorded frames in the MIDDLE (phase_mode='vla'
+    scripted inspection between the recorded PICK and PLACE segments) and recorded-but-exempt frames
+    (deliberately yielding while a human hand is in the workspace). Trailing unrecorded verification
+    frames are kept. Chunk weights are returned for every recorded frame; exempt frames get the median.
+    """
+    N = len(trace.q)
+    rec = np.ones(N, bool) if trace.recorded is None else np.asarray(trace.recorded, bool)
+    ex = np.zeros(N, bool) if trace.exempt is None else np.asarray(trace.exempt, bool)
+    n = int(np.flatnonzero(rec)[-1] + 1) if rec.any() else 0
+    idx = np.arange(N)
+    drop = ((~rec) | ex) & (idx < n)
+    if not drop.any():
+        return _judge_core(trace, cfg, success=success)
+    keep = ~drop
+    kw = {k: (np.asarray(v)[keep] if isinstance(v, (np.ndarray, list)) and np.ndim(v) >= 1 and len(v) == N else v)
+          for k, v in vars(trace).items()}
+    out = _judge_core(Trace(**kw), cfg, success=success)
+    w = list(out.get('chunk_weights') or [])
+    if w:
+        med = float(np.median(w)); it = iter(w); full = []
+        for i in idx[rec & (idx < n)]:
+            full.append(med if ex[i] else next(it, med))
+        out['chunk_weights'] = full
+    return out
+
+
+def _judge_core(trace: Trace, cfg: JudgeConfig | None = None, *, success: bool | None = None) -> dict:
     cfg = cfg or JudgeConfig()
     fps = float(trace.fps)
     rec = np.ones(len(trace.q), bool) if trace.recorded is None else np.asarray(trace.recorded, bool)
     n = int(np.flatnonzero(rec)[-1] + 1) if rec.any() else 0
-    if n and not rec[:n].all():
-        # Unrecorded frames in the MIDDLE (phase_mode='vla': scripted inspection between the recorded PICK
-        # and PLACE segments) are not part of the demonstration: judge pace/holds and emit chunk weights
-        # over recorded frames only, keeping the trailing unrecorded verification frames.
-        keep = rec | (np.arange(len(rec)) >= n)
-        N = len(rec)
-        kw = {}
-        for k, v in vars(trace).items():
-            kw[k] = np.asarray(v)[keep] if isinstance(v, (np.ndarray, list)) and np.ndim(v) >= 1 and len(v) == N else v
-        trace = Trace(**kw)
-        rec = np.asarray(trace.recorded, bool)
-        n = int(np.flatnonzero(rec)[-1] + 1)
     if n < 3:
         return {'score': 0.0, 'rejected': True, 'reject_reasons': ['empty trace'], 'flags': [], 'metrics': {},
                 'chunk_weights': [], 'phases': {}}
@@ -372,6 +398,16 @@ def _grasp_metrics(trace: Trace, ph: dict, m: dict, n: int) -> None:
         m['grasp_yaw_deg'] = float(np.degrees(abs((a + period / 2) % period - period / 2)))
     if trace.jaw_contacts is not None:
         m['bilateral_frames'] = int(np.sum(trace.jaw_contacts[close:lift] >= 2))
+        # Carry = lift .. release (or the end of a PICK-only segment): share of frames without both jaws on the brick.
+        c1 = ph['release'] if ph.get('release') is not None else n
+        if c1 > lift: m['carry_one_jaw_frac'] = float(np.mean(trace.jaw_contacts[lift:c1] < 2))
+    if trace.target_rot is not None:
+        # Tilt in the first second after lifting only (scripted inspection later rotates the brick on purpose).
+        t1 = min(n, lift + int(round(trace.fps)))
+        # Relative to the brick's own vertical axis at the close: slopes/curves are not level in their body frame.
+        if t1 > lift:
+            z0 = trace.target_rot[close][:, 2]
+            m['carry_tilt_deg'] = float(np.degrees(np.arccos(np.clip(np.abs(trace.target_rot[lift:t1, :, 2] @ z0), -1, 1))).max())
     end = min(lift + 5, n - 1)
     dz_tcp = trace.tcp[end, 2] - trace.tcp[close, 2]
     dz_brick = trace.target_pos[end, 2] - trace.target_pos[close, 2]
@@ -479,7 +515,7 @@ def reference_phase_s(results: list[dict], fraction: float = 0.4) -> dict:
 
 def summary(result: dict) -> dict:
     """Compact per-episode record for manifests / eval rows."""
-    keys = ('episode_s', 'dead_hold_s', 'idle_fraction', 'oscillation_s', 'approach_dwell_s', 'submovements',
+    keys = ('carry_one_jaw_frac', 'carry_tilt_deg', 'episode_s', 'dead_hold_s', 'idle_fraction', 'oscillation_s', 'approach_dwell_s', 'submovements',
             'fumbles', 'pace_ratio', 'path_efficiency', 'grasp_lateral_mm', 'grasp_yaw_deg', 'slip_mm',
             'robot_force_n', 'collateral_mm', 'release_height_mm', 'settle_s', 'bin_offset', 'decisiveness')
     met = result.get('metrics', {})
@@ -517,12 +553,12 @@ class SimTraceRecorder:
                                                       'jaw_contacts', 'robot_force', 'jaw_table_force', 'others_pos',
                                                       'others_yaw', 'tracking_error', 'load_residual', 'recorded')}
 
-    def capture(self, command, recorded: bool = True) -> None:
+    def capture(self, command, recorded: bool = True, exempt: bool = False) -> None:
         import mujoco as mj
         e, m, d = self.e, self.e.model, self.e.data
         r = self.rows
         r['q'].append(e.q); r['action'].append(np.asarray(command, float).copy()); r['tcp'].append(e.xyz)
-        r['tcp_rot'].append(d.site_xmat[e.site].reshape(3, 3).copy()); r['recorded'].append(bool(recorded))
+        r['tcp_rot'].append(d.site_xmat[e.site].reshape(3, 3).copy()); r['recorded'].append(bool(recorded)); r.setdefault('exempt', []).append(bool(exempt))
         if self.target_id is not None:
             r['target_pos'].append(d.xpos[self.target_id].copy())
             r['target_rot'].append(d.xmat[self.target_id].reshape(3, 3).copy())
@@ -565,7 +601,7 @@ class SimTraceRecorder:
         return Trace(
             fps=float(e.fps), q=r['q'], action=r['action'], tcp=r['tcp'], tcp_rot=r['tcp_rot'],
             gripper_open=float(e.cfg['robot']['open']), gripper_closed=float(e.cfg['robot']['closed']),
-            recorded=r['recorded'],
+            recorded=r['recorded'], exempt=r.get('exempt'),
             target_pos=r['target_pos'] if self.target_id is not None else None,
             target_rot=r['target_rot'] if self.target_id is not None else None,
             target_size=None if brick is None else np.asarray(brick.size, float),

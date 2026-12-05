@@ -90,7 +90,13 @@ def evaluate(checkpoint: str, root: str, episodes: list[int], frames: int = 200,
 
     cfg = PreTrainedConfig.from_pretrained(checkpoint)
     cfg.device = device
-    policy = get_policy_class(cfg.type).from_pretrained(checkpoint, config=cfg).to(device).eval()
+    if (Path(checkpoint) / 'adapter_config.json').is_file():
+        from src.control.policy import load_lora_merged
+
+        policy = load_lora_merged(checkpoint, cfg)
+    else:
+        policy = get_policy_class(cfg.type).from_pretrained(checkpoint, config=cfg)
+    policy = policy.to(device).eval()
     pre, post = make_pre_post_processors(
         policy_cfg=cfg,
         pretrained_path=checkpoint,
@@ -163,6 +169,8 @@ def main() -> None:
     p.add_argument('--repo-id', default='local/so101_multitask')
     p.add_argument('--output')
     a = p.parse_args()
+    from src.eval.quick_eval import settings
+    if settings().get('offline_frames'): a.frames = min(a.frames, int(settings()['offline_frames']))
     episodes = json.loads(Path(a.split).read_text())['val']
     report = evaluate(a.checkpoint, a.root, episodes, a.frames, a.device, a.repo_id,
                       horizon=a.horizon, compute_fk=a.fk)
