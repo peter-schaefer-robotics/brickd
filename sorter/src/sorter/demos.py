@@ -6,8 +6,8 @@ Skills (each recorded from its own start state, with small random offsets so a l
   full     from the hover pose: grasp, carry to the box named in the prompt, release (overhead + wrist camera;
            the state also holds the target box position, as the lab's VLA state holds its targets)
 Frames: images as JPEG bytes, joint state, and the joint targets commanded next (the action).
-The demonstrations behind runs/policies were recorded before the scripted grasp moved to 12 mm under the brick top;
-they grasp 7 mm under it, like the lab teacher.
+Scenes are the sorter's (src/sorter/scenes.py): bricks upright, on a side or upside down. The grasp uses the true pose
+with the sorter's rules (true_node): 12 mm under the top, the jaws across the short side, a 2x2 on a side by its ends.
 
     python -m src.sorter.demos --skill grasp --episodes 4 --out /tmp/demos        # local check
     python -m src.sorter.demos --skill grasp --to-lerobot /tmp/demos /tmp/ds_grasp  # needs lerobot
@@ -34,8 +34,9 @@ def jpeg(img):
     return cv2.imencode('.jpg', cv2.resize(img, SIZE, interpolation=cv2.INTER_AREA)[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes()
 
 
-def record_episode(skill, seed):
-    """One demonstration, or None if the scripted skill failed (failures are never written)."""
+def record_episode(skill, seed, stats=None):
+    """One demonstration, or None if the scripted skill failed (failures are never written). stats: a dict that
+    counts tries and successes per resting pose of the chosen brick."""
     from src.sorter.pipeline import CARRY_HEIGHT, Sorter
     from src.sorter.run import make_env, paint_special_box
     r = np.random.default_rng(seed)
@@ -51,8 +52,11 @@ def record_episode(skill, seed):
         if not candidates:
             return None
         brick = candidates[int(r.integers(len(candidates)))]
+        if stats is not None:
+            stats.setdefault(brick.pose, [0, 0])[0] += 1
         p = env.brick_position(brick.name)
-        node = {'pos_3d': p, 'top_z': p[2] + brick.size[2] / 2, 'yaw': arm.grasp_target_yaw(brick) + r.normal(0, .05), 'size_3d': brick.size}
+        node = true_node(env, brick)
+        node['yaw'] += r.normal(0, .05)
         role = str(r.choice(list(COLORS)))
         box = np.r_[env.rnd.bins[role][:2] + r.normal(0, .004, 2), env.rnd.bin_specs[role]['rim']]
         frames, actions = [], []
@@ -101,11 +105,31 @@ def record_episode(skill, seed):
             if not (sorter.holding() and env.brick_position(brick.name)[2] > p[2] + .04):
                 return None
         arm.hooks.clear()
+        if stats is not None:
+            stats[brick.pose][1] += 1
         # pair each observation with the target commanded right after it
         prompt = f'put the brick in the {COLORS[role]} box' if skill == 'full' else PROMPTS[skill]
-        return {'frames': frames[:-1], 'actions': np.array(actions[1:]), 'prompt': prompt, 'seed': seed, 'box': role}
+        return {'frames': frames[:-1], 'actions': np.array(actions[1:]), 'prompt': prompt, 'seed': seed, 'box': role,
+                'pose': brick.pose, 'kind': brick.kind}
     finally:
         env.close()
+
+
+def true_node(env, brick):
+    """The scene-graph node the sorter would measure, from the true pose: centre, top, footprint (long side, short
+    side, height) and the grasp yaw by the sorter's rule (pipeline.sort_one): the jaws close across the short side,
+    except that a 2x2 lying on a side is held by its flat end faces."""
+    from src.sorter.pipeline import SHORT
+    p = env.brick_position(brick.name)
+    R = env.data.body(brick.name).xmat.reshape(3, 3)
+    size = np.asarray(brick.size, float)
+    flat = sorted((k for k in range(3) if abs(R[2, k]) < .5), key=lambda k: -size[k])  # horizontal body axes, long first
+    height = float(2 * (np.abs(R) @ (size / 2))[2])
+    long_axis, short_axis = flat[0], flat[-1]
+    yaw = float(np.arctan2(R[1, long_axis], R[0, long_axis]))
+    if getattr(brick, 'pose', 'upright') == 'side' and SHORT[0] < size[long_axis] < SHORT[1]:
+        yaw += np.pi / 2
+    return {'pos_3d': p, 'top_z': p[2] + height / 2, 'yaw': yaw, 'size_3d': np.r_[size[long_axis], size[short_axis], height]}
 
 
 def to_lerobot(episodes, root, repo_id, skill):
@@ -150,6 +174,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     (out / f'{a.skill}_{a.first_seed}.pkl').write_bytes(pickle.dumps(eps))
     print(f'{len(eps)} of {tried} {a.skill} demonstrations, {sum(len(e["frames"]) for e in eps)} frames -> {out}')
+    print('by resting pose:', {pose: sum(e['pose'] == pose for e in eps) for pose in ('upright', 'side', 'upside_down')})
 
 
 if __name__ == '__main__':

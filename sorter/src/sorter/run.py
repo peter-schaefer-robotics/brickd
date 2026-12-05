@@ -1,13 +1,14 @@
 """Run and score the end-to-end sorter (src/sorter/pipeline.py) in the lab simulation.
 
-    python -m src.sorter.run --models runs/vision_v4 --scenes 10 --video 1
-    python -m src.sorter.run --models runs/vision_v4 --scenes 10 --disturb      # slips and moved boxes
+    python -m src.sorter.run --models runs/vision_v5 --scenes 10 --video 1
+    python -m src.sorter.run --models runs/vision_v5 --scenes 10 --disturb pull,box   # pulled-out bricks, moved boxes
 
-Each scene gets three receptacles: green (good), red (defect) and the lab's optional third bowl, painted blue
-(special defects: circles). Scores compare where each brick ends up with where its ground truth says it belongs.
+Scenes come from src/sorter/scenes.py: the lab's scenes with bricks upright, on a side or upside down, hollow
+undersides, marks on any face, and the inspection station. Each scene has three receptacles: green (good), red
+(defect) and the lab's optional third bowl, painted blue (circles). Scores compare where each brick ends up with
+where its ground truth says it belongs; the coverage oracle (src/sorter/coverage.py) logs which faces were seen.
 """
 import argparse
-import copy
 import json
 import os
 import sys
@@ -19,19 +20,19 @@ if sys.platform == 'darwin':
 import cv2
 import numpy as np
 
-from src.common import config
-from src.sim.env import SO101Env
+from src.sorter.coverage import merge, view_coverage
 from src.sorter.pipeline import BIN_FOR, Skill, Sorter
-from src.vision.approach import mark_kind
+from src.sorter.scenes import FACES, LabScene, SceneEnv, mark_direction
+from src.sorter.collect import MIN_MARK_PX
+from src.vision.approach import geom_mask, mark_kind
 from src.vision.train import Inspector
 
 BLUE = [.15, .35, .85, 1]
+SEEN = .3   # a face counts as seen when the best view shows at least this share of it
 
 
 def make_env(profile):
-    cfg = copy.deepcopy(config())
-    cfg['bins']['structural_bin'] = True
-    return SO101Env(cfg=cfg, dr_profile=profile, wrist_color_mode='rgb', cameras=('wrist',))
+    return SceneEnv(dr_profile=profile, wrist_color_mode='rgb', cameras=('wrist',))
 
 
 def paint_special_box(env):
@@ -63,17 +64,16 @@ def final_place(env, brick, strict=False):
 
 
 class Video:
-    """Overhead and wrist camera side by side, every third control tick."""
+    """Overhead, wrist and station camera side by side, every third control tick."""
 
     def __init__(self, env, path, sorter):
         self.e, self.sorter, self.n = env, sorter, 0
-        self.writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*('avc1' if sys.platform == 'darwin' else 'mp4v')), 10, (960, 360))
+        self.writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*('avc1' if sys.platform == 'darwin' else 'mp4v')), 10, (1440, 360))
 
     def frame(self, caption=''):
-        top = cv2.resize(self.e.camera('top', noise=False)[0], (480, 360))
-        wrist = cv2.resize(self.e.camera('wrist', noise=False)[0], (480, 360))
-        img = np.ascontiguousarray(np.hstack([top, wrist])[..., ::-1])
-        cv2.rectangle(img, (0, 0), (960, 24), (0, 0, 0), -1)
+        panels = [cv2.resize(self.e.camera(c, noise=False)[0], (480, 360)) for c in ('top', 'wrist', 'inspect')]
+        img = np.ascontiguousarray(np.hstack(panels)[..., ::-1])
+        cv2.rectangle(img, (0, 0), (1440, 24), (0, 0, 0), -1)
         cv2.putText(img, caption or (self.sorter.events[-1][0] if self.sorter.events else ''), (8, 17), cv2.FONT_HERSHEY_SIMPLEX, .55, (255, 255, 255), 1, cv2.LINE_AA)
         self.writer.write(img)
 
@@ -81,8 +81,11 @@ class Video:
         self.writer.release()
 
 
-def disturb(sorter, env, rng):
-    """Once per scene, during a transport: either make the brick slip out or move the target box away."""
+def disturb(sorter, env, rng, kinds):
+    """Once per scene, during a transport:
+    pull  a hand pulls the held brick down and away, harder every 67 ms, until it leaves the jaws and drops;
+    slip  a light downward tug (~15 g for 1/3 s) that a good grasp survives;
+    box   the target box is moved by 10 cm while the arm is on its way."""
     state = {'done': False}
     carry = sorter.carry
 
@@ -90,19 +93,27 @@ def disturb(sorter, env, rng):
         if state['done']:
             return carry(role)
         state['done'] = True
-        kind, ticks = str(rng.choice(['slip', 'box'])), [0]
+        kind, ticks, gone = str(rng.choice(kinds)), [0], [False]
         held = min(env.rnd.bricks, key=lambda b: np.linalg.norm(env.brick_position(b.name) - env.xyz))
         bid = env.model.body(held.name).id
-        box = env.model.body(role).id
-        mocap = int(env.model.body_mocapid[box])
+        mocap = int(env.model.body_mocapid[env.model.body(role).id])
+        away = np.r_[rng.normal(0, .3, 2), -1.]
+        away /= np.linalg.norm(away)
 
         def hook():
             ticks[0] += 1
-            if kind == 'slip' and 4 <= ticks[0] < 14:  # pull the brick out of the jaws (a hand), ~15 g for 1/3 s
+            if kind == 'pull' and ticks[0] >= 4 and not gone[0]:
+                g = min(2. ** (ticks[0] - 4), 300.)  # 1 g, 2 g, 4 g ... until the jaws lose it
+                env.data.xfrc_applied[bid, :3] = env.model.body_mass[bid] * 9.81 * g * away
+                if np.linalg.norm(env.brick_position(held.name) - env.xyz) > .04:
+                    gone[0] = True
+                    env.data.xfrc_applied[bid] = 0
+                    sorter.events.append(('pulled out', f'{g:.0f} g'))
+            elif kind == 'slip' and 4 <= ticks[0] < 14:
                 env.data.xfrc_applied[bid, :3] = env.model.body_mass[bid] * 150 * np.array([0, 0, -1.])
             elif kind == 'slip' and ticks[0] == 14:
                 env.data.xfrc_applied[bid] = 0
-            elif kind == 'box' and ticks[0] == 3:  # someone moves the box while the arm is on its way
+            elif kind == 'box' and ticks[0] == 3:
                 start = env.data.mocap_pos[mocap].copy()
                 env.data.mocap_pos[mocap] = start + np.r_[-np.sign(start[0] - .3) * .1, 0, 0]
         sorter.arm.hooks.append((2, hook))
@@ -115,92 +126,164 @@ def disturb(sorter, env, rng):
     sorter.carry = carry_disturbed
 
 
-def load_skills(variant, root, device='auto'):
-    """scripted: IK and scripted grasp/release; A: SmolVLA grasp + IK + SmolVLA release; B: the same with ACT;
-    C: one SmolVLA grasps, carries and releases."""
+def load_skills(variant, root, device='auto', policy='grasp_release_smolvla'):
+    """scripted: IK and scripted grasp/release; A: SmolVLA grasp + IK transport + SmolVLA release (the run `policy`)."""
     from src.sorter.demos import PROMPTS
     if variant == 'scripted':
         return {}
     if device == 'auto':  # SmolVLA takes ~9 s per chunk on a laptop CPU, ~1 s on its GPU
         import torch
         device = 'cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu'
-    root = Path(root)
-    if variant == 'A':
-        grasp = Skill(root / 'grasp_release_smolvla', PROMPTS['grasp'], device)
-        release = Skill.__new__(Skill)
-        release.__dict__.update(grasp.__dict__, prompt=PROMPTS['release'])
-        return {'grasp': grasp, 'release': release}
-    if variant == 'B':
-        return {'grasp': Skill(root / 'grasp_act', PROMPTS['grasp'], device), 'release': Skill(root / 'release_act', PROMPTS['release'], device)}
-    return {'full': Skill(root / 'full_smolvla', '', device)}
+    grasp = Skill(Path(root) / policy, PROMPTS['grasp'], device)
+    release = Skill.__new__(Skill)
+    release.__dict__.update(grasp.__dict__, prompt=PROMPTS['release'])
+    return {'grasp': grasp, 'release': release}
 
 
-def summarize(results, insp, out):
+def view_hook(env, cover, judged):
+    """Per judged view, for the true brick nearest the point the sorter looked at: the coverage oracle, and the
+    view's ground truth next to the classifier's verdict (good, the visible mark's class, or hidden: a mark that is
+    not visible in this view). For the station these are bricks really held in the jaws, a check on the training
+    data's kinematically posed ones."""
+    def hook(camera, point, view):
+        brick = min(env.rnd.bricks, key=lambda b: np.linalg.norm(env.brick_position(b.name) - np.asarray(point)))
+        if np.linalg.norm(env.brick_position(brick.name) - np.asarray(point)) >= .05:
+            return
+        merge(cover.setdefault(brick.name, {}), view_coverage(env, brick, camera))
+        seg = env.camera(camera, noise=False)[2]
+        marks = int(geom_mask(env, seg, lambda n: n.startswith(brick.name + '_mark')).sum())
+        truth = 'good' if not brick.defective else mark_kind(env, brick) if marks >= MIN_MARK_PX else 'hidden'
+        judged.append(dict(camera=camera, brick=brick.name, pose=brick.pose, truth=truth,
+                           said=view[0] if view else None, conf=round(view[1], 3) if view else None))
+    return hook
+
+
+def loss_truth(env, sorter):
+    """After the sorter declared a brick lost: was it? The true brick nearest the jaws and its distance, the jaw angle
+    and the angle at the last grasp checks."""
+    d = min(np.linalg.norm(env.brick_position(b.name) - env.xyz) for b in env.rnd.bricks) * 1000
+    held = d < 15 and env.q[5] > (sorter.empty if sorter.empty is not None else sorter.closed) + .03  # between the jaws
+    return f'{"still held" if held else "gone"}: {d:.0f} mm, jaw {env.q[5]:.2f}, checks {sorter.jaw_trace}'
+
+
+def view_table(views):
+    """Per ground truth (views whose mark is hidden left out): how often the view was not seen (None), called good,
+    or called a defect."""
+    table = {}
+    for v in views:
+        if v['truth'] == 'hidden':
+            continue
+        row = table.setdefault(v['truth'], {'n': 0, 'not seen': 0, 'good': 0, 'defect': 0})
+        row['n'] += 1
+        row['not seen' if v['said'] is None else 'good' if v['said'] == 'good' else 'defect'] += 1
+    return table
+
+
+def summarize(results, ms, out):
     """Write results.json and summary.json (after every scene, so a crash keeps what was done)."""
     bricks = [b for r in results for b in r['bricks']]
+    defective = [b for b in bricks if b['expected'] != 'bin_good']
+    shown = [b for b in bricks if b['coverage']]
+    count = lambda rows: {'n': len(rows), 'right': sum(b['expected'] == b['ended'] for b in rows)}
     summary = {'scenes': len(results), 'bricks': len(bricks),
                'right_box': sum(b['expected'] == b['ended'] for b in bricks),
                'right_box_strict': sum(b['expected'] == b['ended_strict'] for b in bricks),
                'wrong_box': sum(b['ended'] not in (b['expected'], 'table') for b in bricks),
                'left_on_table': sum(b['ended'] == 'table' for b in bricks),
-               'by_expected_box': {box: {'n': sum(b['expected'] == box for b in bricks), 'right': sum(b['expected'] == box == b['ended'] for b in bricks)}
-                                   for box in ('bin_good', 'bin_reject', 'bin_structural')},
+               'by_expected_box': {box: count([b for b in bricks if b['expected'] == box]) for box in ('bin_good', 'bin_reject', 'bin_structural')},
+               'by_pose': {pose: {**count([b for b in bricks if b['pose'] == pose]), 'slips': sum(b['slips'] for b in bricks if b['pose'] == pose)}
+                           for pose in ('upright', 'side', 'upside_down')},
+               'defects_by_mark_direction': {d: {**count([b for b in defective if b['mark_dir'] == d]),
+                                                 'into_green': sum(b['ended'] == 'bin_good' for b in defective if b['mark_dir'] == d)}
+                                             for d in ('up', 'side', 'down')},
+               'defects_by_mark_face': {f: {**count([b for b in defective if b['mark_face'] == f]),
+                                            'into_green': sum(b['ended'] == 'bin_good' for b in defective if b['mark_face'] == f)}
+                                        for f in FACES},
+               'good_rejected': sum(b['expected'] == 'bin_good' and b['ended'] in ('bin_reject', 'bin_structural') for b in bricks),
+               'coverage_mean': {f: round(float(np.mean([b['coverage'].get(f, 0) for b in shown])), 2) for f in FACES} if shown else {},
+               'all_faces_seen': sum(all(b['coverage'].get(f, 0) >= SEEN for f in FACES) for b in shown),
+               'inspected_bricks': len(shown),
+               'views': {camera: view_table([v for r in results for v in r['views'] if v['camera'] == camera]) for camera in ('wrist', 'inspect')},
                'sim_seconds_per_brick': round(sum(r['sim_seconds'] for r in results) / max(1, len(bricks)), 1),
+               'losses': {f'{truth} ({check})': sum(1 for r in results for e, nxt in zip(r['events'], r['events'][1:])
+                                                     if e[0] == 'lost' and nxt[0] == 'lost truth' and nxt[1].startswith(truth) and e[1].startswith(check))
+                          for truth in ('still held', 'gone') for check in ('gripper closed', 'held brick gone')},
                'events': {kind: sum(e[0] == kind for r in results for e in r['events'])
                           for kind in sorted({e[0] for r in results for e in r['events']})},
-               'latency_ms_median': {k: round(float(np.median(v)), 1) for k, v in insp.ms.items() if v}}
+               'latency_ms_median': {k: round(float(np.median(v)), 1) for k, v in ms.items() if v}}
     (out / 'results.json').write_text(json.dumps(results, indent=1, default=str))
     (out / 'summary.json').write_text(json.dumps(summary, indent=1))
     return summary
 
 
+def run_scene(seed, insp, skills, bricks=4, profile='nominal', disturb_kinds=None, station=True, video=None, log=print,
+              extra_marks=0.):
+    """One scene: sort it, then score every brick. video: path of an MP4 to record (overhead, wrist, station).
+    extra_marks: chance that an unmarked box brick gets a mark too (defect-heavy scenes for per-face recall)."""
+    LabScene.extra_marks = extra_marks
+    env = make_env(profile)
+    try:
+        env.reset(seed=seed, options={'task': 0, 'brick_count': bricks})
+        paint_special_box(env)
+        spawn = {b.name: mark_direction(env, b) for b in env.rnd.bricks}
+        sorter = Sorter(env, insp, log=log, skills=skills, station=station)
+        sorter.arm.obs = env.observe()
+        cover, judged = {}, []
+        sorter.on_view = view_hook(env, cover, judged)
+        sorter.identify = lambda p: min(env.rnd.bricks, key=lambda b: np.linalg.norm(env.brick_position(b.name)[:2] - p[:2])).name
+        sorter.diagnose = lambda: loss_truth(env, sorter)
+        recorder = Video(env, video, sorter) if video else None
+        if recorder:
+            sorter.arm.hooks.append((3, recorder.frame))
+        if disturb_kinds:
+            disturb(sorter, env, np.random.default_rng(seed), disturb_kinds)
+        log(f'seed {seed}:')
+        t0 = env.data.time
+        entries = sorter.run(env.rnd.bricks)
+        if recorder:
+            recorder.close()
+        scored = [dict(brick=b.name, kind=b.kind, pose=b.pose, mark_face=b.mark_face, mark_dir=spawn[b.name],
+                       expected=expected_box(env, b), ended=final_place(env, b), ended_strict=final_place(env, b, strict=True),
+                       coverage={f: round(v[0], 2) for f, v in cover.get(b.name, {}).items()},
+                       slips=sum(entry['slips'] for entry in entries if entry['brick'] == b.name))
+                  for b in env.rnd.bricks]
+        result = dict(seed=seed, sim_seconds=round(float(env.data.time - t0), 1), bricks=scored, log=entries,
+                      views=judged, events=[list(map(str, e)) for e in sorter.events])
+        ok = sum(b['expected'] == b['ended'] for b in scored)
+        log(f'  -> {ok}/{len(scored)} in the right box, {result["sim_seconds"]} s, events: {[e[0] for e in sorter.events]}')
+        return result
+    finally:
+        env.close()
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--models', default='runs/vision_v4', help='detector with brick and bin classes, classifier, PatchCore')
+    p.add_argument('--models', default='runs/vision_v5', help='detector with brick and bin classes, classifier, PatchCore')
     p.add_argument('--out', default='runs/sorter')
     p.add_argument('--scenes', type=int, default=10)
     p.add_argument('--first-seed', type=int, default=93000)
     p.add_argument('--bricks', type=int, default=4)
     p.add_argument('--profile', default='nominal', choices=['nominal', 'full_dr'])
     p.add_argument('--video', type=int, default=1)
-    p.add_argument('--disturb', action='store_true', help='one slip or moved box per scene')
-    p.add_argument('--no-underside', action='store_true', help='do not show good bricks to the side camera')
-    p.add_argument('--variant', default='scripted', choices=['scripted', 'A', 'B', 'C'])
+    p.add_argument('--disturb', help='comma list of pull, slip, box: one of them per scene during a transport')
+    p.add_argument('--no-station', action='store_true', help='decide from the views above only (no station camera)')
+    p.add_argument('--variant', default='scripted', choices=['scripted', 'A'])
     p.add_argument('--policies', default='runs/policies', help='checkpoints from src/sorter/modal_policies.py')
+    p.add_argument('--policy', default='grasp_release_smolvla', help='the SmolVLA run for variant A')
     p.add_argument('--policy-device', default='auto', help='PyTorch device for learned skills (auto: cuda, mps or cpu)')
+    p.add_argument('--extra-marks', type=float, default=0., help='mark this share of the unmarked box bricks too')
     a = p.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     insp = Inspector(Path(a.models), 'CPU')
-    skills = load_skills(a.variant, a.policies, a.policy_device)
+    skills = load_skills(a.variant, a.policies, a.policy_device, a.policy)
     results = []
     for k, seed in enumerate(range(a.first_seed, a.first_seed + a.scenes)):
-        env = make_env(a.profile)
-        try:
-            env.reset(seed=seed, options={'task': 0, 'brick_count': a.bricks})
-            paint_special_box(env)
-            sorter = Sorter(env, insp, log=print, skills=skills, underside=not a.no_underside)
-            sorter.arm.obs = env.observe()
-            video = Video(env, out / f'seed{seed}.mp4', sorter) if k < a.video else None
-            if video:
-                sorter.arm.hooks.append((3, video.frame))
-            if a.disturb:
-                disturb(sorter, env, np.random.default_rng(seed))
-            print(f'seed {seed}:', flush=True)
-            t0 = env.data.time
-            log = sorter.run(env.rnd.bricks)
-            if video:
-                video.close()
-            bricks = [dict(brick=b.name, kind=b.kind, expected=expected_box(env, b), ended=final_place(env, b),
-                           ended_strict=final_place(env, b, strict=True)) for b in env.rnd.bricks]
-            results.append(dict(seed=seed, sim_seconds=round(float(env.data.time - t0), 1), bricks=bricks, log=log,
-                                events=[list(map(str, e)) for e in sorter.events]))
-            ok = sum(b['expected'] == b['ended'] for b in bricks)
-            print(f'  -> {ok}/{len(bricks)} in the right box, {results[-1]["sim_seconds"]} s, events: {[e[0] for e in sorter.events]}', flush=True)
-            summarize(results, insp, out)
-        finally:
-            env.close()
-    print(json.dumps(summarize(results, insp, out), indent=1))
+        results.append(run_scene(seed, insp, skills, a.bricks, a.profile, a.disturb.split(',') if a.disturb else None,
+                                 not a.no_station, out / f'seed{seed}.mp4' if k < a.video else None,
+                                 log=lambda *m: print(*m, flush=True), extra_marks=a.extra_marks))
+        summarize(results, insp.ms, out)
+    print(json.dumps(summarize(results, insp.ms, out), indent=1))
 
 
 if __name__ == '__main__':

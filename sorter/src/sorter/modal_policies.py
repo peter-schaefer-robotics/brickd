@@ -83,35 +83,39 @@ def prune_cameras(checkpoint):
 
 
 @app.function(image=render_image, cpu=4.0, memory=4096, volumes={'/vol': volume}, timeout=3600)
-def record(skill: str, start: int, count: int):
+def record(skill: str, start: int, count: int, demos: str = 'demos'):
     """Record `count` successful demonstrations (trying seeds from `start`) into one file on the volume."""
     import sys
     sys.path.insert(0, '/root/lab')
     from src.sorter.demos import record_episode
-    episodes, seed = [], start
+    episodes, seed, stats = [], start, {}
     while len(episodes) < count and seed < start + 4 * count:
-        ep = record_episode(skill, seed)
+        ep = record_episode(skill, seed, stats)
         seed += 1
         if ep:
             episodes.append(ep)
-    out = Path(f'/vol/demos/{skill}/{start:06d}.pkl')
+    out = Path(f'/vol/{demos}/{skill}/{start:06d}.pkl')
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(pickle.dumps(episodes))
     volume.commit()
-    return len(episodes), seed - start
+    return len(episodes), seed - start, stats
 
 
 @app.function(image=train_image, gpu=GPU, cpu=4.0, memory=16384, volumes={'/vol': volume}, timeout=3 * 3600)
-def train(run: str, skills: list[str], policy: str):
-    """Build a LeRobot dataset from the skills' demonstrations and train one policy on it."""
+def train(run: str, skills: list[str], policy: str, demos: str = 'demos', init: str = '', steps: int = 0):
+    """Build a LeRobot dataset from the skills' demonstrations and train one policy on it. init: an earlier run
+    on the volume to fine-tune from (instead of the policy's base checkpoint); steps: overrides the preset."""
     import sys
     sys.path.insert(0, '/root/lab')
     from src.sorter.demos import to_lerobot
     volume.reload()
-    episodes = [e for s in skills for f in sorted(Path(f'/vol/demos/{s}').glob('*.pkl')) for e in pickle.loads(f.read_bytes())]
+    episodes = [e for s in skills for f in sorted(Path(f'/vol/{demos}/{s}').glob('*.pkl')) for e in pickle.loads(f.read_bytes())]
     root, kind = Path(f'/tmp/ds_{run}'), 'full' if skills == ['full'] else 'grasp'
     to_lerobot(episodes, root, f'local/sorter_{run}', kind)
-    subprocess.run(['lerobot-train', *train_args(run, root, policy, f'/tmp/out_{run}', 'cuda')], check=True)
+    args = train_args(run, root, policy, f'/tmp/out_{run}', 'cuda', steps or None)
+    if init:
+        args = [a for a in args if not a.startswith('--policy.path=')] + [f'--policy.path=/vol/runs/policies/{init}']
+    subprocess.run(['lerobot-train', *args], check=True)
     import shutil
     last = Path(f'/tmp/out_{run}/checkpoints/last/pretrained_model')
     dest = Path(f'/vol/runs/policies/{run}')
@@ -119,20 +123,29 @@ def train(run: str, skills: list[str], policy: str):
     shutil.copytree(last.resolve(), dest)
     if policy == 'smolvla':
         prune_cameras(dest)
-    (dest / 'demos.json').write_text(json.dumps({'skills': skills, 'episodes': len(episodes), 'frames': sum(len(e['frames']) for e in episodes)}))
+    (dest / 'demos.json').write_text(json.dumps({'skills': skills, 'demos': demos, 'init': init or None, 'episodes': len(episodes),
+                                                 'frames': sum(len(e['frames']) for e in episodes)}))
     volume.commit()
     return len(episodes)
 
 
 @app.local_entrypoint()
-def main(record_skills: str = '', episodes: int = 300, per_worker: int = 10, train_runs: str = '', download: bool = True):
-    """--record-skills grasp,release,full; --train-runs grasp:act,grasp+release:smolvla (run = skills joined by +)."""
+def main(record_skills: str = '', episodes: int = 300, per_worker: int = 10, train_runs: str = '', download: bool = True,
+         demos: str = 'demos', init: str = '', steps: int = 0, suffix: str = '', first_seed: int = 60000):
+    """--record-skills grasp,release,full; --train-runs grasp:act,grasp+release:smolvla (run = skills joined by +).
+    --demos names the demonstration folder on the volume (demos_v2: the sorter's scenes with lying bricks);
+    --init fine-tunes from an earlier run, --steps overrides the training steps, --suffix is added to the run name."""
     for skill in filter(None, record_skills.split(',')):
-        jobs = [(skill, 60000 + 1000 * i, per_worker) for i in range(episodes // per_worker)]
+        jobs = [(skill, first_seed + 1000 * i, per_worker, demos) for i in range(episodes // per_worker)]
         got = list(record.starmap(jobs))
-        print(f'{skill}: {sum(g for g, _ in got)} demonstrations from {sum(t for _, t in got)} tries', flush=True)
+        print(f'{skill}: {sum(g[0] for g in got)} demonstrations from {sum(g[1] for g in got)} tries', flush=True)
+        poses = {}
+        for _, _, stats in got:
+            for pose, (tried, ok) in stats.items():
+                poses[pose] = [poses.get(pose, [0, 0])[0] + tried, poses.get(pose, [0, 0])[1] + ok]
+        print('  success per resting pose (tries, kept):', json.dumps(poses), flush=True)
     runs = [r.split(':') for r in filter(None, train_runs.split(','))]
-    handles = [train.spawn(f'{skills.replace("+", "_")}_{policy}', skills.split('+'), policy) for skills, policy in runs]
+    handles = [train.spawn(f'{skills.replace("+", "_")}_{policy}{suffix}', skills.split('+'), policy, demos, init, steps) for skills, policy in runs]
     for (skills, policy), h in zip(runs, handles):
         print(f'{skills} {policy}: trained on {h.get()} demonstrations', flush=True)
     if download and runs:
