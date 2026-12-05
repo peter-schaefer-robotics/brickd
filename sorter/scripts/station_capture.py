@@ -25,7 +25,8 @@ Lay several bricks of ONE class upright (studs up) where the arm grasps well (x 
    are kept as raw frames but get no crops (ok: false).
 5. Back through LOAD to the --plate plate, the brick dropped low at a random spot inside it, up, survey again.
 It ends when no usable brick is left, after --max-bricks, or after the brick in hand once the file
-<out>/STOP exists (touch ~/so101-data/station_capture/STOP). A miss: look again (at most two tries per spot). Three
+<out>/STOP exists (touch ~/so101-data/station_capture/STOP; the run deletes it then). While STOP exists no new run
+starts: another session can pause station capture that way. A miss: look again (at most two tries per spot). Three
 failures in a row, the floor guard or Ctrl+C: up, through LOAD back to the rest pose, torque off only there; a dropped
 ssh connection (SIGHUP) or SIGTERM parks the same way.
 
@@ -798,6 +799,8 @@ def run(a):
     signal.signal(signal.SIGHUP, hang_up)
     signal.signal(signal.SIGTERM, hang_up)
 
+    if a.go and not a.offline and (a.out / 'STOP').exists():
+        sys.exit(f'{a.out / "STOP"} exists: station capture is paused (by you or another session). Delete it to start.')
     if not a.offline and a.go and not (Path.home() / 'ik_teacher/PAUSE').exists():
         say('Note: ~/ik_teacher/PAUSE is missing. The IK teacher\'s watchdog may take the arm between your runs '
             '(once arm and cameras are free for 60 s). For a capture session: touch ~/ik_teacher/PAUSE, afterwards rm it.')
@@ -908,8 +911,7 @@ def run(a):
                 return
         say(f'[{run_id}] start: {len(usable)} bricks, about {est:.0f} min; Ctrl+C parks the arm any time')
         fails, n_done, t_run = 0, 0, time.time()
-        stop_file = a.out / 'STOP'
-        stop_file.unlink(missing_ok=True)
+        stop_file = a.out / 'STOP'  # touched during a run: stop after the brick in hand (removed then); present at the start: no run
         while not a.max_bricks or n_done < a.max_bricks:
             if stop_file.exists():
                 stop_file.unlink(missing_ok=True)

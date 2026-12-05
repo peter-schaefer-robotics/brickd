@@ -62,7 +62,8 @@ Pro Lauf gibt es genau eine Bestätigung (Enter) zu Beginn. Ctrl+C parkt den Arm
 ```
 
 **Sanft anhalten:** `touch ~/so101-data/station_capture/STOP` beendet den Lauf nach dem Stein, den der Arm
-gerade hat, und parkt.
+gerade hat, und parkt; die Datei wird dabei gelöscht. Liegt sie schon beim Start da, startet kein Lauf: So kann eine
+andere Session die Aufnahmen sperren. Zum Starten die Datei löschen (`rm ~/so101-data/station_capture/STOP`).
 
 **Erster Lauf überhaupt:** nur ein Stein, halbe Geschwindigkeit, mit der Hand am Not-Aus bzw. an Ctrl+C:
 
