@@ -31,15 +31,19 @@ def collect(root,n,seed):
     finally: e.close()
     print(counts)
 
-def train(root,output,kind,device):
+def train(root,output,kind,device,coreset=None):
     from anomalib.data import Folder
     from anomalib.models import EfficientAd,Patchcore
     from anomalib.engine import Engine
     from anomalib.deploy import ExportType
     cfg=config('anomalib_efficientad.yaml')[kind]; transform=None
+    if coreset is not None: cfg['coreset_sampling_ratio']=coreset  # CPU: coreset selection time scales with the ratio
     # Crops already 256x256; model preprocessor uses its own normalization.
     data=Folder(name='duplo',root=Path(root),normal_dir='normal',abnormal_dir='abnormal',train_batch_size=cfg['train_batch_size'],eval_batch_size=cfg['eval_batch_size'],num_workers=0)
     model=EfficientAd() if kind=='EfficientAd' else Patchcore(coreset_sampling_ratio=cfg['coreset_sampling_ratio']); engine=Engine(default_root_dir=output,max_epochs=cfg['max_epochs'],accelerator='gpu' if device=='cuda' else 'cpu',devices=1)
-    engine.fit(model=model,datamodule=data); engine.test(model=model,datamodule=data,ckpt_path='best'); path=engine.export(model=model,export_type=ExportType.OPENVINO,export_root=output,input_size=(256,256)); print(path)
+    engine.fit(model=model,datamodule=data)
+    # Export first (anomalib 2.7 writes no 'best' checkpoint; a failed test must not lose the fitted model).
+    path=engine.export(model=model,export_type=ExportType.OPENVINO,export_root=output,input_size=(256,256)); print(path)
+    engine.test(model=model,datamodule=data);
 if __name__=='__main__':
-    p=argparse.ArgumentParser(); sub=p.add_subparsers(dest='cmd',required=True); a=sub.add_parser('collect'); a.add_argument('--root',required=True); a.add_argument('--episodes',type=int,default=200); a.add_argument('--seed',type=int,default=7000); a=sub.add_parser('train'); a.add_argument('--root',required=True); a.add_argument('--output',required=True); a.add_argument('--model',choices=['EfficientAd','Patchcore'],default='EfficientAd'); a.add_argument('--device',choices=['cpu','cuda'],default='cpu'); a=p.parse_args(); collect(a.root,a.episodes,a.seed) if a.cmd=='collect' else train(a.root,a.output,a.model,a.device)
+    p=argparse.ArgumentParser(); sub=p.add_subparsers(dest='cmd',required=True); a=sub.add_parser('collect'); a.add_argument('--root',required=True); a.add_argument('--episodes',type=int,default=200); a.add_argument('--seed',type=int,default=7000); a=sub.add_parser('train'); a.add_argument('--root',required=True); a.add_argument('--output',required=True); a.add_argument('--model',choices=['EfficientAd','Patchcore'],default='EfficientAd'); a.add_argument('--device',choices=['cpu','cuda'],default='cpu'); a.add_argument('--coreset',type=float); a=p.parse_args(); collect(a.root,a.episodes,a.seed) if a.cmd=='collect' else train(a.root,a.output,a.model,a.device,a.coreset)
