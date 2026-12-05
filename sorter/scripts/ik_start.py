@@ -256,8 +256,10 @@ def plan_start(ik, brick, sim, seed_ticks, offset=(0., 0.), shift=(0., 0.), bric
 # Hand camera: where the brick's blob centre is at the recorded grasp starts (median u, v in the 640x480 picture;
 # ik_teacher_calib.json 'hand_ref', per brick where known)
 HAND_REF_ALL = (355.1, 265.0)
-BRICK_HUES = {'red': ([(0, 7), (172, 179)], 110, 60), 'orange': ([(8, 21)], 130, 90),  # the IK teacher's masks
-              'green': ([(42, 88)], 90, 40), 'blue': ([(99, 126)], 130, 50)}
+# Colour masks for the HAND camera (hue ranges, min saturation, min value). Its white balance makes the orange 2x2
+# look salmon: hue ~2, saturation ~125 (the top camera's masks, orange 8-21 / 130, missed it at every start at 21:49).
+BRICK_HUES = {'red': ([(0, 12), (165, 179)], 70, 50), 'orange': ([(0, 25), (168, 179)], 70, 50),
+              'green': ([(35, 90)], 70, 40), 'blue': ([(90, 130)], 70, 40)}
 
 
 def hand_ref(name, calib=None):
@@ -300,8 +302,8 @@ def centre_on_brick(arm, ik, plan, colour, ref_uv, grab_hand, step=0.008, tol_px
         nonlocal ticks
         q, _ = ik.solve(xyz, jaw, ticks)
         q[5] = ticks[5]
-        arm.move(q, 0.6)
-        arm.hold_at(q)
+        arm.move(q, 0.4)
+        arm.hold_at(q, tries=2)
         ticks = q
         return hand_brick(grab_hand(), colour)
 
