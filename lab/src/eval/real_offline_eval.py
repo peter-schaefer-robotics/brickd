@@ -255,6 +255,90 @@ def evaluate_real(
     }
 
 
+def evaluate_prebaked(policy: AlignedLeRobotPolicy, dataset_root: Path, *, samples: int = 360, horizon_delta: int = 10) -> dict:
+    """Offline eval on a dataset whose images are already in policy format (v3 test set: warped + marked top,
+    cropped side, hand) and whose per-episode task is the prompt (PICK / PLACE). Reported overall and per task."""
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+    model = mj.MjModel.from_xml_path(str(ROOT / "assets/so101/menagerie/so101.xml"))
+    data = mj.MjData(model)
+    qidx = np.array([model.jnt_qposadr[model.joint(j).id] for j in JOINTS_SHORT])
+    site_id = model.site("gripperframe").id
+    ds = LeRobotDataset(repo_id="local/prebaked", root=dataset_root, video_backend="pyav")
+    ep_col = np.asarray(ds.hf_dataset["episode_index"])
+    valid = np.array([i for i in range(len(ds) - horizon_delta) if ep_col[i] == ep_col[i + horizon_delta]])
+    idxs = valid[np.linspace(0, len(valid) - 1, min(samples, len(valid)), dtype=int)]
+    by = defaultdict(lambda: {"e1": [], "ek": [], "cos": [], "tcp1": [], "tcpk": []})
+    lat = []
+    for idx in idxs:
+        item, item_k = ds[int(idx)], ds[int(idx) + horizon_delta]
+        state = item["observation.state"].numpy().astype(np.float32)
+        gt1, gtk = item["action"].numpy().astype(np.float32), item_k["action"].numpy().astype(np.float32)
+        imgs = {cam: (item[f"observation.images.{cam}"].permute(1, 2, 0).numpy() * 255.0).clip(0, 255).astype(np.uint8)
+                for cam in ("top", "side", "hand")}
+        task = item["task"]
+        t0 = time.perf_counter()
+        chunk = policy.predict_chunk(imgs, task, state)
+        lat.append((time.perf_counter() - t0) * 1000.0)
+        for key in (task, "all"):
+            b = by[key]
+            b["e1"].append(np.abs(chunk[0] - gt1)); b["ek"].append(np.abs(chunk[horizon_delta] - gtk))
+            c = _cos_sim(chunk[horizon_delta][:5] - state[:5], gtk[:5] - state[:5])
+            if c is not None:
+                b["cos"].append(c)
+            fk = lambda a: _fk_tcp(model, data, qidx, site_id, rad_from_m100(a))
+            b["tcp1"].append(float(np.linalg.norm(fk(chunk[0]) - fk(gt1)) * 1000.0))
+            b["tcpk"].append(float(np.linalg.norm(fk(chunk[horizon_delta]) - fk(gtk)) * 1000.0))
+    summ = lambda b: {"n": len(b["e1"]), "mae_m100_step1": round(float(np.mean(b["e1"])), 3),
+                      "mae_m100_stepK": round(float(np.mean(b["ek"])), 3),
+                      "per_joint_mae_stepK": {j: round(float(v), 3) for j, v in zip(JOINTS_SHORT, np.mean(b["ek"], 0))},
+                      "delta_cos_stepK": round(float(np.mean(b["cos"])), 4) if b["cos"] else None,
+                      "tcp_err_mm_step1": round(float(np.mean(b["tcp1"])), 2), "tcp_err_mm_stepK": round(float(np.mean(b["tcpk"])), 2)}
+    res = summ(by["all"])
+    res.update(samples=len(idxs), horizon_delta=horizon_delta, latency_ms_median=round(float(np.median(lat)), 1),
+               per_task={k: summ(v) for k, v in by.items() if k != "all"}, inputs="prebaked")
+    res["grasp_window"] = _grasp_window_eval(policy, ds, ep_col, model, data, qidx, site_id, horizon_delta)
+    return res
+
+
+def _grasp_window_eval(policy, ds, ep_col, model, data, qidx, site_id, horizon_delta, window: int = 30, stride: int = 3):
+    """TCP error in the last second before the gripper closes (PICK episodes) or opens (PLACE episodes): the moment
+    that decides a grasp (jaw clearance ~ +-11.6 mm). Event from the episode's own gripper state."""
+    out = defaultdict(lambda: {"tcp1": [], "tcpk": [], "grip_err": []})
+    states = np.asarray(ds.hf_dataset["observation.state"])
+    fk = lambda a: _fk_tcp(model, data, qidx, site_id, rad_from_m100(a))
+    for e in np.unique(ep_col):
+        idx = np.where(ep_col == e)[0]
+        g = np.convolve(states[idx, 5], np.ones(5) / 5, mode="same")
+        task = ds[int(idx[0])]["task"]
+        lo, hi = np.percentile(g, 5), g.max()
+        mid = lo + 0.5 * (hi - lo)
+        if "pick up" in task:      # last open -> closed crossing
+            cr = np.where((g[:-1] >= mid) & (g[1:] < mid))[0]
+        else:                      # first opening above the held plateau
+            plateau = float(np.median(g[:15]))
+            cr = np.where((g[:-1] < plateau + 0.5 * (hi - plateau)) & (g[1:] >= plateau + 0.5 * (hi - plateau)))[0] if hi - plateau > 3 else []
+        if len(cr) == 0:
+            continue
+        ev = int(cr[-1] if "pick up" in task else cr[0])
+        for t in range(max(0, ev - window), ev, stride):
+            if t + horizon_delta >= len(idx):
+                break
+            item, item_k = ds[int(idx[t])], ds[int(idx[t + horizon_delta])]
+            imgs = {cam: (item[f"observation.images.{cam}"].permute(1, 2, 0).numpy() * 255.0).clip(0, 255).astype(np.uint8)
+                    for cam in ("top", "side", "hand")}
+            chunk = policy.predict_chunk(imgs, task, item["observation.state"].numpy().astype(np.float32))
+            gt1, gtk = item["action"].numpy(), item_k["action"].numpy()
+            o = out["pick" if "pick up" in task else "place"]
+            o["tcp1"].append(float(np.linalg.norm(fk(chunk[0]) - fk(gt1)) * 1000))
+            o["tcpk"].append(float(np.linalg.norm(fk(chunk[horizon_delta]) - fk(gtk)) * 1000))
+            o["grip_err"].append(float(abs(chunk[horizon_delta][5] - gtk[5])))
+    return {k: {"n": len(v["tcp1"]), "tcp_err_mm_step1": round(float(np.mean(v["tcp1"])), 2),
+                "tcp_err_mm_stepK": round(float(np.mean(v["tcpk"])), 2),
+                "within_11p6mm_stepK": round(float(np.mean(np.array(v["tcpk"]) <= 11.6)), 3),
+                "gripper_abs_err_stepK": round(float(np.mean(v["grip_err"])), 2)} for k, v in out.items() if v["tcp1"]}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--checkpoint", required=True)
@@ -264,14 +348,18 @@ def main():
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--episodes", default="", help="comma list of real episode ids (e.g. the held-out split)")
+    ap.add_argument("--prebaked", action="store_true", help="dataset images already in policy format, task per episode (v3 test set)")
     ap.add_argument("--legacy-inputs", action="store_true", help="old nominal top warp + threshold markers (pre 2026-12-05 13:40)")
     args = ap.parse_args()
 
     t0 = time.time()
     policy = AlignedLeRobotPolicy(args.checkpoint, args.device)
     eps = [int(x) for x in args.episodes.split(",") if x.strip()] or None
-    res = evaluate_real(policy, args.dataset_root, samples=args.samples, horizon_delta=args.horizon_delta,
-                        episodes=eps, legacy_inputs=args.legacy_inputs)
+    if args.prebaked:
+        res = evaluate_prebaked(policy, args.dataset_root, samples=args.samples, horizon_delta=args.horizon_delta)
+    else:
+        res = evaluate_real(policy, args.dataset_root, samples=args.samples, horizon_delta=args.horizon_delta,
+                            episodes=eps, legacy_inputs=args.legacy_inputs)
     res["checkpoint"] = str(args.checkpoint)
     res["episodes"] = eps
     res["inputs"] = "legacy" if args.legacy_inputs else "calibrated"
