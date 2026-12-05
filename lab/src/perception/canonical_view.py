@@ -1,4 +1,5 @@
 """Shared RGB-D orthographic raster and target conditioning, in robot-base metres."""
+import os
 from dataclasses import dataclass
 import cv2
 import numpy as np
@@ -33,7 +34,18 @@ def target_yaw(node) -> float:
 # or a good/reject label.
 TARGET_BIN_COLOR=(35,120,255)
 BIN_COLORS={'bin_good':TARGET_BIN_COLOR,'bin_reject':TARGET_BIN_COLOR,'bin_structural':TARGET_BIN_COLOR}
-MARKER_JITTER_M=.004  # per-frame overlay jitter (was 8 mm; halved to keep grasp-scale precision)
+MARKER_JITTER_M=.002  # per-episode overlay + state-coordinate offset (±2 mm; was 4, before that 8)
+
+def hide_disk(image, center, radius, keep=None):
+    """Fill a disk with the median colour of the ring just outside it (removes a brick from the top view).
+    `keep` (bool mask) protects pixels inside the disk, e.g. the arm above table height."""
+    h, w = image.shape[:2]; yy, xx = np.mgrid[:h, :w]; d = np.hypot(xx - center[0], yy - center[1])
+    ring = (d > radius) & (d <= radius + 6) & (True if keep is None else ~keep)
+    if not ring.any(): return image
+    paint = d <= radius
+    if keep is not None: paint &= ~keep
+    out = image.copy(); out[paint] = np.median(image[ring], axis=0).astype(image.dtype); return out
+
 
 @dataclass(frozen=True)
 class CanonicalView:
@@ -43,7 +55,7 @@ class CanonicalView:
     pixels: int=256
     def pixel(self,xy):
         xy=np.asarray(xy); return (xy-np.asarray(self.center))*[self.pixels/self.span,-self.pixels/self.span]+(self.pixels-1)/2
-    def render(self,rgb,depth,K,T):
+    def render(self,rgb,depth,K,T,return_heights=False):
         """2x2 splatting with highest world-Z wins; fill only small empty holes."""
         rgb=np.asarray(rgb); depth=np.asarray(depth); K=np.asarray(K); T=np.asarray(T)
         if rgb.shape!=(*depth.shape,3) or rgb.dtype!=np.uint8 or K.shape!=(3,3) or T.shape!=(4,4): raise ValueError('invalid aligned RGB-D/calibration')
@@ -68,7 +80,7 @@ class CanonicalView:
             count=cv2.boxFilter(valid.astype(np.float32),-1,(3,3),normalize=False)
             summed=cv2.boxFilter(image.astype(np.float32),-1,(3,3),normalize=False)
             image[holes]=np.rint(summed[holes]/np.maximum(count[holes,None],1)).clip(0,255).astype(np.uint8)
-        return image
+        return (image,heights.reshape(n,n)) if return_heights else image
     def annotate(self,image,target=None,bin_node=None,bin_id=None):
         out=image.copy(); n=self.pixels
         def point(node): return tuple(np.rint(self.pixel(node['pos_3d'][:2])).astype(int))
@@ -80,8 +92,13 @@ class CanonicalView:
 
 class PolicyConditioning:
     """Freeze selected pose per skill (even during occlusion); reveal bin after inspection."""
-    def __init__(self,view=None, rng=None, modality_augmentation=False, wrist_color_mode="rgb"): self.wrist_color_mode=wrist_color_mode; self.modality_augmentation=modality_augmentation; self.rng=rng; self.view=view or CanonicalView(); self.target=None; self.bin_node=None; self.target_bin_id=None; self.target_brick_id=None; self._marker_state={}; self._coord_offset=None
+    def __init__(self,view=None, rng=None, modality_augmentation=False, wrist_color_mode="rgb"): self.wrist_color_mode=wrist_color_mode; self.modality_augmentation=modality_augmentation; self.rng=rng; self.view=view or CanonicalView(); self.target=None; self.bin_node=None; self.target_bin_id=None; self.target_brick_id=None; self._marker_state={}; self._coord_offset=None; self._wrist_params=None
     def select(self,graph,target_brick_id=None,target_bin_id=None):
+        if target_brick_id is not None and target_brick_id in graph.get('nodes',{}):
+            # Nearest other brick: caps the large coordinate error so the marker stays closer to the target.
+            me=np.asarray(graph['nodes'][target_brick_id]['pos_3d'])[:2]
+            others=[np.linalg.norm(np.asarray(n['pos_3d'])[:2]-me) for k,n in graph['nodes'].items() if k!=target_brick_id]
+            self._nearest_other=min(others,default=np.inf)
         self.target_brick_id=target_brick_id; self.target=None if target_brick_id is None else {**graph['nodes'][target_brick_id],'pos_3d':np.asarray(graph['nodes'][target_brick_id]['pos_3d']).copy()}; self.set_bin(graph,target_bin_id)
     def clear_target(self):
         """Drop the brick marker + coords (PLACE phase: the brick is in hand, no stale crosshair)."""
@@ -102,27 +119,64 @@ class PolicyConditioning:
         a fixed per-episode offset (calibration error, +-MARKER_JITTER_M) + slow drift (<=1 mm) +
         occasional dropout bursts of 3-10 frames (occlusion / missed detections)."""
         if node is None or self.rng is None: return node
-        st=self._marker_state.get(key)
-        if st is None:
-            st=self._marker_state[key]={'offset':self.rng.uniform(-MARKER_JITTER_M,MARKER_JITTER_M,2),'drift':np.zeros(2),'drop':0}
+        st=self._marker(key)
         st['drift']=np.clip(.9*st['drift']+self.rng.normal(0,.0003,2),-.001,.001)
         if st['drop']>0: st['drop']-=1; return None
         if self.rng.random()<.02: st['drop']=int(self.rng.integers(2,10)); return None
         p=np.array(node['pos_3d'],copy=True); p[:2]+=st['offset']+st['drift']; return {**node,'pos_3d':p}
+    def _marker(self,key):
+        st=self._marker_state.get(key)
+        if st is None:
+            if '_jitter' not in self._marker_state:
+                # v2: a fraction of episodes gets a large target/bin coordinate error (SO101_MARKER_BIG_FRAC,
+                # SO101_MARKER_BIG_M) while the teacher still grasps the real brick -> the policy must land from the
+                # wrist view (the correction a sagging/miscalibrated real servo needs). Default: +-MARKER_JITTER_M always.
+                frac=float(os.environ.get('SO101_MARKER_BIG_FRAC',0)); big=float(os.environ.get('SO101_MARKER_BIG_M',.010))
+                self._marker_state['_jitter']=big if frac>0 and self.rng.random()<frac else MARKER_JITTER_M
+            j=self._marker_state['_jitter']
+            if j>MARKER_JITTER_M:
+                # (the policy ignores the wrist camera): a large error is a random DIRECTION with a
+                # magnitude in [SO101_MARKER_BIG_MIN_M, SO101_MARKER_BIG_M], beyond what the open jaws tolerate, so
+                # following the coordinates blindly misses. For the target it is capped at 45% of the distance to the
+                # nearest other brick, so the marker never points closer to a distractor than to the target.
+                lo=float(os.environ.get('SO101_MARKER_BIG_MIN_M',0.)); hi=j
+                if key=='target': hi=min(hi,.45*getattr(self,'_nearest_other',np.inf)); lo=min(lo,hi)
+                angle=self.rng.uniform(0,2*np.pi); mag=self.rng.uniform(lo,hi)
+                offset=mag*np.array([np.cos(angle),np.sin(angle)])
+            else:
+                offset=self.rng.uniform(-j,j,2)
+            st=self._marker_state[key]={'offset':offset,'drift':np.zeros(2),'drop':0}
+        return st
     def prepare(self,obs):
         out={k:v for k,v in obs.items() if k.startswith('observation.')}; target=np.zeros(7,np.float32)
         if self.target is not None:
             target[:4]=[*self.target['pos_3d'],target_yaw(self.target)]
         if self.bin_node is not None: target[4:]=self.bin_node['pos_3d']
         if self.modality_augmentation and self.rng is not None:
-            from src.data.augmentation import wrist_augment
+            from src.data.augmentation import episode_wrist_params,apply_wrist_params
             if self._coord_offset is None:
-                # One per-episode estimate error (was re-drawn every frame with p=.15): consistent with the overlay.
-                self._coord_offset=np.r_[self.rng.uniform(-.003,.003,3),self.rng.uniform(-.03,.03),self.rng.uniform(-.003,.003,3)].astype(np.float32)
-            target=target+np.where(target!=0,self._coord_offset,0).astype(np.float32)
-            if 'observation.images.wrist' in out:out['observation.images.wrist']=wrist_augment(out['observation.images.wrist'],self.rng,1. if self.wrist_color_mode=='grayscale' else .3)
+                # One per-episode estimate error, SHARED with the overlay's per-episode offset in xy (one detector
+                # error drives both the crosshair/circle and the state coords; independent draws disagreed by up to
+                # ~10 mm), plus a <=1 mm residual; z/yaw get their own small error.
+                tb,bb=self._marker('target')['offset'],self._marker('bin')['offset']; res=lambda n:self.rng.uniform(-.001,.001,n)
+                self._coord_offset=np.r_[tb+res(2),self.rng.uniform(-.002,.002),self.rng.uniform(-.03,.03),bb+res(2),self.rng.uniform(-.002,.002)].astype(np.float32)
+            # Mask by presence, not by value (a yaw of exactly 0 is valid for stacks/clusters).
+            mask=np.r_[np.full(4,self.target is not None),np.full(3,self.bin_node is not None)]
+            target=target+np.where(mask,self._coord_offset,0).astype(np.float32)
+            if 'observation.images.wrist' in out:
+                if self._wrist_params is None: self._wrist_params=episode_wrist_params(self.rng,1. if self.wrist_color_mode=='grayscale' else .15)
+                out['observation.images.wrist']=apply_wrist_params(out['observation.images.wrist'],self._wrist_params)
         out['observation.state']=np.concatenate([np.asarray(obs['observation.state'],np.float32),target])
         if 'observation.images.top' in out:
-            image=self.view.render(out['observation.images.top'],obs['top_depth'],obs['top_K'],obs['top_T']);
+            hide=self.target is not None and self.rng is not None and self._marker_state.get('_jitter',0)>MARKER_JITTER_M and os.environ.get('SO101_HIDE_TARGET_TOP','0')=='1'
+            image=self.view.render(out['observation.images.top'],obs['top_depth'],obs['top_K'],obs['top_T'],return_heights=hide)
+            if hide:
+                # Large-error episodes also hide the true brick in the top view: the disk is centred on the (wrong)
+                # MARKER, not the brick, with radius |error| + 40 mm, so it covers the brick without revealing where it
+                # is; only pixels at table/brick height are painted (the arm stays visible). Only the wrist camera
+                # then shows the true position.
+                image,heights=image
+                off=np.linalg.norm(self._marker('target')['offset']); centre=np.asarray(self.target['pos_3d'])[:2]+self._marker('target')['offset']
+                image=hide_disk(image,self.view.pixel(centre),(off+.040)*self.view.pixels/self.view.span,keep=heights>.08)   # 80 mm: only the arm; noisy brick depth reached >45 mm
             out['observation.images.top']=self.view.annotate(image,self._noisy_marker('target',self.target),self._noisy_marker('bin',self.bin_node),self.target_bin_id)
         return out

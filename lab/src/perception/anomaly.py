@@ -61,3 +61,33 @@ class AnomalyFusion:
             elif median<=self.clean: status='CLEAN_TOP' if view=='top' else self.coverage.decision(key)[0]
         if node['anomaly_status']!='REJECT': node['anomaly_status']=status; node['anomaly_reason']=f'{view} median score {median:.3f} ({len(h)} frames)'
         node['views_seen']=sorted(set(node.get('views_seen',[]))|{view}); return median,heat
+
+class OracleFusion:
+    """Sim-only ground-truth defect labels with the AnomalyFusion interface, for VLA evaluation.
+
+    The sim's MarkerBaseline reads dark pixels as defect marks and, under the oblique top camera's
+    shadows, rejects nearly every brick, which would make the evaluation measure the heuristic, not the
+    VLA. Top view: a top-face defect -> REJECT (bin known from afar -> COMBINED); a clean brick or a side
+    defect -> CLEAN_TOP (-> scripted inspection). Inspect views: REJECT if defective, else CLEAN_INSPECT
+    once both sides were seen. Never use this for hardware."""
+    runner=None
+    def __init__(self,env):
+        self.e=env; outer=self
+        class Coverage:
+            def decision(self,key,required=None):
+                faces=outer.faces.get(key,set()); brick=outer.bricks.get(key)
+                if brick is not None and brick.defective and faces: return 'REJECT',None
+                missing=[f for f in ('side_a','side_b') if f not in faces]
+                return ('UNKNOWN',missing[0]) if missing else ('CLEAN_INSPECT',None)
+        self.coverage=Coverage(); self.faces={}; self.bricks={}
+    def brick(self,node):
+        e=self.e; return min(e.rnd.bricks,key=lambda b:np.linalg.norm(e.brick_position(b.name)-node['pos_3d']))
+    def update(self,key,node,rgb,mask,view='top'):
+        b=self.bricks[key]=self.brick(node)
+        if view=='top':
+            status='REJECT' if b.defective and not b.side else 'CLEAN_TOP'
+        else:
+            self.faces.setdefault(key,set()).add({'inspect_1':'side_a','inspect_-1':'side_b'}.get(view,view))
+            status=self.coverage.decision(key)[0]
+        if node.get('anomaly_status')!='REJECT': node['anomaly_status']=status; node['anomaly_reason']=f'oracle {view}'
+        node['views_seen']=sorted(set(node.get('views_seen',[]))|{view}); return (1. if status=='REJECT' else 0.),np.zeros(mask.shape[:2],np.float32)
