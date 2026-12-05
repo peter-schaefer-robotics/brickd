@@ -232,6 +232,9 @@ def cameras():
     found = []
     for dev, nodes in groups.items():
         best = None
+        if 'RealSense' in nodes[0][1]:  # only the RGB interface: the depth one also streams colour, but lights the IR projector
+            nodes = [(n, name) for n, name in nodes if open(f'/sys/class/video4linux/{os.path.basename(n)}/device/interface')
+                     .read().strip().endswith('RGB') and open(f'/sys/class/video4linux/{os.path.basename(n)}/index').read().strip() == '0']
         for node, name in nodes:
             cap = cv2.VideoCapture(node, cv2.CAP_V4L2)
             for _ in range(8 if cap.isOpened() else 0):
