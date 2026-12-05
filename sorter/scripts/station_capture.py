@@ -387,9 +387,10 @@ def inside(poly, xy):
 def detect(top_rgb, view, hull, a, done, misses):
     """Bricks on the table with why they are left alone (None = usable), and the plates."""
     found, _, _ = iks.find_bricks(top_rgb, view, iks.BRICK_HEIGHT)
-    for b in found:  # find_bricks calls everything over 47.7 mm long a 2x4, but the oblique view makes a 2x2 read 43-51 mm:
-        L_, W_ = b['size_mm']  # the aspect ratio separates them (2x4 seen 1.8-2.5, 2x2 1.0-1.55)
-        b['shape'] = '1x2' if W_ < 0.75 * iks.DUPLO_MM else ('2x4' if L_ / max(W_, 1) >= 1.65 else '2x2')
+    for b in found:  # find_bricks calls everything over 47.7 mm long a 2x4, but the oblique view makes a 2x2 read 43-51
+        L_, W_ = b['size_mm']  # mm (aspect 1.0-1.55) and a 2x4 59-75 mm (aspect 1.55-2.5): length and aspect together
+        long_ = (L_ >= 55 and L_ / max(W_, 1) >= 1.3) or L_ / max(W_, 1) >= 1.7
+        b['shape'] = '1x2' if W_ < 0.75 * iks.DUPLO_MM else ('2x4' if long_ else '2x2')
     plates = plates_in(top_rgb, view)
     for b in found:  # half the long side, m: nominal Duplo sizes (the oblique view adds the side faces: a 2x2 reads
         b['r'] = HALF_LONG.get(b['shape'], max(b['size_mm']) / 2000.0)  # 43-47 mm instead of 32)
