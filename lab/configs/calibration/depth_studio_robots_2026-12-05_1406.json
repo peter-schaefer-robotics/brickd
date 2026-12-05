@@ -1,0 +1,179 @@
+[
+ {
+  "id": "d7c3976c-8931-4106-9f67-c021aba64df7",
+  "name": "SO101 Leader",
+  "type": "SO101_Leader",
+  "updated_at": "2026-12-05 00:42:17",
+  "payload": {
+   "connection_string": "/dev/ttyACM0",
+   "serial_number": "5C94082140",
+   "unit": "normalized",
+   "calibration": {}
+  }
+ },
+ {
+  "id": "a5075e63-f712-4d8a-94b4-b94214e7bb24",
+  "name": "SO101 Follower",
+  "type": "SO101_Follower",
+  "updated_at": "2026-12-05 00:48:38",
+  "payload": {
+   "connection_string": "/dev/ttyACM1",
+   "serial_number": "5C94084974",
+   "unit": "normalized",
+   "calibration": {
+    "shoulder_pan": {
+     "id": 1,
+     "drive_mode": 0,
+     "homing_offset": -1776,
+     "range_min": 738,
+     "range_max": 3467
+    },
+    "shoulder_lift": {
+     "id": 2,
+     "drive_mode": 0,
+     "homing_offset": 1878,
+     "range_min": 818,
+     "range_max": 3209
+    },
+    "elbow_flex": {
+     "id": 3,
+     "drive_mode": 0,
+     "homing_offset": 1727,
+     "range_min": 872,
+     "range_max": 3057
+    },
+    "wrist_flex": {
+     "id": 4,
+     "drive_mode": 0,
+     "homing_offset": -2001,
+     "range_min": 919,
+     "range_max": 3237
+    },
+    "wrist_roll": {
+     "id": 5,
+     "drive_mode": 0,
+     "homing_offset": 183,
+     "range_min": 7,
+     "range_max": 4065
+    },
+    "gripper": {
+     "id": 6,
+     "drive_mode": 0,
+     "homing_offset": 1631,
+     "range_min": 2027,
+     "range_max": 3522
+    }
+   }
+  }
+ },
+ {
+  "id": "7b27bec7-d70e-4e51-908f-d6b404963d42",
+  "name": "SO101 Leader 2",
+  "type": "SO101_Leader",
+  "updated_at": "2026-12-05 13:01:22",
+  "payload": {
+   "connection_string": "/dev/ttyACM0",
+   "serial_number": "5C94082140",
+   "unit": "normalized",
+   "calibration": {
+    "shoulder_pan": {
+     "id": 1,
+     "drive_mode": 0,
+     "homing_offset": -1940,
+     "range_min": 777,
+     "range_max": 3493
+    },
+    "shoulder_lift": {
+     "id": 2,
+     "drive_mode": 0,
+     "homing_offset": -1317,
+     "range_min": 980,
+     "range_max": 3340
+    },
+    "elbow_flex": {
+     "id": 3,
+     "drive_mode": 0,
+     "homing_offset": 1338,
+     "range_min": 739,
+     "range_max": 2926
+    },
+    "wrist_flex": {
+     "id": 4,
+     "drive_mode": 0,
+     "homing_offset": 1934,
+     "range_min": 880,
+     "range_max": 3214
+    },
+    "wrist_roll": {
+     "id": 5,
+     "drive_mode": 0,
+     "homing_offset": 1266,
+     "range_min": 39,
+     "range_max": 4090
+    },
+    "gripper": {
+     "id": 6,
+     "drive_mode": 0,
+     "homing_offset": -1880,
+     "range_min": 1419,
+     "range_max": 2625
+    }
+   }
+  }
+ },
+ {
+  "id": "df58a1f9-15e1-449b-822d-d911cf4fca3e",
+  "name": "SO101 Follower 2",
+  "type": "SO101_Follower",
+  "updated_at": "2026-12-05 13:04:59",
+  "payload": {
+   "connection_string": "/dev/ttyACM1",
+   "serial_number": "5C94084974",
+   "unit": "normalized",
+   "calibration": {
+    "shoulder_pan": {
+     "id": 1,
+     "drive_mode": 0,
+     "homing_offset": -1788,
+     "range_min": 752,
+     "range_max": 3489
+    },
+    "shoulder_lift": {
+     "id": 2,
+     "drive_mode": 0,
+     "homing_offset": 1845,
+     "range_min": 848,
+     "range_max": 3245
+    },
+    "elbow_flex": {
+     "id": 3,
+     "drive_mode": 0,
+     "homing_offset": 1726,
+     "range_min": 867,
+     "range_max": 3075
+    },
+    "wrist_flex": {
+     "id": 4,
+     "drive_mode": 0,
+     "homing_offset": -1915,
+     "range_min": 825,
+     "range_max": 3182
+    },
+    "wrist_roll": {
+     "id": 5,
+     "drive_mode": 0,
+     "homing_offset": 1217,
+     "range_min": 122,
+     "range_max": 3957
+    },
+    "gripper": {
+     "id": 6,
+     "drive_mode": 0,
+     "homing_offset": -1914,
+     "range_min": 1467,
+     "range_max": 3002
+    }
+   }
+  }
+ }
+]

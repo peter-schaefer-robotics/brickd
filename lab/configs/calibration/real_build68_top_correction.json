@@ -1,0 +1,525 @@
+{
+ "note": "real Build-env recordings (2026-12-05 02:00-04:00 CET): top camera ~6 cm off vs 09:46 homography. top_topdown = warpAffine(calibrated_top_warp(raw), affine_2x3). Markers in corrected top-down px.",
+ "affine_2x3": [
+  [
+   0.9003907966944344,
+   0.015765813781062274,
+   -27.55058127852287
+  ],
+  [
+   0.06519747104099653,
+   0.9704155954093272,
+   16.725079263767984
+  ]
+ ],
+ "fit_episodes": [
+  "34",
+  "35",
+  "37",
+  "38",
+  "39",
+  "40",
+  "41",
+  "43",
+  "44",
+  "45",
+  "47",
+  "48",
+  "49",
+  "50",
+  "51",
+  "52",
+  "53",
+  "54",
+  "55",
+  "56",
+  "57",
+  "58",
+  "60",
+  "61",
+  "62",
+  "63",
+  "64",
+  "65",
+  "66",
+  "67"
+ ],
+ "markers": {
+  "34": {
+   "src": [
+    324,
+    207
+   ],
+   "dst": [
+    212,
+    76
+   ],
+   "src_from": "image",
+   "dst_from": "fk",
+   "grasp": 111,
+   "release": 172
+  },
+  "35": {
+   "src": [
+    247,
+    226
+   ],
+   "dst": [
+    212,
+    89
+   ],
+   "src_from": "image",
+   "dst_from": "image",
+   "grasp": 142,
+   "release": 170
+  },
+  "36": {
+   "src": [
+    220,
+    347
+   ],
+   "dst": [
+    69,
+    330
+   ],
+   "src_from": "fk",
+   "dst_from": "image",
+   "grasp": 127,
+   "release": 180
+  },
+  "37": {
+   "src": [
+    204,
+    322
+   ],
+   "dst": [
+    73,
+    352
+   ],
+   "src_from": "image",
+   "dst_from": "image",
+   "grasp": 98,
+   "release": 146
+  },
+  "38": {
+   "src": [
+    256,
+    440
+   ],
+   "dst": [
+    345,
+    485
+   ],
+   "src_from": "image",
+   "dst_from": "image",
+   "grasp": 90,
+   "release": 130
+  },
+  "39": {
+   "src": [
+    310,
+    398
+   ],
+   "dst": [
+    228,
+    108
+   ],
+   "src_from": "image",
+   "dst_from": "image",
+   "grasp": 97,
+   "release": 157
+  },
+  "40": {
+   "src": [
+    292,
+    268
+   ],
+   "dst": [
+    336,
+    536
+   ],
+   "src_from": "image",
+   "dst_from": "fk",
+   "grasp": 89,
+   "release": 163
+  },
+  "41": {
+   "src": [
+    228,
+    263
+   ],
+   "dst": [
+    198,
+    61
+   ],
+   "src_from": "image",
+   "dst_from": "image",
+   "grasp": 97,
+   "release": 137
+  },
+  "42": {
+   "src": [
+    305,
+    271
+   ],
+   "dst": [
+    323,
+    551
+   ],
+   "src_from": "fk",
+   "dst_from": "fk",
+   "grasp": 86,
+   "release": 136
+  },
+  "43": {
+   "src": [
+    294,
+    427
+   ],
+   "dst": [
+    328,
+    423
+   ],
+   "src_from": "image",
+   "dst_from": "fk",
+   "grasp": 101,
+   "release": 250
+  },
+  "44": {
+   "src": [
+    263,
+    384
+   ],
+   "dst": [
+    346,
+    544
+   ],
+   "src_from": "image",
+   "dst_from": "fk",
+   "grasp": 111,
+   "release": 150
+  },
+  "45": {
+   "src": [
+    241,
+    300
+   ],
+   "dst": [
+    216,
+    62
+   ],
+   "src_from": "image",
+   "dst_from": "image",
+   "grasp": 120,
+   "release": 150
+  },
+  "46": {
+   "src": [
+    284,
+    272
+   ],
+   "dst": [
+    317,
+    539
+   ],
+   "src_from": "fk",
+   "dst_from": "fk",
+   "grasp": 88,
+   "release": 139
+  },
+  "47": {
+   "src": [
+    210,
+    371
+   ],
+   "dst": [
+    68,
+    319
+   ],
+   "src_from": "image",
+   "dst_from": "image",
+   "grasp": 96,
+   "release": 130
+  },
+  "48": {
+   "src": [
+    233,
+    300
+   ],
+   "dst": [
+    66,
+    322
+   ],
+   "src_from": "image",
+   "dst_from": "image",
+   "grasp": 112,
+   "release": 156
+  },
+  "49": {
+   "src": [
+    309,
+    291
+   ],
+   "dst": [
+    258,
+    73
+   ],
+   "src_from": "image",
+   "dst_from": "image",
+   "grasp": 104,
+   "release": 151
+  },
+  "50": {
+   "src": [
+    296,
+    437
+   ],
+   "dst": [
+    341,
+    536
+   ],
+   "src_from": "image",
+   "dst_from": "fk",
+   "grasp": 97,
+   "release": 137
+  },
+  "51": {
+   "src": [
+    272,
+    298
+   ],
+   "dst": [
+    70,
+    312
+   ],
+   "src_from": "image",
+   "dst_from": "fk",
+   "grasp": 95,
+   "release": 151
+  },
+  "52": {
+   "src": [
+    197,
+    251
+   ],
+   "dst": [
+    262,
+    64
+   ],
+   "src_from": "image",
+   "dst_from": "image",
+   "grasp": 72,
+   "release": 101
+  },
+  "53": {
+   "src": [
+    279,
+    260
+   ],
+   "dst": [
+    334,
+    504
+   ],
+   "src_from": "image",
+   "dst_from": "fk",
+   "grasp": 93,
+   "release": 172
+  },
+  "54": {
+   "src": [
+    297,
+    441
+   ],
+   "dst": [
+    316,
+    520
+   ],
+   "src_from": "image",
+   "dst_from": "fk",
+   "grasp": 114,
+   "release": 140
+  },
+  "55": {
+   "src": [
+    223,
+    424
+   ],
+   "dst": [
+    360,
+    530
+   ],
+   "src_from": "image",
+   "dst_from": "fk",
+   "grasp": 96,
+   "release": 136
+  },
+  "56": {
+   "src": [
+    179,
+    446
+   ],
+   "dst": [
+    316,
+    550
+   ],
+   "src_from": "image",
+   "dst_from": "fk",
+   "grasp": 114,
+   "release": 146
+  },
+  "57": {
+   "src": [
+    173,
+    320
+   ],
+   "dst": [
+    375,
+    506
+   ],
+   "src_from": "image",
+   "dst_from": "fk",
+   "grasp": 88,
+   "release": 127
+  },
+  "58": {
+   "src": [
+    271,
+    243
+   ],
+   "dst": [
+    248,
+    112
+   ],
+   "src_from": "image",
+   "dst_from": "image",
+   "grasp": 126,
+   "release": 170
+  },
+  "59": {
+   "src": [
+    279,
+    301
+   ],
+   "dst": [
+    206,
+    61
+   ],
+   "src_from": "fk",
+   "dst_from": "image",
+   "grasp": 174,
+   "release": 212
+  },
+  "60": {
+   "src": [
+    239,
+    391
+   ],
+   "dst": [
+    265,
+    66
+   ],
+   "src_from": "image",
+   "dst_from": "image",
+   "grasp": 76,
+   "release": 110
+  },
+  "61": {
+   "src": [
+    294,
+    375
+   ],
+   "dst": [
+    265,
+    111
+   ],
+   "src_from": "image",
+   "dst_from": "image",
+   "grasp": 62,
+   "release": 103
+  },
+  "62": {
+   "src": [
+    173,
+    354
+   ],
+   "dst": [
+    267,
+    77
+   ],
+   "src_from": "image",
+   "dst_from": "image",
+   "grasp": 177,
+   "release": 210
+  },
+  "63": {
+   "src": [
+    260,
+    276
+   ],
+   "dst": [
+    65,
+    325
+   ],
+   "src_from": "image",
+   "dst_from": "image",
+   "grasp": 72,
+   "release": 105
+  },
+  "64": {
+   "src": [
+    262,
+    355
+   ],
+   "dst": [
+    61,
+    359
+   ],
+   "src_from": "image",
+   "dst_from": "fk",
+   "grasp": 80,
+   "release": 119
+  },
+  "65": {
+   "src": [
+    216,
+    339
+   ],
+   "dst": [
+    71,
+    352
+   ],
+   "src_from": "image",
+   "dst_from": "fk",
+   "grasp": 79,
+   "release": 111
+  },
+  "66": {
+   "src": [
+    196,
+    276
+   ],
+   "dst": [
+    75,
+    298
+   ],
+   "src_from": "image",
+   "dst_from": "image",
+   "grasp": 59,
+   "release": 78
+  },
+  "67": {
+   "src": [
+    199,
+    322
+   ],
+   "dst": [
+    68,
+    292
+   ],
+   "src_from": "image",
+   "dst_from": "image",
+   "grasp": 65,
+   "release": 89
+  }
+ }
+}
