@@ -70,7 +70,8 @@ def export(policy: str, prompt: str, runs: int = 10):
             batch[OBS_LANGUAGE_TOKENS], batch[OBS_LANGUAGE_ATTENTION_MASK] = v[n + 1], v[n + 2]
             images, masks = self.p.prepare_images(batch)
             state = self.p.prepare_state(batch)
-            return self.p.model.sample_actions(images, masks, v[n + 1], v[n + 2], state, noise=v[n + 3])
+            actions = self.p.model.sample_actions(images, masks, v[n + 1], v[n + 2], state, noise=v[n + 3])
+            return actions[:, :, :int(cfg.output_features['action'].shape[0])]  # the arm's joints, not the padding
 
     wrapper = Sampler().eval()
     examples = [sample() for _ in range(3)]
@@ -108,6 +109,7 @@ def export(policy: str, prompt: str, runs: int = 10):
               'openvino_cpu_f32_ms_per_chunk': {'median': round(float(np.median(ms)), 1), 'p90': round(float(np.percentile(ms, 90)), 1)},
               'pytorch_cpu_ms_per_chunk': round(torch_ms, 1)}
     (out / 'export.json').write_text(json.dumps(report, indent=1))
+    (out / 'model.json').write_text(json.dumps(report, indent=1))  # the spec the lab's PolicyRunner reads next to an IR
     volume.commit()
     return report
 

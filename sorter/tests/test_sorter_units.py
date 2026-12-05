@@ -139,3 +139,21 @@ def test_classifier_clears_up_to_sure_when_set():
         assert anomaly.vote(views, NAMES)[0] == 'good'
     finally:
         anomaly.CLS_CLEARS = saved
+
+
+def test_profiled_grasp_goes_low_and_towards_the_tall_end():
+    from src.sorter import pipeline
+    # a curved 2x2 seen from above: its top falls from 28.8 mm (the tall end, -x) to 6 mm at +x; footprint 32 mm
+    xs, ys = np.meshgrid(np.linspace(-.015, .015, 16), np.linspace(-.015, .015, 16))
+    z = np.where(xs < 0, .0288, .0288 - xs / .0159 * (.0288 - .006))
+    node = {'pos_3d': np.array([.2, 0., .0144]), 'size_3d': np.array([.0318, .0318, .0288]), 'top_z': .0288, 'yaw': 0.,
+            'points': np.c_[xs.ravel() + .2, ys.ravel(), z.ravel()]}
+    saved = pipeline.PROFILED_GRASP
+    try:
+        pipeline.PROFILED_GRASP = 'centre'
+        assert np.isclose(pipeline.grasp_height(node), .0288 - pipeline.GRASP_BELOW_TOP)
+        pipeline.PROFILED_GRASP = 'low_tall'
+        assert np.isclose(pipeline.grasp_height(node), .007)          # 7 mm above the table
+        assert pipeline.tall_side(node) == -1                          # the tall end lies towards -x
+    finally:
+        pipeline.PROFILED_GRASP = saved

@@ -159,7 +159,9 @@ def load_skills(variant, root, device='auto', policy='grasp_release_smolvla'):
     if device == 'auto':  # SmolVLA takes ~9 s per chunk on a laptop CPU, ~1 s on its GPU
         import torch
         device = 'cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu'
-    grasp = Skill(Path(root) / policy, PROMPTS['grasp'], device)
+    ir = Path(root) / policy / 'openvino' / 'model.xml'
+    use_ir = device == 'cpu' and ir.exists() and ir.with_suffix('.json').exists()  # OpenVINO: 1.2 s a chunk, not 7
+    grasp = Skill(Path(root) / policy, PROMPTS['grasp'], device, ir=ir if use_ir else None)
     release = Skill.__new__(Skill)
     release.__dict__.update(grasp.__dict__, prompt=PROMPTS['release'])
     return {'grasp': grasp, 'release': release}
@@ -253,6 +255,10 @@ def summarize(results, ms, out):
                                         for f in FACES},
                'good_rejected': sum(b['expected'] == 'bin_good' and b['ended'] in ('bin_reject', 'bin_structural') for b in bricks),
                'defects_into_green': sum(b['ended'] == 'bin_good' for b in defective),
+               'learned_skills': {k: {'ok': sum(e[0] == k and e[1] == 'ok' for r in results for e in r['events']),
+                                      'failed': sum(e[0] == k and e[1] != 'ok' for r in results for e in r['events'])}
+                                  for k in ('vla grasp', 'vla release')},
+               'fallbacks': sum(e[0] == 'fallback' for r in results for e in r['events']),
                **decision_stats(results),
                'wrong_box_flagged': sum(b['ended'] not in (b['expected'], 'table') and b.get('flagged', False) for b in bricks),
                'flags': sum(len(r.get('flags', [])) for r in results),

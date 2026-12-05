@@ -207,10 +207,14 @@ def fetch_main(out: str = 'runs/sorter'):
 
 
 @app.function(image=image, cpu=4.0, memory=8192, volumes={'/vol': volume}, timeout=3600, max_containers=40, retries=1)
-def grasp_trial(kind: str, pose: str, seed: int, models: str = 'vision_v5b', video: bool = False, policy: str = ''):
+def grasp_trial(kind: str, pose: str, seed: int, models: str = 'vision_v5b', video: bool = False, policy: str = '',
+                station: bool = False, profiled_grasp: str = 'centre', perturb: float = 0.):
     """One brick of one kind and resting pose alone on the table: survey, grasp and carry it to the green box with
-    the scripted skills, station off (policy: variant A's SmolVLA run for grasp and release instead). Returns what
-    happened, the measured footprint against the truth, and a video (overhead and wrist) if asked."""
+    the scripted skills (policy: variant A's SmolVLA run for grasp and release instead). station: show it to the
+    station camera first, as in the sorter (the turns where slopes and curved bricks slipped); profiled_grasp: the
+    sorter's PROFILED_GRASP; perturb: the measured brick position is moved this far (m) in a random direction and its
+    yaw by up to 15 degrees before the grasp, as calibration and depth errors would. Returns what happened, the
+    measured footprint against the truth, and a video (overhead and wrist) if asked."""
     import copy
     import os
     os.chdir('/root/lab')
@@ -218,7 +222,9 @@ def grasp_trial(kind: str, pose: str, seed: int, models: str = 'vision_v5b', vid
     import numpy as np
     from src.common import config
     import src.sorter.scenes as scenes
+    import src.sorter.pipeline as pipeline
     from src.sorter.pipeline import Sorter, lying_on_side
+    pipeline.PROFILED_GRASP = profiled_grasp
     from src.sorter.run import Video, final_place, load_skills, paint_special_box
     from src.vision.train import Inspector
     scenes.POSES = {pose: 1.0}
@@ -232,7 +238,7 @@ def grasp_trial(kind: str, pose: str, seed: int, models: str = 'vision_v5b', vid
         paint_special_box(env)
         b = env.rnd.bricks[0]
         skills = load_skills('A', '/vol/runs/policies', 'cpu', policy) if policy else None
-        s = Sorter(env, Inspector(Path(f'/vol/runs/{models}'), 'CPU'), log=lambda *_: None, skills=skills, station=False)
+        s = Sorter(env, Inspector(Path(f'/vol/runs/{models}'), 'CPU'), log=lambda *_: None, skills=skills, station=station)
         s.arm.obs = env.observe()
         recorder = Video(env, Path('/tmp/trial.mp4'), s) if video else None
         if recorder:
@@ -247,9 +253,16 @@ def grasp_trial(kind: str, pose: str, seed: int, models: str = 'vision_v5b', vid
         true_yaw = float(np.arctan2(R[1, 0], R[0, 0]))
         out.update(measured_size=np.round(n['size_3d'], 4).tolist(), measured_yaw=round(float(n['yaw']), 3),
                    true_yaw=round(true_yaw, 3), on_side=bool(lying_on_side(n)), oriented=n.get('symmetry') == 2)
+        if perturb:  # the brick believed somewhere else (calibration / depth error)
+            rng = np.random.default_rng([seed, 7])
+            a = rng.uniform(0, 2 * np.pi)
+            n['pos_3d'][:2] += perturb * np.array([np.cos(a), np.sin(a)])
+            n['yaw'] += np.radians(rng.uniform(-15, 15))
+            out['perturbed'] = [round(float(perturb), 4), round(float(np.degrees(a)), 1)]
         t0 = env.data.time
         decision, role = s.sort_one(n, 'good', [])
-        out.update(result=final_place(env, b), role=role, seconds=round(float(env.data.time - t0), 1),
+        out.update(result=final_place(env, b), role=role, seconds=round(float(env.data.time - t0), 1), decision=decision,
+                   losses=sum(e[0] == 'lost' for e in s.events), station_losses=sum(e[0] == 'lost' and 'station' in str(e[1]) for e in s.events),
                    jaw=round(float(env.q[5]), 3), events=[f'{e[0]}: {e[1]}' for e in s.events if e[0] not in ('image check',)])
         if recorder:
             recorder.close()
@@ -264,13 +277,15 @@ def grasp_trial(kind: str, pose: str, seed: int, models: str = 'vision_v5b', vid
 @app.local_entrypoint()
 def grasp_main(kinds: str = 'slope_2x2,curved_2x2,curved_2x3,curved_2x4,brick_2x4,plate_2x4', poses: str = 'upright',
                trials: int = 20, first_seed: int = 96000, videos: int = 2, out: str = 'runs/grasp_trials', seeds: str = '',
-               policy: str = ''):
+               policy: str = '', models: str = 'vision_v5b', station: bool = False, profiled_grasp: str = 'centre',
+               perturb: float = 0.):
     """modal run src/sorter/modal_eval.py::grasp_main --kinds slope_2x2,curved_2x2 --trials 20
     --seeds 96008,96014 replays exactly these seeds (with video); --policy grasp_release_smolvla_v3 uses variant A."""
     out_dir = LAB / out
     out_dir.mkdir(parents=True, exist_ok=True)
     picked = [int(s) for s in seeds.split(',')] if seeds else [first_seed + i for i in range(trials)]
-    jobs = [(k, p, s, 'vision_v5b', bool(seeds) or i < videos, policy) for k in kinds.split(',') for p in poses.split(',') for i, s in enumerate(picked)]
+    jobs = [(k, p, s, models, bool(seeds) or i < videos, policy, station, profiled_grasp, perturb)
+            for k in kinds.split(',') for p in poses.split(',') for i, s in enumerate(picked)]
     rows = []
     for got in grasp_trial.starmap(jobs, order_outputs=False, return_exceptions=True):
         if isinstance(got, BaseException):
@@ -284,9 +299,14 @@ def grasp_main(kinds: str = 'slope_2x2,curved_2x2,curved_2x3,curved_2x4,brick_2x
     table = {}
     for r in rows:
         key = f'{r["kind"]} {r["pose"]}'
-        t = table.setdefault(key, {'n': 0, 'green box': 0, 'table': 0, 'failed grasps': 0})
+        t = table.setdefault(key, {'n': 0, 'green box': 0, 'any box': 0, 'table': 0, 'failed grasps': 0, 'losses': 0,
+                                   'station losses': 0, 'bricks lost at least once': 0})
         t['n'] += 1
         t['green box'] += r.get('result') == 'bin_good'
+        t['any box'] += str(r.get('result', '')).startswith('bin_')
         t['table'] += r.get('result') == 'table'
+        t['losses'] += r.get('losses', 0)
+        t['station losses'] += r.get('station_losses', 0)
+        t['bricks lost at least once'] += r.get('losses', 0) > 0
         t['failed grasps'] += sum(e.startswith(('grasp failed', 'narrow grip')) for e in r.get('events', []))
     print(json.dumps(table, indent=1))

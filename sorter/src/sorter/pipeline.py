@@ -47,12 +47,21 @@ STATION_SPEED = 0.6          # rad/s for the turns at the station
 TILT = np.radians(15)        # the last station view tilts the tool this much towards the camera (the underside)
 THIN = 0.018                 # m: parts lower than this (plates) skip the station (they slip out of the jaws there)
 BASE_CLEAR = 0.08            # m around the robot base axis where no brick can lie (the base housing)
+VLA_TRIES = 1                # learned grasps per brick and sorting attempt; after that the scripted grasp takes over
+VLA_RADIUS = 0.06            # m: a learned skill that moves the gripper farther than this from its target is stopped
 LOSSES = 2                   # losses of one brick before the sorter gives it up for this round
 CHECK_EVERY = 8              # control ticks at 30 Hz between grasp checks (about 250 ms)
 CARRY_HEIGHT = 0.14          # m, above bowl rims with a hanging brick
 SINGULATE_GAP = 0.015        # m; closer neighbours are pushed apart before the grasp
 GRASP_BELOW_TOP = 0.016      # m under the stud tops: deep, so the pads hold more of the shell (12 mm slipped at the station)
 GRASP_OFFSETS = (0.0, 0.0, 0.004)   # second try: the other axis; third: 4 mm higher (slopes, curved tops)
+PROFILED_GRASP = 'low_tall'  # slopes and curved bricks: 'low_tall' = 7 mm above the table and TALL_SHIFT towards the
+                             # tall end; 'centre' = like box bricks (16 mm under the top, at the footprint centre). 16 mm
+                             # under the top of a slope is 12.8 mm up, while its low end is only 12.9 mm tall (a curved
+                             # 2x2's ~6 mm), so the pads held only the tall half and the brick tipped out at the station.
+                             # Single bricks with the station, 15 each: slopes 12 instead of 5 into the box (station losses
+                             # 0 instead of 10), curved 2x2 11 vs 10, curved 2x3 13 vs 13 (runs/grasp_station_*)
+TALL_SHIFT = 0.003           # m towards the tall end (the profile's centre of mass lies 2-4 mm that way)
 JAW_GAP = (0.0177, 0.071)    # m between the jaw pads at gripper angle 0, and m per rad (measured on the model)
 NARROW = 0.06                # rad: closed this much further than the brick's measured width allows: an edge or a stud
 ON_SIDE = (0.029, 0.028)     # m: taller than an upright brick and narrower than one: a brick lying on a side
@@ -171,17 +180,21 @@ class Arm(Teacher):
 
 
 class Skill:
-    """A learned skill: a LeRobot checkpoint (ACT or SmolVLA) run in closed loop with the lab's PolicyRunner."""
+    """A learned skill: a LeRobot checkpoint (ACT or SmolVLA) run in closed loop with the lab's PolicyRunner, in
+    PyTorch or, with `ir`, as an OpenVINO IR (src/sorter/modal_export.py; 1.2 s per chunk on a CPU instead of 7 s)."""
     COLORS = {'bin_good': 'green', 'bin_reject': 'red', 'bin_structural': 'blue'}
 
-    def __init__(self, checkpoint, prompt, device='cpu'):
+    def __init__(self, checkpoint, prompt, device='cpu', ir=None, ov_device='CPU'):
         from src.control.policy import PolicyRunner
-        self.runner, self.prompt = PolicyRunner(str(checkpoint), device=device), prompt
+        self.runner = PolicyRunner(str(checkpoint), device=device, ir=str(ir) if ir else None, ov_device=ov_device)
+        self.prompt, self.backend = prompt, f'openvino {ov_device}' if ir else f'pytorch {device}'
         self.top = any(k.endswith(('top', 'camera1')) for k in self.runner.cfg.image_features)
+        self.stopped = None  # why the last run stopped early (a guard), or None
 
-    def run(self, sorter, done, limit, extra_state=None, prompt=None):
-        """Execute action chunks until done() or `limit` control ticks; the arm's tick limits every step."""
-        e, ticks = sorter.e, 0
+    def run(self, sorter, done, limit, extra_state=None, prompt=None, guard=None):
+        """Execute action chunks until done() or `limit` control ticks; the arm's tick limits every step.
+        guard(): a reason to stop at once (the arm left the safe region around the brick), or None."""
+        e, ticks, self.stopped = sorter.e, 0, None
         sorter.insp.ms.setdefault('policy', [])  # latency per action chunk, next to the vision models
         self.runner.reset()
         while ticks < limit:
@@ -194,14 +207,35 @@ class Skill:
                 ticks += 1
                 if done():
                     return True
+                if guard is not None and (why := guard()):
+                    self.stopped = why
+                    return False
+        self.stopped = 'time limit'
         return False
 
 
 def grasp_height(node):
     """Gripper-frame height (the jaw tips) for a top grasp: 12 mm under the measured top, at least 7 mm above
     the table (the fixed jaw reaches 6 mm past the gripper frame; the lab teacher's plate height). The pads reach
-    back from the tips, so a lower grasp holds more of the brick's shell."""
-    return max(node['top_z'] - GRASP_BELOW_TOP, node['pos_3d'][2] - node['size_3d'][2] / 2 + .007)
+    back from the tips, so a lower grasp holds more of the brick's shell. Slopes and curved bricks with
+    PROFILED_GRASP 'low_tall': the lowest height, where their side faces are full height along their whole length."""
+    bottom = node['pos_3d'][2] - node['size_3d'][2] / 2 + .007
+    if PROFILED_GRASP == 'low_tall' and profiled(node):
+        return bottom
+    return max(node['top_z'] - GRASP_BELOW_TOP, bottom)
+
+
+def tall_side(node):
+    """+1 or -1: which way along the jaw pads (the node's yaw axis) the measured top is higher (0 if flat)."""
+    pts = node.get('points')
+    if pts is None or len(pts) < 40:
+        return 0
+    s = (pts[:, :2] - node['pos_3d'][:2]) @ np.array([np.cos(node['yaw']), np.sin(node['yaw'])])
+    lo, hi = pts[s < 0, 2], pts[s > 0, 2]
+    if len(lo) < 10 or len(hi) < 10:
+        return 0
+    diff = np.mean(hi) - np.mean(lo)  # the mean: next to the middle both halves reach the full height
+    return 0 if abs(diff) < .004 else int(np.sign(diff))
 
 
 class Sorter:
@@ -227,6 +261,8 @@ class Sorter:
         self.current = None    # the brick being sorted
         self.last_crop = None  # (x0, y0, side) of the last judged crop
         self.last_crop_img = None  # and the crop itself, as the models saw it (for a refit: src/sorter/refit.py)
+        self.vla_tries = 0  # learned grasps tried on the current brick
+        self.instruction = None  # what REASON tells ACT for the current brick (logged)
         self.camera_poses = {}  # fixed camera -> base_from_optical the sorter believes (src/sorter/calibrate.py); else the true one
 
     def cam(self, name):
@@ -563,13 +599,26 @@ class Sorter:
         """Scripted top grasp from the hover pose (the slot a learned grasp policy takes over). approach=False starts
         from wherever the arm is (demonstration recording)."""
         p = node['pos_3d']
-        if 'grasp' in self.skills:  # learned grasp from the same start pose as its demonstrations
+        if 'grasp' in self.skills and self.vla_tries < VLA_TRIES:  # learned grasp from its demonstrations' start pose
+            self.vla_tries += 1
             self.demo_start(node)
-            self.skills['grasp'].run(self, lambda: self.gripping() and self.e.xyz[2] > p[2] + .045, 150)
+
+            def guard():  # the safe region: near the brick, above the table
+                if np.linalg.norm(self.e.xyz[:2] - p[:2]) > VLA_RADIUS:
+                    return 'left the brick'
+                if self.e.xyz[2] < .004:
+                    return 'too low'
+                return None
+            skill = self.skills['grasp']
+            skill.run(self, lambda: self.gripping() and self.e.xyz[2] > p[2] + .045, 150, guard=guard)
             q = self.arm.command()  # close fully: a policy's half-closed command would stop an empty jaw mid-way
             q[-1] = self.closed
             self.close_jaws(q)
-            return self.holding()
+            ok = self.holding()
+            self.events.append(('vla grasp', 'ok' if ok else f'failed ({skill.stopped or "not holding"})'))
+            return ok
+        if 'grasp' in self.skills:
+            self.events.append(('fallback', 'scripted grasp'))
         if approach:
             self.approach(node, .055, self.grasp_open, vertical=.025)  # the lab teacher's approach weights
         self.held = (node['top_z'] - (node['pos_3d'][2] - node['size_3d'][2] / 2), node['top_z'] - grasp_height(node) - offset)
@@ -578,6 +627,8 @@ class Sorter:
         # of the jaw opening at the brick instead, and open wider where the fingers stay clear of the neighbours.
         opening, jaw, side = self.grasp_opening(node)
         target = np.r_[p[:2] - window_centre(opening) * jaw, grasp_height(node) + offset]
+        if PROFILED_GRASP == 'low_tall' and profiled(node):  # towards the tall, heavy end along the pads
+            target[:2] += tall_side(node) * TALL_SHIFT * np.array([np.cos(node['yaw']), np.sin(node['yaw'])])
         # At full stretch the joints sag: stop 3 cm above the grasp point, servo there, come down by the same offset.
         self.arm.follow_line(target + [0, 0, .03], node['yaw'], opening, vertical_weight=.055, speed=.2)
         sag = self.arm.servo(target + [0, 0, .03], node['yaw'], opening, .055)
@@ -772,7 +823,17 @@ class Sorter:
             raise BoxMissing(f'{role} not under the gripper')
         if 'release' in self.skills:  # learned release from carry height, as demonstrated
             self.stop_watch()
-            self.skills['release'].run(self, lambda: self.e.q[5] > self.grasp_open - .1 and self.e.xyz[2] > CARRY_HEIGHT - .02, 120)
+            skill = self.skills['release']
+            ok = skill.run(self, lambda: self.e.q[5] > self.grasp_open - .1 and self.e.xyz[2] > CARRY_HEIGHT - .02, 120,
+                           guard=lambda: 'left the box' if np.linalg.norm(self.e.xyz[:2] - xy) > VLA_RADIUS else None)
+            self.events.append(('vla release', 'ok' if ok else f'failed ({skill.stopped})'))
+            if not ok:  # scripted: open where the arm is if that is still over the box, else back over the drop point
+                self.events.append(('fallback', 'scripted release'))
+                if np.linalg.norm(self.e.xyz[:2] - xy) > .03:
+                    self.arm.follow_line([*xy, CARRY_HEIGHT], None, self.closed, vertical_weight=.008)
+                q = self.arm.command()
+                q[-1] = self.grasp_open
+                self.arm.hold(q, 15)
             return
         # lower until the brick's bottom is 12 mm above the rim, then open
         self.arm.follow_line([*xy, spec['rim_z'] + .012 + self.held[0] - self.held[1]], None, self.closed, vertical_weight=.008)
@@ -909,6 +970,7 @@ class Sorter:
         # in 21 scenes (72 % of all losses), so they keep the verdict from above (logged).
         thin = node['top_z'] - (node['pos_3d'][2] - node['size_3d'][2] / 2) < THIN
         attempt, slips, shown = 0, 0, decision not in ('good', 'unsure') or not self.station or thin
+        self.vla_tries = 0
         inbox = node.get('box') if node.get('in_bin') else None  # being picked back out of this box
         if thin and self.station and decision in ('good', 'unsure'):
             self.events.append(('station skipped', 'plate'))
@@ -947,6 +1009,8 @@ class Sorter:
                         decision = 'unseen'  # a side the station did not see: not proven good
                     self.events.append(('station', ' '.join(f'{v[0]}:{v[1]:.2f}' if v else '-' for v, _ in seen) + f' -> {decision}'))
                 role = BIN_FOR.get(decision, 'bin_reject')
+                self.instruction = f'release the brick into the {Skill.COLORS.get(role, role)} box'  # REASON -> ACT
+                self.events.append(('instruction', f'{decision}: {self.instruction}'))
                 self.phase = 'carry'
                 for _ in range(3):
                     try:
@@ -1019,7 +1083,7 @@ class Sorter:
                 continue
             t0, first_event = self.e.data.time, len(self.events)
             who = self.identify(node['pos_3d']) if self.identify else None
-            self.current, self.signal, faces_before = node, None, len(self.face_views)
+            self.current, self.signal, faces_before, self.instruction = node, None, len(self.face_views), None
             if node.get('triage'):  # one close view confirms an overhead verdict, or the full inspection follows
                 decision, views = self.confirm(node)
             else:
@@ -1031,7 +1095,10 @@ class Sorter:
                 failures[key] = failures.get(key, 0) + 1
             log.append(dict(pos=np.round(node['pos_3d'], 3).tolist(), brick=who, triage=node.get('triage'),
                             triage_seen=node.get('triage_seen'), signal=self.signal, faces=self.face_views[faces_before:],
-                            views=[v[:2] if v else None for v in views], decision=final, box=role,
+                            views=[v[:2] if v else None for v in views], decision=final, box=role, instruction=self.instruction,
+                            skills={k: sum(e[0] == k and str(e[1]).startswith('ok') for e in self.events[first_event:])
+                                    for k in ('vla grasp', 'vla release')},
+                            fallbacks=sum(e[0] == 'fallback' for e in self.events[first_event:]),
                             slips=sum(e[0] == 'lost' for e in self.events[first_event:]), seconds=round(float(self.e.data.time - t0), 1)))
             self.log(f"  brick at {np.round(node['pos_3d'][:2], 3)}: {final} -> {role} ({log[-1]['seconds']} s)")
             nodes = self.triage(self.survey())
