@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Grasp test of a path A SmolVLA checkpoint on the real arm: the policy takes over above a brick, as in training.
 
-    ~/smolvla_grasp_test.py --checkpoint ~/so101-models/peter_smolvla_pathA_filtered_step4000 --selftest
-    ~/smolvla_grasp_test.py --checkpoint ... --prompt "pick up the red 2x2 brick"          # dry run
-    ~/smolvla_grasp_test.py --checkpoint ... --prompt "pick up the red 2x2 brick" --go     # moves the arm
+    ~/grasp                     # dry run; asks for the brick before each trial (e.g. "red 2x2")
+    ~/grasp --go                # moves the arm
+    ~/grasp blue 1x2 --go       # brick given at the start (Enter keeps it for the next trials)
+    ~/grasp -c f6000 --go       # another checkpoint: f4000 (default), f6000, u6000 or a path
+    ~/grasp --selftest          # loads the policy, times predictions; no camera, no arm
+
+(~/grasp is a link to ~/smolvla_grasp_test.py.)
 
 --selftest loads the policy and times a few predictions on blank images; no camera, no arm.
 Per trial, from the rest pose: the arm is free (torque off), only the gripper is held open; you guide the arm by
@@ -35,6 +39,26 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
 TOP_SERIAL = '349222060289'
+MODELS = Path.home() / 'so101-models'
+SHORT = {'f4000': 'peter_smolvla_pathA_filtered_step4000', 'f6000': 'peter_smolvla_pathA_filtered_step6000',
+         'u6000': 'peter_smolvla_pathA_unfiltered_step6000'}
+
+
+def checkpoint_path(name):
+    for c in (Path(os.path.expanduser(name)), MODELS / SHORT.get(name, name), MODELS / f'peter_smolvla_pathA_{name}'):
+        if (c / 'config.json').exists():
+            return str(c)
+    raise SystemExit(f'no checkpoint "{name}": use f4000, f6000, u6000 or a folder with config.json')
+
+
+def prompt_for(words):
+    """'red 2x2' -> 'pick up the red 2x2 brick' (as in training); a full 'pick up ...' stays as it is."""
+    text = ' '.join(words).strip()
+    if text.startswith('pick up'):
+        return text
+    if not text.endswith(('brick', 'plate', 'slope')):
+        text += ' brick'
+    return f'pick up the {text}'
 
 
 class Policy:
@@ -116,8 +140,8 @@ def gripper_open_only(arm, grip_m100):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--checkpoint', required=True)
-    p.add_argument('--prompt', default='pick up the red 2x2 brick')
+    p.add_argument('brick', nargs='*', help='colour and shape, e.g. red 2x2 (asked before each trial if left out)')
+    p.add_argument('-c', '--checkpoint', default='f4000', help='f4000 (default), f6000, u6000 or a path')
     p.add_argument('--go', action='store_true', help='move the arm (default: dry run)')
     p.add_argument('--selftest', action='store_true', help='load the policy and time predictions only')
     p.add_argument('--device', default='xpu')
@@ -132,15 +156,17 @@ def main():
     p.add_argument('--log', type=Path, default=Path.home() / f'so101-data/grasp_tests/{datetime.now():%Y-%m-%d}.csv')
     a = p.parse_args()
 
+    a.checkpoint = checkpoint_path(a.checkpoint)
+    prompt = prompt_for(a.brick) if a.brick else ''
     t0 = time.time()
-    pol = Policy(os.path.expanduser(a.checkpoint), a.device)
+    pol = Policy(a.checkpoint, a.device)
     print(f'policy {pol.cfg.type} on {pol.device} (bf16 {pol.bf16}), cameras {pol.keys}, loaded in {time.time() - t0:.1f} s')
     if a.selftest:
         top, hand = np.zeros((720, 1280, 3), np.uint8), np.zeros((480, 640, 3), np.uint8)
         times = []
         for _ in range(4):
             t = time.time()
-            acts = pol.chunk(top, hand, ss.REST.astype(np.float32), a.prompt)
+            acts = pol.chunk(top, hand, ss.REST.astype(np.float32), prompt or 'pick up the red 2x2 brick')
             times.append(time.time() - t)
         print(f'chunk {acts.shape}, prediction time first {times[0]:.2f} s, then {np.mean(times[1:]):.2f} s; '
               f'first action {np.round(acts[0], 1)}')
@@ -160,14 +186,22 @@ def main():
             arm.bus.disable_torque_all()  # only ever in the rest pose
             arm.torque = False
             gripper_open_only(arm, ss.GRIP_OPEN)
-            input(f'\n[trial {trial}] Guide the arm by hand: open jaws ~5 cm above the brick, square to it. '
+            words = input(f'\n[trial {trial}] Brick (colour shape, e.g. red 2x2){" [Enter = " + prompt + "]" if prompt else ""}: ').split()
+            if words:
+                prompt = prompt_for(words)
+            if not prompt:
+                print('  name the brick, e.g. red 2x2')
+                trial -= 1
+                continue
+            print(f'  prompt: "{prompt}"')
+            input(f'[trial {trial}] Guide the arm by hand: open jaws ~5 cm above the brick, square to it. '
                   'KEEP HOLDING it and press Enter; then let go: ')
             arm.torque_on()  # holds the pose the hand put it in
             top, hand = cams.grab()
             state = arm.kin.ticks_to_m100(arm.present())
             if not a.go:
                 t = time.time()
-                acts = pol.chunk(top, hand, state, a.prompt)
+                acts = pol.chunk(top, hand, state, prompt)
                 dt = time.time() - t
                 z = [arm.kin.fk_xyz(arm.kin.m100_to_ticks(x))[2] * 100 for x in (state, acts[min(24, len(acts) - 1)], acts[-1])]
                 print(f'present {np.round(state, 1)}\nfirst   {np.round(acts[0], 1)}\nstep 25 {np.round(acts[min(24, len(acts) - 1)], 1)}'
@@ -184,7 +218,7 @@ def main():
                 top, hand = cams.grab()
                 state = arm.kin.ticks_to_m100(arm.present())
                 t = time.time()
-                acts = pol.chunk(top, hand, state, a.prompt)
+                acts = pol.chunk(top, hand, state, prompt)
                 lat.append(time.time() - t)
                 chunks += 1
                 for x in acts[:a.horizon]:
@@ -204,7 +238,7 @@ def main():
                 if new:
                     w.writerow(['time', 'checkpoint', 'prompt', 'trial', 'success', 'seconds', 'predictions', 'prediction_s'])
                     new = False
-                w.writerow([datetime.now().isoformat(timespec='seconds'), a.checkpoint, a.prompt, trial, ok == 'y',
+                w.writerow([datetime.now().isoformat(timespec='seconds'), Path(a.checkpoint).name, prompt, trial, ok == 'y',
                             round(took, 1), chunks, round(float(np.mean(lat)), 2)])
             arm.move(arm.ticks(ss.LOAD, arm.kin.ticks_to_m100(arm.cmd)[5]), 3.0)
             input('  At the loading pose. Hold the brick, Enter opens the gripper: ')
