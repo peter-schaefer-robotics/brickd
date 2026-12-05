@@ -159,8 +159,9 @@ def load_skills(variant, root, device='auto', policy='grasp_release_smolvla', ma
     if main:
         from src.sorter.main_vla import BENCH_PROMPT, MainSkill
         skills = load_skills(variant, root, device, policy)
+        import torch  # main's model runs in PyTorch: about 20 s a chunk on a 4-core CPU, under 0.5 s on an L4
         skills['grasp'] = MainSkill(main, 'pick', BENCH_PROMPT, box='bin_good', save_views=views,
-                                    device='cpu' if device in ('auto', 'mps') else device)
+                                    device='cuda' if torch.cuda.is_available() else 'cpu')
         return skills
     if variant == 'scripted':
         return {}

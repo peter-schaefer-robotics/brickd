@@ -76,10 +76,11 @@ def scene(seed: int, models: str, bricks: int, disturb: str, station: bool, vari
     return result, insp.ms, clip
 
 
-@app.function(image=image_main, cpu=4.0, memory=8192, volumes={'/vol': volume}, timeout=3 * 3600, max_containers=12,
-              retries=1)
+@app.function(image=image_main, gpu='L4', cpu=4.0, memory=8192, volumes={'/vol': volume}, timeout=3 * 3600,
+              max_containers=12, retries=1)
 def scene_main(*args):
-    """scene() with main's VLA grasping, in the image with main's LeRobot."""
+    """scene() with main's VLA grasping, in the image with main's LeRobot. On an L4: in PyTorch on a CPU, main's
+    model took about 20 s a chunk, and a scene more than 90 minutes."""
     return scene.local(*args)
 
 
