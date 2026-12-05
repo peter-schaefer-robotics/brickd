@@ -388,6 +388,52 @@ class TopMap:
         return self.xy(np.array(blob['centre']))
 
 
+class FittedTopView:
+    """ik_start.py's TopView interface (warp, to_xy, to_px, lift; size, s, C) on the map fitted to the operators'
+    grasps (ik_teacher_calib.json) instead of the 09:46 homography, for the top stream at 1280x720. Against the
+    operators' 78 grasps the old homography with its parallax correction misses by 53 mm (median, almost constant:
+    -45 mm in x, +27 mm in y; the arm was calibrated again at 14:06 and the camera drifts), this map by 6 mm (their
+    own scatter). warp() of a colour picture first measures the camera's drift against the reference view
+    (view_shift) and takes it out; lift() is the identity, as the fit maps blob centres at the brick-top plane.
+
+        view = FittedTopView(Path.home() / 'ik_teacher/ik_teacher_calib.json', Path.home() / 'ik_teacher/ref_top.jpg')
+        bricks, td, mask = ik_start.find_bricks(rgb, view)      # unchanged otherwise
+    """
+
+    def __init__(self, calib, ref, size=480, x_range=(0.0, 0.48), y_range=(-0.26, 0.22), max_shift=25.0):
+        self.map = TopMap(calib)
+        self.ref = cv2.imread(str(ref)) if not isinstance(ref, np.ndarray) else ref
+        if self.ref is None:
+            raise FileNotFoundError(f'reference view {ref}')
+        (x0, x1), (y0, _) = x_range, y_range
+        self.size, self.x1, self.y0, self.s = int(size), x1, y0, (x1 - x0) / (int(size) - 1)
+        self.T = np.array([[-self.s, 0, x1], [0, self.s, y0], [0, 0, 1.]])  # table view pixel -> x, y
+        self.C, self.moved, self.inliers, self.max_shift = None, None, 0, max_shift
+        self.H_td = np.linalg.inv(self.T) @ self.map.H
+
+    def update(self, rgb):
+        """Measure the camera's drift on this picture (RGB) and map through the reference view."""
+        H, self.moved, self.inliers = view_shift(self.ref, cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+        if H is None or self.moved > self.max_shift:
+            raise RuntimeError(f'the top view does not match the reference (shift {self.moved} px, {self.inliers} features)')
+        self.map.set_shift(H)
+        self.H_td = np.linalg.inv(self.T) @ self.map.H
+
+    def warp(self, img):
+        if img.ndim == 3:
+            self.update(img)
+        return cv2.warpPerspective(img, self.H_td, (self.size, self.size), flags=cv2.INTER_LINEAR)
+
+    def to_xy(self, u, v):
+        return np.array([self.x1 - u * self.s, self.y0 + v * self.s])
+
+    def to_px(self, xy):
+        return np.array([(self.x1 - xy[0]) / self.s, (xy[1] - self.y0) / self.s])
+
+    def lift(self, xy, h):
+        return np.asarray(xy, float)
+
+
 def name_brick(blob, topmap):
     """Which of the five bricks: colour, and for green the footprint (2x4 about twice a 2x2). None if the size does
     not fit an upright brick (lying on its side, two bricks touching, a hand)."""
