@@ -63,10 +63,13 @@ LOAD = np.array([-7.8, -26.5, 14.2, 98.8, -3.7])        # m100: 13 cm above the 
 #                                                         pose stays 5 cm or more over the grasp area
 GRIP_OPEN = 26.5        # the operators' open command at the grasp starts (median of the leader)
 GRIP_CLOSE = 1.0        # the leader's command when closed on a brick
-CORRECT_MIN_Z = 0.040   # jaw tips while correcting sideways: 16 mm over a brick's top (24 mm with studs); on the arm
-#                         the moving joints sag up to 11 mm below the plan in the sideways move (first grasp, half speed)
+CORRECT_MIN_Z = 0.040   # jaw tips while correcting sideways: 21 mm over a brick's top (24 mm with studs). On the arm the
+#                         elbow trails its command by ~30 ticks (2.7 deg) while moving (60 % torque, load and friction; it
+#                         catches up when still): the tips sagged up to 11 mm below the plan in the first grasp's sideways move
+START_MAX_Z = 0.058     # highest start (the operators: 3.0-5.3 cm middle half, 6.5 cm p90)
+LOW_MIN_Z, LOW_MAX_OFFSET = 0.032, 0.005   # low starts: 3.2-4.0 cm, at most 5 mm off (the operators' lower quarter)
 CORRECT_ABORT_Z = 0.029  # measured jaw tips lower than this while still correcting sideways: the piece is stopped
-CORRECT_SPEED = 0.04    # m/s, peak, sideways (descent 0.06, lift 0.10)
+CORRECT_SPEED = 0.035   # m/s, peak, sideways (descent 0.06, lift 0.10)
 HIGH_Z = 0.10           # transfer height of the jaw tips, where reachable (far out the arm is stretched: lower)
 MIN_HIGH_Z = 0.06       # the lowest transfer height (bricks are 2.4 cm tall, plate rims ~2 cm)
 AXIS_W = 0.03           # IK weight of the tool axis (down) against position: far out the operators tilted 10-18 deg
@@ -276,6 +279,10 @@ class Arm:
     def torque_on(self):
         cur = self.present()
         self.bus.set_torque_limit_pct(self.a.torque_pct)
+        if self.a.body_torque_pct and self.a.body_torque_pct != self.a.torque_pct:  # the five arm joints only
+            val = int(np.clip(round(self.a.body_torque_pct * 10), 100, 1000))
+            for sid in range(1, 6):
+                self.bus._txrx(sid, 0x03, [48, val & 0xFF, (val >> 8) & 0xFF], 0)
         self.bus.write_goal_positions_ticks(cur)  # goal = present position first: nothing jumps
         self.bus.enable_torque_all()
         self.torque, self.cmd = True, cur
@@ -399,6 +406,18 @@ class Teacher:
     def low_z(self, xy):
         return float(self.plane[0] + self.plane[1] * xy[0] + self.plane[2] * xy[1])
 
+    def tool_axis(self, xy):
+        """The tool axis the nearest operator grasp had, as its tilt in the vertical plane through the base and xy (a
+        5-joint arm can only tilt the tool in that plane; the raw axis of a grasp elsewhere points partly sideways and
+        the IK then trades position for it). The operators tilted 6 deg median, up to ~18 deg far out, which is also
+        what lets the stretched arm reach higher there."""
+        q, s_ = self.seed(xy)
+        f = self.kin.fk(self.kin.rad_to_ticks(np.r_[q, 0]))[1][:, 0]
+        r_s = np.asarray(s_['xy'], float) / max(np.linalg.norm(s_['xy']), 1e-6)
+        tilt = np.arctan2(float(f[:2] @ r_s), float(-f[2]))  # + : the tool points outwards
+        r_t = np.asarray(xy, float) / max(np.linalg.norm(xy), 1e-6)
+        return np.r_[r_t * np.sin(tilt), -np.cos(tilt)]
+
     def nearest_start_deg(self, q):
         """How far (deg, the largest of pan, lift, elbow, wrist flex) a start pose is from the closest of the
         operators' grasp starts: over ~12 deg the hand view and the state are unlike the recordings."""
@@ -446,10 +465,10 @@ class Teacher:
         return out, plates, plate_xy
 
     # --- planning -----------------------------------------------------------------------------------------------
-    def reach_z(self, xy, yaw, seed, heights, tol=0.0015, weight=AXIS_W):
+    def reach_z(self, xy, yaw, seed, heights, tol=0.0015, weight=AXIS_W, forward=(0.0, 0.0, -1.0)):
         """The first height in `heights` the gripper reaches above xy (None if none)."""
         for z in heights:
-            q, _, err = self.kin.ik(np.r_[xy, z], yaw, seed=seed, iterations=200, vertical_weight=weight)
+            q, _, err = self.kin.ik(np.r_[xy, z], yaw, seed=seed, iterations=200, vertical_weight=weight, forward=forward)
             if err < tol:
                 return z, q
         return None, None
@@ -465,13 +484,14 @@ class Teacher:
         j = np.array([np.cos(yaw), np.sin(yaw)])
         return np.asarray(centre_xy) - self.off[0] * j - self.off[1] * np.array([-j[1], j[0]])
 
-    def line(self, p0, y0, p1, y1, seconds, seed, max_err=0.003, weight=AXIS_W, iterations=40):
+    def line(self, p0, y0, p1, y1, seconds, seed, max_err=0.003, weight=AXIS_W, iterations=40, forward=(0.0, 0.0, -1.0)):
         """Joint poses (rad, 5) along a straight Cartesian line with a min-jerk time law, IK warm-started tick to
         tick (the lab teacher's follow_line); raises if a pose misses by more than max_err."""
         n = max(2, int(np.ceil(seconds * FPS)))
         q, out = np.array(seed, float), []
         for s in L.min_jerk(n):
-            q, cost, err = self.kin.ik(p0 + s * (p1 - p0), y0 + s * (y1 - y0), seed=q, iterations=iterations, vertical_weight=weight)
+            q, cost, err = self.kin.ik(p0 + s * (p1 - p0), y0 + s * (y1 - y0), seed=q, iterations=iterations, vertical_weight=weight,
+                                       forward=forward)
             if err > max_err:
                 raise ValueError(f'IK misses the line by {err * 1000:.1f} mm')
             out.append(q.copy())
@@ -484,58 +504,82 @@ class Teacher:
         yaw = self.jaw_yaw_for(brick, ref['jaw_yaw'])
         g_xy = self.site_for(brick['xy'], yaw)
         z_g = self.low_z(g_xy) + a.grasp_above_mm / 1000
-        if centred:
-            r, dyaw = 0.0, 0.0
+        fwd = self.tool_axis(g_xy)
+        # a low start (3.2-4.0 cm, as the operators' lower quarter) only with a small offset: hardly any sideways move,
+        # so the sag in it cannot bring the jaws down onto the brick. 20 % of the pieces, and wherever the stretched arm
+        # cannot reach 4 cm (far out).
+        low = (not centred) and rng.random() < a.low_share
+        if not low:
+            if centred:
+                r, dyaw = 0.0, 0.0
+            else:
+                u = rng.random()
+                r = rng.uniform(0, 0.005) if u < 0.25 else (rng.uniform(0.005, 0.02) if u < 0.75 else rng.uniform(0.02, a.max_offset))
+                dyaw = np.radians(rng.uniform(-a.max_yaw_deg, a.max_yaw_deg))
+            ang = rng.uniform(-np.pi, np.pi)
+            o = r * np.array([np.cos(ang), np.sin(ang)])
+            z_top, _ = self.reach_z(g_xy + o, yaw + dyaw, q_ref, np.arange(START_MAX_Z, CORRECT_MIN_Z - 1e-4, -0.0025), forward=fwd)
+            low = z_top is None and not centred  # too far out for a high start: a low one
+            if z_top is None and centred:
+                raise ValueError(f'no centred start reachable at {CORRECT_MIN_Z * 100:.1f} cm or higher (too far out)')
+        if low:
+            r, dyaw = rng.uniform(0, LOW_MAX_OFFSET), np.radians(rng.uniform(-a.max_yaw_deg / 2, a.max_yaw_deg / 2))
+            ang = rng.uniform(-np.pi, np.pi)
+            o = r * np.array([np.cos(ang), np.sin(ang)])
+            z_top, _ = self.reach_z(g_xy + o, yaw + dyaw, q_ref, np.arange(CORRECT_MIN_Z, LOW_MIN_Z - 1e-4, -0.002), forward=fwd)
+            if z_top is None:
+                raise ValueError(f'no start pose reachable at {LOW_MIN_Z * 100:.1f} cm or higher (too far out)')
+        if low:
+            z0 = rng.uniform(LOW_MIN_Z, z_top)
+            zc = z0  # the small sideways correction at the start height
         else:
-            u = rng.random()
-            r = rng.uniform(0, 0.005) if u < 0.25 else (rng.uniform(0.005, 0.02) if u < 0.75 else rng.uniform(0.02, a.max_offset))
-            dyaw = np.radians(rng.uniform(-a.max_yaw_deg, a.max_yaw_deg))
-        ang = rng.uniform(-np.pi, np.pi)
-        o = r * np.array([np.cos(ang), np.sin(ang)])
-        # the highest start the arm reaches there (far out it is stretched), at most 5.5 cm
-        z_top, _ = self.reach_z(g_xy + o, yaw + dyaw, q_ref, np.arange(0.055, CORRECT_MIN_Z - 1e-4, -0.0025))
-        if z_top is None:
-            raise ValueError(f'no start pose reachable at {CORRECT_MIN_Z * 100:.1f} cm or higher (too far out)')
-        z0 = min(a.start_z, z_top) if a.start_z else rng.uniform(CORRECT_MIN_Z, z_top)
-        zc = max(CORRECT_MIN_Z, z0 - 0.012)
+            z0 = min(a.start_z, z_top) if a.start_z else rng.uniform(CORRECT_MIN_Z, z_top)
+            zc = max(CORRECT_MIN_Z, z0 - 0.005)  # sideways almost at the start height (the sag is largest while moving)
         p0, p1 = np.r_[g_xy + o, z0], np.r_[g_xy, zc]
         p2 = np.r_[g_xy, z_g]
-        z_lift, _ = self.reach_z(g_xy, yaw, q_ref, np.arange(z_g + LIFT, z_g + 0.03 - 1e-4, -0.005))
+        z_lift, _ = self.reach_z(g_xy, yaw, q_ref, np.arange(z_g + LIFT, z_g + 0.03 - 1e-4, -0.005), forward=fwd)
         if z_lift is None:
             raise ValueError('no lift of 3 cm or more reachable')
         p3 = np.r_[g_xy, z_lift]
         sp = self.speed
-        q0, c0, e0 = kin.ik(p0, yaw + dyaw, seed=q_ref, iterations=200, vertical_weight=AXIS_W)
+        q0, c0, e0 = kin.ik(p0, yaw + dyaw, seed=q_ref, iterations=200, vertical_weight=AXIS_W, forward=fwd)
         if e0 > 0.002:
             raise ValueError(f'start pose not reachable ({e0 * 1000:.1f} mm)')
         approach = self.approach_path(p0, yaw + dyaw, q_ref, q_end=q0)  # the way in (raises if there is none)
-        t01 = max(0.5, 1.875 * np.linalg.norm(p1 - p0) / CORRECT_SPEED, abs(dyaw) * 1.875 / np.radians(60)) / sp
-        t12 = max(0.5, 1.875 * (zc - z_g) / 0.06) / sp
-        t23 = max(0.5, 1.875 * (z_lift - z_g) / 0.10) / sp
-        seg1 = self.line(p0, yaw + dyaw, p1, yaw, t01, q0)
-        seg2 = self.line(p1, yaw, p2, yaw, t12, seg1[-1])
-        seg3 = self.line(p2, yaw, p3, yaw, t23, seg2[-1])
-        n_close, n_hold = int(round(0.33 * FPS / sp)), int(round(0.30 * FPS / sp))
         grip_open = rng.uniform(a.grip_open, a.grip_open_max)  # ~50-56 mm between the jaws: 9-12 mm per side
-        poses = [q0] * 3 + seg1 + seg2 + [seg2[-1]] * (n_close + n_hold) + seg3
-        grips = [grip_open] * (3 + len(seg1) + len(seg2))
-        grips += [grip_open + (GRIP_CLOSE - grip_open) * s for s in L.min_jerk(n_close)] + [GRIP_CLOSE] * (n_hold + len(seg3))
         gt = lambda g: float(kin.m100_to_ticks(np.r_[np.zeros(5), g])[5])
-        ticks = [kin.rad5_to_ticks(q, gt(g)) for q, g in zip(poses, grips)]
+        slow = 1.0  # a segment too fast for the joints (the wrist turning) is stretched, not dropped
+        for _ in range(3):
+            t01 = max(0.5, 1.875 * np.linalg.norm(p1 - p0) / CORRECT_SPEED, abs(dyaw) * 1.875 / np.radians(60)) / sp * slow
+            t12 = max(0.5, 1.875 * (zc - z_g) / 0.06) / sp * slow
+            t23 = max(0.5, 1.875 * (z_lift - z_g) / 0.10) / sp * slow
+            seg1 = self.line(p0, yaw + dyaw, p1, yaw, t01, q0, forward=fwd, max_err=0.0045)  # sideways and lift: free space
+            seg2 = self.line(p1, yaw, p2, yaw, t12, seg1[-1], forward=fwd)                   # the descent: 3 mm
+            seg3 = self.line(p2, yaw, p3, yaw, t23, seg2[-1], forward=fwd, max_err=0.0045)
+            n_close, n_hold = int(round(0.33 * FPS / sp)), int(round(0.30 * FPS / sp))
+            poses = [q0] * 3 + seg1 + seg2 + [seg2[-1]] * (n_close + n_hold) + seg3
+            grips = [grip_open] * (3 + len(seg1) + len(seg2))
+            grips += [grip_open + (GRIP_CLOSE - grip_open) * s_ for s_ in L.min_jerk(n_close)] + [GRIP_CLOSE] * (n_hold + len(seg3))
+            ticks = [kin.rad5_to_ticks(q, gt(g)) for q, g in zip(poses, grips)]
+            step = np.abs(np.diff(np.array(ticks)[:, :5], axis=0)).max() / L.TICKS_PER_DEG
+            if step <= 0.75 * a.max_step_deg:
+                break
+            slow *= step / (0.6 * a.max_step_deg)
         phase = ['still'] * 3 + ['correct'] * len(seg1) + ['descend'] * len(seg2) + ['close'] * (n_close + n_hold) + ['lift'] * len(seg3)
         # checks: heights, joint speed (the step clamp must never bind), sideways moves only high up
         z = np.array([kin.fk(t)[0][2] for t in ticks])
-        step = np.abs(np.diff(np.array(ticks)[:, :5], axis=0)).max() / L.TICKS_PER_DEG if len(ticks) > 1 else 0
         if z.min() < self.low_z(g_xy) - 0.002:
             raise ValueError(f'the piece goes down to {z.min() * 100:.2f} cm, below the operators\' plane')
         if step > 0.75 * a.max_step_deg:
             raise ValueError(f'joint step {step:.2f} deg per tick, over 0.75 of the limit')
+        if len(ticks) > 6 * FPS / sp:
+            raise ValueError(f'the piece would take {len(ticks) / FPS:.1f} s (the operators: 1.5-4.7 s)')
         xy_err = max(np.linalg.norm(kin.fk(t)[0][:2] - g_xy) for t, ph in zip(ticks, phase) if ph in ('descend', 'close'))
         return {'brick': brick['name'], 'prompt': L.prompt_for(brick['name']), 'px': brick['px'], 'centre_xy': brick['xy'],
                 'grasp_xyz': p2, 'yaw': yaw, 'offset': o, 'offset_cm': r * 100, 'dyaw_deg': np.degrees(dyaw), 'z0': z0,
                 'zc': zc, 'ticks': ticks, 'phase': phase, 'q0': q0, 'start_xyz': p0, 'start_yaw': yaw + dyaw,
                 'z_min_cm': z.min() * 100, 'z_cm': z * 100, 'max_step_deg': step, 'xy_err_descent_mm': xy_err * 1000,
-                'grip_open': grip_open, 'seed_ep': ref['ep'], 'ik_cost_start': c0, 'approach': approach,
+                'grip_open': grip_open, 'seed_ep': ref['ep'], 'ik_cost_start': c0, 'approach': approach, 'low_start': bool(low),
                 'start_dq_deg': self.nearest_start_deg(q0)}
 
     speed = 1.0
@@ -740,6 +784,10 @@ class Teacher:
                 self.route_high(xy, yaw, q_seed)
             except ValueError:
                 continue
+            # only where the next grasp can start high enough, also 2.5 cm further out (start offsets)
+            out = xy * (np.linalg.norm(xy) + 0.025) / np.linalg.norm(xy)
+            if any(self.reach_z(pt, yaw, q_seed, [CORRECT_MIN_Z + 0.005], forward=self.tool_axis(pt))[0] is None for pt in (xy, out)):
+                continue
             try:
                 self.go_above(arm, np.r_[xy, z], yaw, kin.ticks_to_m100(arm.cmd)[5], q_seed)
             except ValueError as ex:
@@ -798,6 +846,7 @@ def main():
     p.add_argument('--centred', action='store_true', help='no start offsets (the sorter\'s own hand-over pose)')
     p.add_argument('--max-offset', type=float, default=0.03, help='largest sideways start offset, m')
     p.add_argument('--max-yaw-deg', type=float, default=20.0)
+    p.add_argument('--low-share', type=float, default=0.2, help='share of low starts (3.2-4.0 cm, at most 5 mm off)')
     p.add_argument('--start-z', type=float, default=0.0, help='fixed start height of the jaw tips, m (default 3.2-5.5 cm)')
     p.add_argument('--grasp-above-mm', type=float, default=5.0,
                    help='grasp height above the operators\' lowest-point plane (its residuals are -6..+4 mm)')
@@ -809,10 +858,13 @@ def main():
     p.add_argument('--xy-offset', type=lambda s: [float(x) for x in s.split(',')], default=[0.0, 0.0],
                    help='constant correction of all brick positions, m, "dx,dy" (from --check)')
     p.add_argument('--torque-pct', type=int, default=60)
+    p.add_argument('--body-torque-pct', type=int, default=0, help='torque limit of the five arm joints if not --torque-pct '
+                   '(the gripper keeps --torque-pct: its closed-on-brick reading depends on it)')
     p.add_argument('--max-step-deg', type=float, default=4.0, help='per control step (30 Hz)')
     p.add_argument('--floor-cm', type=float, default=-1.0)
     p.add_argument('--tolerance', type=float, default=12.0, help='start pose vs the rest pose, m100')
-    p.add_argument('--max-view-shift', type=float, default=25.0, help='px: a larger shift of the top view is refused')
+    p.add_argument('--max-view-shift', type=float, default=15.0, help='px: a larger shift of the top view is refused (8.5 '
+                   'px at 22:30, creeping)')
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--calib', type=Path, default=Path.home() / 'so101-lab/calibration/latest_follower_arm.json')
     p.add_argument('--xml', type=Path, default=Path.home() / 'so101-lab/assets/so101/menagerie/so101.xml')
@@ -918,7 +970,7 @@ def main():
         rec = Recorder()
         teacher.speed = a.single_speed if a.single else 1.0
         n_cycles = 1 if a.single else a.loop
-        counts, fails, done, tries, view_fails = {}, 0, 0, [], 0
+        counts, fails, done, tries, view_fails, last_down = {}, 0, 0, [], 0, None
         for prev in sorted(a.out.glob('[0-9]*/ep_*/meta.json')):  # all earlier sessions on the robot
             m = json.loads(prev.read_text())
             counts[m['brick']] = counts.get(m['brick'], 0) + int(m['success'] and not m.get('slow'))
@@ -943,11 +995,17 @@ def main():
                 con.ask(f'{ex}\nClear the view (hands away), Enter: ')
                 continue
             view_fails = 0
+            if last_down is not None:  # the brick set down last cycle must be seen there again
+                near = [b for b in bricks if np.linalg.norm(b['xy'] - last_down) < 0.03]
+                if not near and not a.offline:
+                    con.ask(f'The brick set down at {np.round(last_down * 100, 1)} cm is not seen there (fell over, rolled into a '
+                            f'plate?): look, Enter goes on: ')
+                last_down = None
             usable = [b for b in bricks if b['why'] is None]
             usable.sort(key=lambda b: (counts.get(b['name'], 0), rng.random()))
             plan = None
             for b in usable:
-                for _ in range(4):  # another random start if this one has no clean plan
+                for _ in range(8):  # another random start if this one has no clean plan (~80 % plan at once)
                     try:
                         plan = teacher.plan(b, rng, centred=a.centred)
                         b['target'] = True
@@ -1001,14 +1059,14 @@ def main():
                     ask('  Enter: set the brick down at a free spot: ')
                 xy, yaw = teacher.set_down(arm, bricks, plate_xy, rng, plan['yaw'])
                 print(f'  set down at {np.round(xy * 100, 1)} cm', flush=True)
-                fails = 0
+                fails, last_down = 0, np.asarray(xy, float)
             else:
                 fails += 1
                 arm.move(np.append(arm.cmd[:5], kin.m100_to_ticks(np.r_[np.zeros(5), a.grip_open])[5]), 0.4)
             teacher.up_and_rest(arm, GRIP_CLOSE)
             done += 1
-            if fails >= 3:
-                con.ask('Three misses in a row: look at the bricks and the last pictures, Enter goes on: ')
+            if fails >= 2:
+                con.ask('Two misses in a row: look at the bricks and the last pictures, Enter goes on: ')
                 fails = 0
         bins = [(0, 0.5), (0.5, 2), (2, 3.01)]
         hist = {f'{lo:g}-{min(hi, 3):g} cm': f'{sum(1 for o, k in tries if lo <= o < hi and k)}/{sum(1 for o, _ in tries if lo <= o < hi)}' for lo, hi in bins}

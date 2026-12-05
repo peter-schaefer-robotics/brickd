@@ -61,6 +61,33 @@ die direkt über dem Stein. In den 103 Operator-Aufnahmen gibt es keine seitlich
 Ziel heute Abend: 60–80 erfolgreiche Griffe, mindestens 40. Rechnung: ca. 30 min Trockenlauf und Check, 15 min
 Einzelgriffe, 60–75 min Schleife bei etwa 15–30 s pro Zyklus.
 
+## Stand am Arm (5.12., 22:30–22:47)
+
+- **Check** (ein Stein, rot 2×2):
+  - 1 mm Versatz verschiebt den Stein im Handbild um etwa 3 px in x und 5 px in y.
+  - Der zentrierte Schwebepunkt lag 5 mm neben der Operator-Referenz. Ein Teil davon ist wohl Neigung: dort senkrecht,
+    bei den Operatoren 11°.
+- **Erster unbeaufsichtigter Griff: gehalten.** Start 2,8 cm daneben und −16° verdreht, Greifer danach 17,8 (die
+  Operatoren 17,5), danach frei abgelegt.
+- **Befund:**
+  - Beim seitlichen Fahren hängt der Ellbogen etwa 30 Ticks (2,7°) hinter dem Befehl her, auch bei halber
+    Geschwindigkeit. Das sind Last und Reibung bei 60 % Drehmoment; im Stillstand holt er auf.
+  - Die Backenspitzen fielen dadurch bis 11 mm unter den Plan, auf 2,2 cm, also unter die Steinoberkante.
+- **Konsequenzen im Skript:**
+  - Seitenkorrektur erst ab 4,0 cm, Ende 5 mm unter der Starthöhe, höchstens 3,5 cm/s.
+  - Stopp, wenn die Spitzen dabei unter 2,9 cm fallen.
+  - Die Neigung der Operatoren wird übernommen.
+  - Abgelegt wird nur dort, wo der nächste Start erreichbar ist.
+  - `--body-torque-pct` steht bereit, falls das Absacken bei voller Geschwindigkeit zu groß bleibt.
+- Die Handkamera liefert bei Abendlicht deutlich unter 30 Bilder pro Sekunde (25 % alte Bilder; in den
+  Operator-Aufnahmen wiederholen sich etwa 13 %). Der Build lässt bis 40 % zu.
+- **Unbeaufsichtigt:** `--auto` stellt keine Rückfragen. Alles, was einen Menschen bräuchte, beendet den Lauf
+  geparkt. `touch ~/ik_teacher/STOP` beendet ihn nach dem laufenden Zyklus, Strg+C oder ein Verbindungsabbruch
+  sofort (geparkt).
+  ```bash
+  ~/so101-vla-env/bin/python ~/ik_teacher/ik_teacher_collect.py --loop 20 --auto --go
+  ```
+
 ## Dateien
 
 | Datei | Zweck |

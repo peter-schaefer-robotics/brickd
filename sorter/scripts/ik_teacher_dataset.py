@@ -106,6 +106,8 @@ def select(sessions, a):
                 why = 'too short'
             elif m.get('stale_frames', 0) > a.max_stale * m.get('frames', 1):
                 why = 'camera frames older than 50 ms'
+            elif max(np.load(d / 'steps.npz')[k].max() for k in ('age_top', 'age_hand')) > a.max_age_ms / 1000:
+                why = f'a camera frame older than {a.max_age_ms:.0f} ms'
             if why:
                 skipped[why] = skipped.get(why, 0) + 1
             else:
@@ -330,6 +332,7 @@ def main():
     b.add_argument('--include-offline', action='store_true', help='for tests')
     b.add_argument('--max-tick-ms', type=float, default=60.0)
     b.add_argument('--min-frames', type=int, default=45)
+    b.add_argument('--max-age-ms', type=float, default=100.0, help='leave out episodes with an older camera frame')
     b.add_argument('--max-stale', type=float, default=0.4, help='share of ticks whose camera frame is older than 50 ms '
                    '(the hand camera gives ~16-30 fps in the evening light: 25 %% in the first grasp; the operators\' '
                    'hand video repeats ~13 %% of its frames)')
