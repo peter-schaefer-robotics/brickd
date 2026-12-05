@@ -1,0 +1,117 @@
+{
+ "what": "Top RealSense D415 colour camera of the real rig, robot-base frame (metres). Single source of truth for the sim top-camera pose (src/sim/real_align.py REAL_TOP_*) and for real top-down warps / markers. See so101-lab/docs/TOPDOWN_CONVENTION.md.",
+ "valid_from": "2026-12-05 ~15:00 CET (Studio 1280x720 sessions; camera moved vs. the 09:46 / build-68 pose)",
+ "source": "self-calibration on NoDepth_1705 eps 0-15 (scripts/brick_tex3d_studio.py calib): 240 carried-brick + 15 grasp points vs FK (follower cal 14:12), robust LSQ over pose, f, joint zero offsets, held-brick offset, video lag",
+ "size": [
+  1280,
+  720
+ ],
+ "K": [
+  [
+   801.3465637037885,
+   0.0,
+   639.5
+  ],
+  [
+   0.0,
+   801.3465637037885,
+   359.5
+  ],
+  [
+   0.0,
+   0.0,
+   1.0
+  ]
+ ],
+ "R_world_to_cam": [
+  [
+   -0.9975275515149988,
+   0.04481463145459465,
+   -0.05413347186427318
+  ],
+  [
+   0.06728162898099746,
+   0.8314781793983297,
+   -0.551468239870713
+  ],
+  [
+   0.020296954701496586,
+   -0.5537469512259438,
+   -0.8324375938398132
+  ]
+ ],
+ "t_world_to_cam": [
+  0.36416954054519113,
+  -0.09431207267292076,
+  0.673621646718142
+ ],
+ "C_world": [
+  0.35594,
+  0.43511,
+  0.52845
+ ],
+ "lookat_z0": [
+  0.36883,
+  0.08358,
+  0.0
+ ],
+ "up_world": [
+  -0.06728,
+  -0.83148,
+  0.55147
+ ],
+ "fovy_deg": 48.38,
+ "follower_calibration": "configs/calibration/follower_arm_2026-12-05_1412.json",
+ "video_lag_frames": -2,
+ "joint_zero_offsets_deg": [
+  -0.01,
+  0.56,
+  5.11,
+  -2.49,
+  3.84
+ ],
+ "held_brick_offset_m": [
+  -0.0007469139267894806,
+  0.00815927170607318,
+  -0.00979179627942016
+ ],
+ "residuals": {
+  "grasp": {
+   "n": 15,
+   "median_px": 15.2,
+   "median_mm": 14.9
+  },
+  "carry": {
+   "n": 240,
+   "median_px": 6.8,
+   "median_mm": 4.3
+  },
+  "release": {
+   "n": 12,
+   "median_px": 18.9,
+   "median_mm": 19.9
+  }
+ },
+ "caveats": [
+  "f=801 px is only weakly determined (fit flat over ~750-1050 px); D415 datasheet suggests ~925 px at 1280x720. Re-check with a known-height target or the depth session before trusting absolute heights.",
+  "Refit after any camera bump (residuals jump)."
+ ],
+ "sim_render": {
+  "lookat": [
+   0.24,
+   -0.02,
+   0.0
+  ],
+  "up": [
+   -0.06728,
+   -0.83148,
+   0.55147
+  ],
+  "fovy_deg": 43.15,
+  "size": [
+   640,
+   480
+  ],
+  "why": "Only the camera CENTRE (C_world) shapes the canonical z=0 top-down view (lean of objects above the table). The sim renders 4:3, the real camera is 16:9, so the sim camera keeps C_world but aims at the canonical window centre with a FOV that covers the whole window (+6% margin); after warp_top_down the sim view equals the real topdown_warp. Do NOT copy the real fovy/look-at into a 4:3 sim camera (it misses part of the window)."
+ }
+}
