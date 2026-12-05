@@ -1,0 +1,331 @@
+{
+  "saved_at_utc": "2026-12-05T00:52:37Z",
+  "project_id": "76f16744-544b-4bf2-8e39-edb9d00c30f4",
+  "studio_robots": [
+    {
+      "id": "d7c3976c-8931-4106-9f67-c021aba64df7",
+      "created_at": "2026-12-05T00:42:17Z",
+      "updated_at": "2026-12-05T00:42:17Z",
+      "name": "SO101 Leader",
+      "type": "SO101_Leader",
+      "payload": {
+        "connection_string": "/dev/ttyACM1",
+        "serial_number": "5C94082140",
+        "unit": "normalized",
+        "calibration": {
+          "shoulder_pan": {
+            "id": 1,
+            "drive_mode": 0,
+            "homing_offset": -1994,
+            "range_min": 947,
+            "range_max": 3373
+          },
+          "shoulder_lift": {
+            "id": 2,
+            "drive_mode": 0,
+            "homing_offset": -1128,
+            "range_min": 773,
+            "range_max": 3152
+          },
+          "elbow_flex": {
+            "id": 3,
+            "drive_mode": 0,
+            "homing_offset": 1079,
+            "range_min": 1005,
+            "range_max": 3192
+          },
+          "wrist_flex": {
+            "id": 4,
+            "drive_mode": 0,
+            "homing_offset": 1907,
+            "range_min": 907,
+            "range_max": 3238
+          },
+          "wrist_roll": {
+            "id": 5,
+            "drive_mode": 0,
+            "homing_offset": -1811,
+            "range_min": 174,
+            "range_max": 3972
+          },
+          "gripper": {
+            "id": 6,
+            "drive_mode": 0,
+            "homing_offset": 1625,
+            "range_min": 2007,
+            "range_max": 3199
+          }
+        }
+      }
+    },
+    {
+      "id": "a5075e63-f712-4d8a-94b4-b94214e7bb24",
+      "created_at": "2026-12-05T00:48:38Z",
+      "updated_at": "2026-12-05T00:48:38Z",
+      "name": "SO101 Follower",
+      "type": "SO101_Follower",
+      "payload": {
+        "connection_string": "/dev/ttyACM0",
+        "serial_number": "5C94084974",
+        "unit": "normalized",
+        "calibration": {
+          "shoulder_pan": {
+            "id": 1,
+            "drive_mode": 0,
+            "homing_offset": -1776,
+            "range_min": 738,
+            "range_max": 3467
+          },
+          "shoulder_lift": {
+            "id": 2,
+            "drive_mode": 0,
+            "homing_offset": 1878,
+            "range_min": 818,
+            "range_max": 3209
+          },
+          "elbow_flex": {
+            "id": 3,
+            "drive_mode": 0,
+            "homing_offset": 1727,
+            "range_min": 872,
+            "range_max": 3057
+          },
+          "wrist_flex": {
+            "id": 4,
+            "drive_mode": 0,
+            "homing_offset": -2001,
+            "range_min": 919,
+            "range_max": 3237
+          },
+          "wrist_roll": {
+            "id": 5,
+            "drive_mode": 0,
+            "homing_offset": 183,
+            "range_min": 7,
+            "range_max": 4065
+          },
+          "gripper": {
+            "id": 6,
+            "drive_mode": 0,
+            "homing_offset": 1631,
+            "range_min": 2027,
+            "range_max": 3522
+          }
+        }
+      }
+    }
+  ],
+  "studio_cameras": [
+    {
+      "id": "79a7a7f3-f1d5-4862-9f79-cb7a57302b7b",
+      "driver": "realsense",
+      "created_at": "2026-12-05T00:50:00Z",
+      "updated_at": "2026-12-05T00:50:00Z",
+      "name": "Top",
+      "fingerprint": {
+        "serial": "349222060289"
+      },
+      "hardware_name": "RealSense D415",
+      "payload": {
+        "width": 640,
+        "height": 480,
+        "fps": 30,
+        "depth_range_min": 0.3,
+        "depth_range_max": 3.0,
+        "output_type": "color"
+      }
+    },
+    {
+      "id": "8cd0589e-624b-46b5-80f1-081463775ac4",
+      "driver": "realsense",
+      "created_at": "2026-12-05T00:50:19Z",
+      "updated_at": "2026-12-05T00:50:19Z",
+      "name": "Side",
+      "fingerprint": {
+        "serial": "243722064945"
+      },
+      "hardware_name": "RealSense D415",
+      "payload": {
+        "width": 640,
+        "height": 480,
+        "fps": 30,
+        "depth_range_min": 0.3,
+        "depth_range_max": 3.0,
+        "output_type": "color"
+      }
+    },
+    {
+      "id": "0d8b31ed-86c8-4685-acdc-8ff355659f00",
+      "driver": "usb_camera",
+      "created_at": "2026-12-05T00:50:31Z",
+      "updated_at": "2026-12-05T00:50:31Z",
+      "name": "Hand",
+      "fingerprint": {
+        "bus": "usb-0000:00:14.0-3.4.3",
+        "index": 5,
+        "sensor": "",
+        "serial": "SN0001"
+      },
+      "hardware_name": "Innomaker-U20CAM-1080p-S1: Inno",
+      "payload": {
+        "width": 640,
+        "height": 480,
+        "fps": 30,
+        "exposure": null,
+        "gain": null
+      }
+    }
+  ],
+  "studio_environments": [
+    {
+      "id": "9227a323-8e09-4b48-9e1c-cf8d596419ec",
+      "created_at": "2026-12-05T00:50:50Z",
+      "updated_at": "2026-12-05T00:50:50Z",
+      "name": "Build",
+      "robots": [
+        {
+          "robot_id": "a5075e63-f712-4d8a-94b4-b94214e7bb24",
+          "tele_operator": {
+            "type": "robot",
+            "robot_id": "d7c3976c-8931-4106-9f67-c021aba64df7"
+          }
+        }
+      ],
+      "cameras": [
+        {
+          "camera_id": "0d8b31ed-86c8-4685-acdc-8ff355659f00"
+        },
+        {
+          "camera_id": "79a7a7f3-f1d5-4862-9f79-cb7a57302b7b"
+        },
+        {
+          "camera_id": "8cd0589e-624b-46b5-80f1-081463775ac4"
+        }
+      ]
+    }
+  ],
+  "servo_eeprom": {
+    "5C94082140": {
+      "device": "/dev/ttyACM1",
+      "robot_name": "SO101 Leader",
+      "joints": {
+        "shoulder_pan": {
+          "id": 1,
+          "range_min": 947,
+          "range_max": 3373,
+          "homing_offset": -1994,
+          "homing_offset_raw": 4042,
+          "present_position": 1930,
+          "comm_ok": true
+        },
+        "shoulder_lift": {
+          "id": 2,
+          "range_min": 773,
+          "range_max": 3152,
+          "homing_offset": -1128,
+          "homing_offset_raw": 3176,
+          "present_position": 2944,
+          "comm_ok": true
+        },
+        "elbow_flex": {
+          "id": 3,
+          "range_min": 1005,
+          "range_max": 3192,
+          "homing_offset": 1079,
+          "homing_offset_raw": 1079,
+          "present_position": 1742,
+          "comm_ok": true
+        },
+        "wrist_flex": {
+          "id": 4,
+          "range_min": 907,
+          "range_max": 3238,
+          "homing_offset": 1907,
+          "homing_offset_raw": 1907,
+          "present_position": 1390,
+          "comm_ok": true
+        },
+        "wrist_roll": {
+          "id": 5,
+          "range_min": 174,
+          "range_max": 3972,
+          "homing_offset": -1811,
+          "homing_offset_raw": 3859,
+          "present_position": 3850,
+          "comm_ok": true
+        },
+        "gripper": {
+          "id": 6,
+          "range_min": 2007,
+          "range_max": 3199,
+          "homing_offset": 1625,
+          "homing_offset_raw": 1625,
+          "present_position": 2199,
+          "comm_ok": true
+        }
+      },
+      "mismatches": []
+    },
+    "5C94084974": {
+      "device": "/dev/ttyACM0",
+      "robot_name": "SO101 Follower",
+      "joints": {
+        "shoulder_pan": {
+          "id": 1,
+          "range_min": 738,
+          "range_max": 3467,
+          "homing_offset": -1776,
+          "homing_offset_raw": 3824,
+          "present_position": 1769,
+          "comm_ok": true
+        },
+        "shoulder_lift": {
+          "id": 2,
+          "range_min": 818,
+          "range_max": 3209,
+          "homing_offset": 1878,
+          "homing_offset_raw": 1878,
+          "present_position": 3200,
+          "comm_ok": true
+        },
+        "elbow_flex": {
+          "id": 3,
+          "range_min": 872,
+          "range_max": 3057,
+          "homing_offset": 1727,
+          "homing_offset_raw": 1727,
+          "present_position": 1195,
+          "comm_ok": true
+        },
+        "wrist_flex": {
+          "id": 4,
+          "range_min": 919,
+          "range_max": 3237,
+          "homing_offset": -2001,
+          "homing_offset_raw": 4049,
+          "present_position": 949,
+          "comm_ok": true
+        },
+        "wrist_roll": {
+          "id": 5,
+          "range_min": 7,
+          "range_max": 4065,
+          "homing_offset": 183,
+          "homing_offset_raw": 183,
+          "present_position": 3937,
+          "comm_ok": true
+        },
+        "gripper": {
+          "id": 6,
+          "range_min": 2027,
+          "range_max": 3522,
+          "homing_offset": 1631,
+          "homing_offset_raw": 1631,
+          "present_position": 2270,
+          "comm_ok": true
+        }
+      },
+      "mismatches": []
+    }
+  }
+}
