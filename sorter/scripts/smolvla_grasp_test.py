@@ -75,6 +75,9 @@ SURVEY = np.array([60.0, -60.0, 40.0, 0.0, -2.1])
 # where the recorded grasps were (gripper frame when the leader closed, middle half): x 24.8-31.7 cm out from the base's
 # turning axis, y -4.5..3.1 cm; nearer the base the arm's pose is outside what the policy saw (trials at x 16-20 failed)
 TRAIN_AREA = 'x 23-33 cm from the base\'s turning axis, at most 6 cm to the side'
+# where the simulation-trained s4 grasps well (sort run 2026-12-05 22:39-22:59, 30 tries): x 21-28 cm, |y| <= 6.5 cm
+# 14 of 17 held; outside 6 of 13 (x >= 29: 3 of 7, the start is often out of reach with the tool near vertical)
+S4_AREA = 'x 21-28 cm from the base\'s turning axis, at most 6.5 cm to the side'
 SIM_GRIP = (-0.17, 1.745)  # the simulator's gripper joint range (rad), laid linearly onto the real 0..100:
 #                            the operators' open 32-35 -> 0.45-0.50 rad (the sim's grasp opening 0.45), closed 0-2 -> -0.13
 # Tick of the simulator's joint zero: the runner's FK convention (the same menagerie so101.xml; its gripper lies on the
@@ -344,6 +347,9 @@ def main():
                    help='fallback without a policy: IK straight down, close, up; scripted release (same loop, same sorting)')
     p.add_argument('--release', default='policy', choices=('policy', 'script'),
                    help='--sort: release by the policy (falls back to script after 2 failures) or always by script')
+    p.add_argument('--any-zone', action='store_true',
+                   help='s4: also try bricks outside its work zone (x 21-28 cm, at most 6.5 cm to the side); by default '
+                        'they are named once ("please move") and left alone')
     p.add_argument('--no-rescue-close', action='store_true',
                    help='never close by script when the policy hovers low without closing (for comparing policies)')
     p.add_argument('--sort', action='store_true',
@@ -420,7 +426,11 @@ def main():
     new = not a.log.exists()
     trial, missed, records = 0, [], []
     release_state = {'mode': 'script' if a.scripted else a.release, 'policy_fails': 0}
-    exhausted_said = False
+    exhausted_said, unreach_key = False, None  # say each 'tried out' / 'out of reach' state once, not every 3 s
+    area = S4_AREA if pol.sim and not a.scripted else TRAIN_AREA
+    in_area = ((lambda x_, y_: 0.21 <= x_ <= 0.28 and abs(y_) <= 0.065) if pol.sim and not a.scripted
+               else (lambda x_, y_: 0.23 <= x_ <= 0.33 and abs(y_) <= 0.06))
+    zone_only = pol.sim and not a.scripted and not a.any_zone  # s4 held 14 of 17 inside its zone, 6 of 13 outside
     survey = not a.teleop and not a.no_survey  # look for the brick from the survey pose, not from rest
     centre = not a.teleop and not a.no_centre and (not pol.sim or a.scripted)  # centre the start on the hand picture
     at_survey = False
@@ -661,8 +671,9 @@ def main():
                       f'(leader trigger), at the start height of its training ({hint}). Enter when it is there:', flush=True)
                 teleop_until_enter(arm, leader, a.hz, a.teleop_step_deg, hint)  # the follower now holds this pose
             else:
-                print(f'\n[trial {trial}] waiting for one brick lying still in front of the base ({TRAIN_AREA}; '
-                      'nothing else colourful there). Ctrl+C ends.', flush=True)
+                if unreach_key is None:
+                    print(f'\n[trial {trial}] waiting for one brick lying still in front of the base ({area}; '
+                          'nothing else colourful there). Ctrl+C ends.', flush=True)
                 bricks, top, td, plates = wait_for_brick()  # the arm is up and turned away (or parked): it hides nothing
                 seen = {a.map: bricks[0] if bricks else None}
                 for name, v in views.items():  # where the other maps put it, for the web view
@@ -687,7 +698,23 @@ def main():
                     trial -= 1
                     continue
                 exhausted_said = False
-                bricks = sorted(left, key=tried)  # fewest misses first, then nearest the middle
+                if zone_only:  # s4: only bricks in its work zone are tried; the others are named once, not tried
+                    inside = [c for c in left if in_area(*c['xy'])]
+                    if not inside:
+                        key = ('zone',) + tuple(sorted((round(c['xy'][0] * 100), round(c['xy'][1] * 100)) for c in left))
+                        if key != unreach_key:
+                            print(f'  outside the work zone ({area}), please move: '
+                                  + '; '.join(iks.describe(c) for c in left), flush=True)
+                        unreach_key = key
+                        time.sleep(3.0)
+                        trial -= 1
+                        continue
+                    if len(inside) < len(left) and unreach_key is None:
+                        print('  not tried, outside the work zone: '
+                              + '; '.join(iks.describe(c) for c in left if not in_area(*c['xy'])), flush=True)
+                    left = inside
+                mid = np.array([0.245, 0.0]) if pol.sim and not a.scripted else np.array([0.28, 0.0])  # s4 grasps best at x 21-28
+                bricks = sorted(left, key=lambda c: (tried(c), float(np.linalg.norm(c['xy'] - mid))))  # fewest misses, then nearest its middle
                 for i_b, cand in enumerate(bricks):  # the brick nearest the middle that the arm can start over
                     plan = iks.plan_start(solver, cand, pol.sim and not a.scripted, arm.ticks(ss.LOAD, g0), offset,
                                           np.array(a.shift_cm) / 100, a.brick_height_mm / 1000)
@@ -710,22 +737,28 @@ def main():
                     trial -= 1
                     continue
                 b = bricks[0]
-                if len(bricks) > 1:
+                key = tuple(sorted((round(c['xy'][0] * 100), round(c['xy'][1] * 100)) for c in bricks))
+                quiet = plan['err_mm'] > 10 and key == unreach_key  # the same unreachable bricks as 3 s ago
+                if len(bricks) > 1 and not quiet:
                     print(f'  {len(bricks)} bricks seen, taking the nearest to the middle that can be reached: '
                           + '; '.join(iks.describe(x) for x in bricks))
                 if not pol.sim and not a.brick:
                     prompt = prompt_for([b['colour'], b['shape']])
-                print(f'  {iks.describe(b)}\n  start: gripper frame at {np.round(plan["target"] * 100, 1)} cm, IK error '
-                      f'{plan["err_mm"]:.1f} mm, tool {plan["tilt_deg"]:.0f} deg off vertical; prompt "{prompt}"', flush=True)
+                if not quiet:
+                    print(f'  {iks.describe(b)}\n  start: gripper frame at {np.round(plan["target"] * 100, 1)} cm, IK error '
+                          f'{plan["err_mm"]:.1f} mm, tool {plan["tilt_deg"]:.0f} deg off vertical; prompt "{prompt}"', flush=True)
                 if plan['err_mm'] > 10:
-                    print('  the start is out of the arm\'s reach with the tool down: lay the brick nearer the middle '
-                          f'({TRAIN_AREA}).', flush=True)
+                    if not quiet:
+                        print('  the start is out of the arm\'s reach with the tool down: lay the brick nearer the middle '
+                              f'({area}). Waiting until the bricks change.', flush=True)
+                    unreach_key = key
                     time.sleep(3.0)
                     trial -= 1
                     continue
+                unreach_key = None
                 x, y = b['xy']
-                if not (0.23 <= x <= 0.33 and abs(y) <= 0.06):
-                    print(f'  note: outside where the recorded grasps were ({TRAIN_AREA}; here x {x * 100:.0f}, '
+                if not in_area(x, y):
+                    print(f'  note: outside where it grasps well ({area}; here x {x * 100:.0f}, '
                           f'y {y * 100:.0f} cm)', flush=True)
                 arm.move(arm.ticks(ss.LOAD, g0), 1.8)  # up in front first
                 at_survey = False

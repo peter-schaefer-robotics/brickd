@@ -91,6 +91,7 @@ TRANSIT_MIN_Z = 0.046    # m: jaw tips on the joint moves with a brick (+ BRICK_
 #                          measured the tips up to 11 mm under the plan while moving (the elbow trails at 60 % torque):
 #                          then the brick's bottom still clears a standing brick (2.4 cm) by ~1 cm
 SAG_ALLOWED = 0.015      # m: a joint move stops if the measured tips fall this far under its planned lowest point
+HALF_LONG = {'2x2': 0.0159, '1x2': 0.0159, '2x4': 0.0318}   # m, half the long side of an upright Duplo brick
 CONTACT_Z = 0.034        # m: a stalled descent counts as contact only below this (a brick's top with studs: 2.4 cm)
 SAG_MAX_TICKS = 60.0     # the sag correction per joint at most (~5 deg)
 GRIP_DROP = 2.0          # m100: the held reading may fall this much (the relaxed goal is 3 under it: a lost brick
@@ -386,8 +387,8 @@ def detect(top_rgb, view, hull, a, done, misses):
     """Bricks on the table with why they are left alone (None = usable), and the plates."""
     found, _, _ = iks.find_bricks(top_rgb, view, iks.BRICK_HEIGHT)
     plates = plates_in(top_rgb, view)
-    for b in found:
-        b['r'] = max(b['size_mm']) / 2000.0  # half the long side, m
+    for b in found:  # half the long side, m: nominal Duplo sizes (the oblique view adds the side faces: a 2x2 reads
+        b['r'] = HALF_LONG.get(b['shape'], max(b['size_mm']) / 2000.0)  # 43-47 mm instead of 32)
     for b in found:
         xy, why = b['xy'], None
         if any(inside(pl['poly'], xy) > -0.02 for pl in plates):
@@ -865,6 +866,7 @@ def run(a):
         say(f'top camera: moved {view.moved:.1f} px against the reference view ({view.inliers} features), corrected'
             + (f'; {view.note}' if view.note else ''))
         cv2.imwrite(str(a.out / 'runs' / f'{run_id}_top.jpg'), annotate(top, view, found, plates, hull))
+        cv2.imwrite(str(a.out / 'runs' / f'{run_id}_top_raw.png'), cv2.cvtColor(top, cv2.COLOR_RGB2BGR))
         say(f'{len(found)} bricks seen, {len(usable)} to take; plates: '
             + (', '.join(f"{pl['colour']} at {np.round(pl['xy'] * 100, 1)} cm" for pl in plates) or 'none'))
         for b in found:
