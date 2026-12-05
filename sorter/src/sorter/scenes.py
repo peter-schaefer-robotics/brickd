@@ -43,11 +43,28 @@ def _vec(e, key):
     return np.array([float(x) for x in e.get(key).split()])
 
 
-def station_config(cfg):
-    """The lab config with the side camera moved to the station (and the third, blue bin on, as in the sorter)."""
+# Where the overhead camera stands. "corner": the kit's RealSense D415 on a tall desk mount at the front corner of
+# the table, looking back at the workspace (the pose fitted on the real kit, now the default in
+# configs/sim_env.yaml: 640x480, vertical field of view 43.4 degrees). "overhead": straight down above the middle of
+# the table, the sorter's earlier view; it needs a boom over the table, which the kit does not have.
+CAMERA_PROFILES = {
+    'corner': {},
+    'overhead': {'top': {'pos': [0.24, 0, 0.68], 'xyaxes': [1, 0, 0, 0, 1, 0], 'fovy': 52}},
+}
+CAMERA_PROFILE = 'corner'
+# The station camera is the kit's 2K webcam (it can focus at 10 cm; the D415 has a fixed focus and blurs there). Its
+# exact model is unknown, so its vertical field of view is an assumption to set on the real setup.
+STATION_FOVY = 55
+
+
+def station_config(cfg, profile=None):
+    """The lab config with the side camera moved to the station (and the third, blue bin on, as in the sorter), the
+    overhead camera as in the camera profile (default CAMERA_PROFILE)."""
     cfg = copy.deepcopy(cfg)
     cfg['bins']['structural_bin'] = True
-    cfg['cameras']['inspect'] = {'pos': STATION_CAMERA.tolist(), 'target': STATION.tolist(), 'fovy': 55}
+    cfg['bins']['random_colors'] = False  # the sorter tells the boxes apart by colour (the VLA bench draws them at random)
+    cfg['cameras'].update(copy.deepcopy(CAMERA_PROFILES[profile or CAMERA_PROFILE]))
+    cfg['cameras']['inspect'] = {'pos': STATION_CAMERA.tolist(), 'target': STATION.tolist(), 'fovy': STATION_FOVY}
     return cfg
 
 
