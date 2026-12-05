@@ -1043,10 +1043,23 @@ def plan_for(teacher, mv, b, rng):
     (None, why)."""
     brick = {'name': f"{b['colour']} {b['shape']}", 'colour': b['colour'], 'xy': np.asarray(b['xy'], float),
              'yaw_long': float(b['yaw']), 'px': b['px']}
-    try:
-        plan = teacher.plan(brick, rng, centred=True)
-    except ValueError as ex:
-        return None, str(ex)
+    # The plan takes its IK seed and its jaw direction (of the symmetric ones) from the nearest operator grasp. For a
+    # red 2x2 at (22.9, -1.2) cm at 23:34 that direction needed an IK branch change in the piece (a 5.2 deg joint step,
+    # refused); the next nearest grasp's direction (still square to the brick) gave 0.8 deg. So try the 4 nearest.
+    plan, why = None, ''
+    near = np.argsort(np.linalg.norm(teacher.seed_xy - brick['xy'], axis=1))[:4]
+    for i in near:
+        teacher.seed = lambda xy_, key='q_close', i=int(i): (np.array(teacher.seeds[i][key]), teacher.seeds[i])
+        try:
+            plan = teacher.plan(brick, rng, centred=True)
+            plan['seed_rank'] = int(np.where(near == i)[0][0])
+            break
+        except ValueError as ex:
+            why = why or str(ex)
+        finally:
+            del teacher.seed  # the class's own method again
+    if plan is None:
+        return None, why
     kin = mv.kin
     qh, down = plan['approach']
     high = kin.rad5_to_ticks(qh, 0.0)
