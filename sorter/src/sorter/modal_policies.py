@@ -1,0 +1,147 @@
+"""Record skill demonstrations and train ACT / SmolVLA policies on Modal (the platform Physical AI Studio trains on).
+
+    modal run src/sorter/modal_policies.py --record-skills grasp,release,full --episodes 300
+    modal run src/sorter/modal_policies.py --train-runs grasp:act,release:act,grasp+release:smolvla,full:smolvla
+
+Recording runs the scripted skills of src/sorter/demos.py in the lab simulation on parallel CPU containers (software
+OpenGL); only successful demonstrations are kept. Training converts them to LeRobot v3 datasets and runs lerobot-train
+(LeRobot 0.4.4, as in the lab's training wrapper) on a GPU. Checkpoints come back to runs/policies/<run>/.
+"""
+import json
+import pickle
+import subprocess
+from pathlib import Path
+
+import modal
+
+GPU, VOLUME = ['L4', 'A10G'], 'so101-vision'   # the cheap ones (budget)
+LAB = Path(__file__).resolve().parents[2] if modal.is_local() else Path('/root/lab')
+app = modal.App('so101-policies')
+volume = modal.Volume.from_name(VOLUME, create_if_missing=True)
+lab_files = lambda image: (image.add_local_dir(LAB / 'src', '/root/lab/src', ignore=['**/__pycache__'])
+                           .add_local_dir(LAB / 'configs', '/root/lab/configs')
+                           .add_local_dir(LAB / 'assets/so101/menagerie', '/root/lab/assets/so101/menagerie'))
+render_image = lab_files(modal.Image.debian_slim(python_version='3.12')
+                         .apt_install('libosmesa6', 'libglib2.0-0', 'libgl1')
+                         .uv_pip_install('mujoco==3.3.7', 'gymnasium', 'numpy', 'scipy', 'pyyaml', 'opencv-python-headless', 'PyOpenGL', 'pillow')
+                         .env({'MUJOCO_GL': 'osmesa', 'PYOPENGL_PLATFORM': 'osmesa'}))
+train_image = lab_files(modal.Image.debian_slim(python_version='3.12')
+                        .apt_install('libgl1', 'libglib2.0-0', 'ffmpeg')
+                        .uv_pip_install('torch==2.10.0', 'torchvision==0.25.0', 'lerobot[smolvla]==0.4.4', 'opencv-python-headless', 'pyyaml'))
+COLOR_TRANSFORMS = {  # as in src/training/train_smolvla.py
+    'brightness': {'weight': 1.0, 'type': 'ColorJitter', 'kwargs': {'brightness': [0.8, 1.2]}},
+    'contrast': {'weight': 1.0, 'type': 'ColorJitter', 'kwargs': {'contrast': [0.8, 1.2]}},
+    'saturation': {'weight': 1.0, 'type': 'ColorJitter', 'kwargs': {'saturation': [0.6, 1.4]}},
+    'hue': {'weight': 1.0, 'type': 'ColorJitter', 'kwargs': {'hue': [-0.04, 0.04]}},
+    'sharpness': {'weight': 1.0, 'type': 'SharpnessJitter', 'kwargs': {'sharpness': [0.6, 1.4]}},
+}
+POLICY_ARGS = {  # starting presets after the lab's configs/act_local_grasp.yaml and configs/smolvla_multitask.yaml
+    'act': {'policy.type': 'act', 'policy.chunk_size': 20, 'policy.n_action_steps': 5, 'steps': 20000, 'batch_size': 16},
+    'smolvla': {'policy.path': 'lerobot/smolvla_base', 'policy.chunk_size': 50, 'policy.n_action_steps': 20, 'policy.max_state_dim': 32,
+                'policy.max_action_dim': 32, 'policy.train_expert_only': True, 'policy.train_state_proj': True, 'steps': 6000, 'batch_size': 32},
+}
+
+
+def train_args(run, root, policy, out, device, steps=None):
+    """lerobot-train arguments for one run on the dataset at `root` (also used for a local smoke test)."""
+    args = dict(POLICY_ARGS[policy])
+    if steps:
+        args['steps'] = steps
+    args.update({'dataset.repo_id': f'local/sorter_{run}', 'dataset.root': str(root), 'dataset.video_backend': 'pyav',
+                 'output_dir': out, 'policy.device': device, 'policy.push_to_hub': False, 'wandb.enable': False,
+                 'num_workers': 4, 'save_freq': args['steps'],
+                 # the lab's photometric augmentation (no crops: they would break the camera geometry)
+                 'dataset.image_transforms.enable': True, 'dataset.image_transforms.max_num_transforms': 2,
+                 'dataset.image_transforms.tfs': COLOR_TRANSFORMS})
+    if policy == 'smolvla':  # the lab's camera slots: camera1 = overhead, camera2 = wrist
+        features = json.loads((Path(root) / 'meta/info.json').read_text())['features']
+        keys = {k: f'observation.images.camera{1 if k.endswith("top") else 2}' for k in features if k.startswith('observation.images.')}
+        ins = {'observation.state': {'type': 'STATE', 'shape': [features['observation.state']['shape'][0]]}}
+        ins.update({v: {'type': 'VISUAL', 'shape': features[k]['shape']} for k, v in keys.items()})
+        args.update({'rename_map': keys, 'policy.input_features': ins, 'policy.use_amp': device == 'cuda',
+                     'policy.scheduler_decay_steps': args['steps'], 'policy.scheduler_warmup_steps': min(500, args['steps'])})
+    val = lambda v: json.dumps(v, separators=(',', ':')) if isinstance(v, (dict, list, bool)) else str(v)
+    return [f'--{k}={val(v)}' for k, v in args.items()]
+
+
+def prune_cameras(checkpoint):
+    """Keep only the camera slots a SmolVLA run was trained on. The base checkpoint lists three; the unused ones
+    carry no weights (one shared vision encoder) but the lab's PolicyRunner and OpenVINO export expect every
+    listed camera as an input."""
+    checkpoint = Path(checkpoint)
+    pre = json.loads((checkpoint / 'policy_preprocessor.json').read_text())
+    used = {v for step in pre['steps'] if step.get('registry_name') == 'rename_observations_processor'
+            for v in step['config']['rename_map'].values()}
+    drop = lambda features: {k: v for k, v in features.items() if not k.startswith('observation.images.') or k in used}
+    cfg = json.loads((checkpoint / 'config.json').read_text())
+    cfg['input_features'] = drop(cfg['input_features'])
+    (checkpoint / 'config.json').write_text(json.dumps(cfg, indent=4))
+    for step in pre['steps']:
+        if step.get('registry_name') == 'normalizer_processor':
+            step['config']['features'] = drop(step['config']['features'])
+    (checkpoint / 'policy_preprocessor.json').write_text(json.dumps(pre, indent=2))
+
+
+@app.function(image=render_image, cpu=4.0, memory=4096, volumes={'/vol': volume}, timeout=3600)
+def record(skill: str, start: int, count: int):
+    """Record `count` successful demonstrations (trying seeds from `start`) into one file on the volume."""
+    import sys
+    sys.path.insert(0, '/root/lab')
+    from src.sorter.demos import record_episode
+    episodes, seed = [], start
+    while len(episodes) < count and seed < start + 4 * count:
+        ep = record_episode(skill, seed)
+        seed += 1
+        if ep:
+            episodes.append(ep)
+    out = Path(f'/vol/demos/{skill}/{start:06d}.pkl')
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(pickle.dumps(episodes))
+    volume.commit()
+    return len(episodes), seed - start
+
+
+@app.function(image=train_image, gpu=GPU, cpu=4.0, memory=16384, volumes={'/vol': volume}, timeout=3 * 3600)
+def train(run: str, skills: list[str], policy: str):
+    """Build a LeRobot dataset from the skills' demonstrations and train one policy on it."""
+    import sys
+    sys.path.insert(0, '/root/lab')
+    from src.sorter.demos import to_lerobot
+    volume.reload()
+    episodes = [e for s in skills for f in sorted(Path(f'/vol/demos/{s}').glob('*.pkl')) for e in pickle.loads(f.read_bytes())]
+    root, kind = Path(f'/tmp/ds_{run}'), 'full' if skills == ['full'] else 'grasp'
+    to_lerobot(episodes, root, f'local/sorter_{run}', kind)
+    subprocess.run(['lerobot-train', *train_args(run, root, policy, f'/tmp/out_{run}', 'cuda')], check=True)
+    import shutil
+    last = Path(f'/tmp/out_{run}/checkpoints/last/pretrained_model')
+    dest = Path(f'/vol/runs/policies/{run}')
+    shutil.rmtree(dest, ignore_errors=True)
+    shutil.copytree(last.resolve(), dest)
+    if policy == 'smolvla':
+        prune_cameras(dest)
+    (dest / 'demos.json').write_text(json.dumps({'skills': skills, 'episodes': len(episodes), 'frames': sum(len(e['frames']) for e in episodes)}))
+    volume.commit()
+    return len(episodes)
+
+
+@app.local_entrypoint()
+def main(record_skills: str = '', episodes: int = 300, per_worker: int = 10, train_runs: str = '', download: bool = True):
+    """--record-skills grasp,release,full; --train-runs grasp:act,grasp+release:smolvla (run = skills joined by +)."""
+    for skill in filter(None, record_skills.split(',')):
+        jobs = [(skill, 60000 + 1000 * i, per_worker) for i in range(episodes // per_worker)]
+        got = list(record.starmap(jobs))
+        print(f'{skill}: {sum(g for g, _ in got)} demonstrations from {sum(t for _, t in got)} tries', flush=True)
+    runs = [r.split(':') for r in filter(None, train_runs.split(','))]
+    handles = [train.spawn(f'{skills.replace("+", "_")}_{policy}', skills.split('+'), policy) for skills, policy in runs]
+    for (skills, policy), h in zip(runs, handles):
+        print(f'{skills} {policy}: trained on {h.get()} demonstrations', flush=True)
+    if download and runs:
+        out = LAB / 'runs' / 'policies'
+        for entry in volume.listdir('runs/policies', recursive=True):
+            if entry.type == modal.types.FileEntryType.FILE:
+                target = out / Path(entry.path.lstrip('/')).relative_to('runs/policies')
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open('wb') as f:
+                    for chunk in volume.read_file(entry.path.lstrip('/')):
+                        f.write(chunk)
+        print(f'downloaded to {out}')
