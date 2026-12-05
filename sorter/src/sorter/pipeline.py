@@ -605,6 +605,8 @@ class Sorter:
         p = node['pos_3d']
         if 'grasp' in self.skills and (self.vla_tries < VLA_TRIES or not VLA_FALLBACK):  # learned grasp, its demos' start pose
             self.vla_tries += 1
+            if hasattr(self.skills['grasp'], 'condition'):  # main's PICK (src/sorter/main_vla.py)
+                return self.main_pick(node)
             self.demo_start(node)
 
             def guard():  # the safe region: near the brick, above the table
@@ -644,6 +646,34 @@ class Sorter:
         self.arm.follow_line(self.e.xyz + [0, 0, .056], None, self.closed, vertical_weight=.012)
         self.close_jaws(self.arm.command())
         return self.holding()
+
+    def main_pick(self, node):
+        """main's PICK (src/sorter/main_vla.py) from the parked pose, where its episodes start, until the brick is held
+        45 mm up. It starts far from the brick, so only the table stops it early."""
+        p, skill = node['pos_3d'], self.skills['grasp']
+        self.arm.move_joints(self.e.cfg['robot']['home'])
+        skill.condition(self, node=node)
+        skill.run(self, lambda: self.gripping() and self.e.xyz[2] > p[2] + .045, 360,
+                  guard=lambda: 'too low' if self.e.xyz[2] < .004 else None)
+        q = self.arm.command()
+        q[-1] = self.closed
+        self.close_jaws(q)
+        ok = self.holding()
+        self.events.append(('main pick', 'ok' if ok else f'failed ({skill.stopped or "not holding"})'))
+        return ok
+
+    def main_place(self, role):
+        """main's PLACE (src/sorter/main_vla.py) from where the arm is after the station: it carries the brick to the
+        circled box itself and lets go. True once the jaws are open above the box."""
+        skill, xy = self.skills['release'], self.drop_point(role)
+        self.stop_watch()
+        skill.condition(self, box=role)
+        ok = skill.run(self, lambda: self.e.q[5] > self.grasp_open - .1 and np.linalg.norm(self.e.xyz[:2] - xy) < VLA_RADIUS,
+                       360, guard=lambda: 'too low' if self.e.xyz[2] < .004 else None)
+        self.events.append(('main place', 'ok' if ok else f'failed ({skill.stopped})'))
+        if not ok and VLA_FALLBACK:
+            self.events.append(('fallback', 'scripted carry'))
+        return ok
 
     def grasp_opening(self, node):
         """(jaw opening, unit vector towards the moving jaw, unit vector along the fingers' width), with the gripper
@@ -818,6 +848,8 @@ class Sorter:
 
     def carry(self, role):
         """Transport to the box at carry height, check the box, lower, release, retreat."""
+        if hasattr(self.skills.get('release'), 'condition') and (self.main_place(role) or not VLA_FALLBACK):
+            return  # main's PLACE carried and let go itself
         spec = self.bins[role]
         xy = self.drop_point(role)
         path = [[*self.e.xyz[:2], CARRY_HEIGHT], [.225, self.e.xyz[1], CARRY_HEIGHT], [*xy, CARRY_HEIGHT]]
@@ -1101,7 +1133,7 @@ class Sorter:
                             triage_seen=node.get('triage_seen'), signal=self.signal, faces=self.face_views[faces_before:],
                             views=[v[:2] if v else None for v in views], decision=final, box=role, instruction=self.instruction,
                             skills={k: sum(e[0] == k and str(e[1]).startswith('ok') for e in self.events[first_event:])
-                                    for k in ('vla grasp', 'vla release')},
+                                    for k in ('vla grasp', 'vla release', 'main pick', 'main place')},
                             fallbacks=sum(e[0] == 'fallback' for e in self.events[first_event:]),
                             slips=sum(e[0] == 'lost' for e in self.events[first_event:]), seconds=round(float(self.e.data.time - t0), 1)))
             self.log(f"  brick at {np.round(node['pos_3d'][:2], 3)}: {final} -> {role} ({log[-1]['seconds']} s)")

@@ -4,6 +4,7 @@
     modal run src/sorter/modal_eval.py::main --models vision_v5 --first-seed 94000 --scenes 6 --disturb pull --out runs/sorter_v5_pull
     modal run src/sorter/modal_eval.py::main --models vision_v5 --variant A --policy grasp_release_smolvla_v2 --out runs/sorter_v5_A
     modal run src/sorter/modal_eval.py::main --models vision_v5b --disturb drop --near-boxes 2 --in-box 1 --out runs/sorter_boxes
+    modal run src/sorter/modal_eval.py::main_bench_main   # main's bench SmolVLA onto the volume (src/sorter/main_vla.py)
 
 The vision models (runs/<models>/) and SmolVLA checkpoints (runs/policies/<policy>/) are read from the volume
 "so101-vision"; rendering uses software OpenGL. Each container sorts one scene with src.sorter.run.run_scene and
@@ -28,14 +29,28 @@ image = (modal.Image.debian_slim(python_version='3.12')
          .add_local_dir(LAB / 'src', '/root/lab/src', ignore=['**/__pycache__'])
          .add_local_dir(LAB / 'configs', '/root/lab/configs')
          .add_local_dir(LAB / 'assets/so101/menagerie', '/root/lab/assets/so101/menagerie'))
+# main's bench VLA (src/sorter/main_vla.py) was trained with a newer LeRobot from GitHub, whose checkpoints
+# 0.4.4 cannot read; its scenes run in this image (scene_main). torch stays at the sorter's 2.10: with the 2.15 that
+# LeRobot pulls in by itself, the scenes crashed (SIGSEGV).
+LEROBOT_MAIN = 'aa2cdaeffedf0919f8a9e3ca26fa21d5fdbb3cea'
+image_main = (modal.Image.debian_slim(python_version='3.12')
+              .apt_install('libosmesa6', 'libglib2.0-0', 'libgl1', 'ffmpeg', 'git')
+              .uv_pip_install('mujoco==3.3.7', 'gymnasium', 'numpy', 'scipy', 'pyyaml', 'opencv-python-headless', 'PyOpenGL',
+                              'pillow', 'ultralytics==8.4.220', 'openvino==2026.3.1', 'torch==2.10.0', 'torchvision==0.25.0',
+                              f'lerobot[smolvla] @ git+https://github.com/huggingface/lerobot.git@{LEROBOT_MAIN}')
+              .env({'MUJOCO_GL': 'osmesa', 'PYOPENGL_PLATFORM': 'osmesa'})
+              .add_local_dir(LAB / 'src', '/root/lab/src', ignore=['**/__pycache__'])
+              .add_local_dir(LAB / 'configs', '/root/lab/configs')
+              .add_local_dir(LAB / 'assets/so101/menagerie', '/root/lab/assets/so101/menagerie'))
 
 
 @app.function(image=image, cpu=4.0, memory=6144, volumes={'/vol': volume}, timeout=3 * 3600, max_containers=12, retries=1)
 def scene(seed: int, models: str, bricks: int, disturb: str, station: bool, variant: str, policy: str, video: bool,
           extra_marks: float = 0., tag: str = '', offcentre: bool = False, near_boxes: int = 0, in_box: int = 0,
-          capture: bool = False, vla_only: bool = False):
+          capture: bool = False, vla_only: bool = False, main: str = ''):
     """One scene; returns (result, latency samples per model, video bytes or None). capture: every station crop
-    goes to /vol/evals/<tag>/crops/<truth>/ (for src/sorter/refit.py)."""
+    goes to /vol/evals/<tag>/crops/<truth>/ (for src/sorter/refit.py). main: a checkpoint of `main`'s bench VLA on
+    the volume that grasps instead (src/sorter/main_vla.py); its marked top views go to /vol/evals/<tag>/views/."""
     import os
     os.chdir('/root/lab')
     sys.path.insert(0, '/root/lab')
@@ -44,7 +59,8 @@ def scene(seed: int, models: str, bricks: int, disturb: str, station: bool, vari
     import src.sorter.pipeline as pipeline
     pipeline.VLA_FALLBACK = not vla_only  # vla_only: no scripted grasp after a failed learned one
     insp = Inspector(Path(f'/vol/runs/{models}'), 'CPU')
-    skills = load_skills(variant, '/vol/runs/policies', 'cpu', policy)
+    skills = load_skills(variant, '/vol/runs/policies', 'cpu', policy, main=f'/vol/{main}' if main else None,
+                         views=f'/vol/evals/{tag}/views/seed{seed}' if main and tag else None)
     path = Path(f'/tmp/seed{seed}.mp4') if video else None
     result = run_scene(seed, insp, skills, bricks, 'nominal', disturb.split(',') if disturb else None, station, path,
                        log=lambda *m: print(*m, flush=True), extra_marks=extra_marks, offcentre=offcentre,
@@ -60,11 +76,18 @@ def scene(seed: int, models: str, bricks: int, disturb: str, station: bool, vari
     return result, insp.ms, clip
 
 
+@app.function(image=image_main, cpu=4.0, memory=8192, volumes={'/vol': volume}, timeout=3 * 3600, max_containers=12,
+              retries=1)
+def scene_main(*args):
+    """scene() with main's VLA grasping, in the image with main's LeRobot."""
+    return scene.local(*args)
+
+
 @app.local_entrypoint()
 def main(models: str = 'vision_v5', out: str = 'runs/sorter', scenes: int = 10, first_seed: int = 93000, bricks: int = 4,
          disturb: str = '', station: bool = True, variant: str = 'scripted', policy: str = 'grasp_release_smolvla',
          extra_marks: float = 0., video: bool = True, offcentre: bool = False, near_boxes: int = 0, in_box: int = 0,
-         videos: int = 1, capture: bool = False, vla_only: bool = False):
+         videos: int = 1, capture: bool = False, vla_only: bool = False, main: str = ''):
     sys.path.insert(0, str(LAB))
     from src.sorter.run import summarize
     out_dir = LAB / out
@@ -72,9 +95,9 @@ def main(models: str = 'vision_v5', out: str = 'runs/sorter', scenes: int = 10, 
     seeds = list(range(first_seed, first_seed + scenes))
     tag = Path(out).name
     jobs = [(s, models, bricks, disturb, station, variant, policy, video and k < videos, extra_marks, tag, offcentre, near_boxes, in_box,
-             capture, vla_only) for k, s in enumerate(seeds)]
+             capture, vla_only, main) for k, s in enumerate(seeds)]
     results, ms = [], {}
-    for got in scene.starmap(jobs, order_outputs=False, return_exceptions=True):
+    for got in (scene_main if main else scene).starmap(jobs, order_outputs=False, return_exceptions=True):
         if isinstance(got, BaseException):  # one failed scene (e.g. its container was preempted twice): go on
             print(f'a scene failed: {got!r}', flush=True)
             continue
@@ -312,3 +335,84 @@ def grasp_main(kinds: str = 'slope_2x2,curved_2x2,curved_2x3,curved_2x4,brick_2x
         t['bricks lost at least once'] += r.get('losses', 0) > 0
         t['failed grasps'] += sum(e.startswith(('grasp failed', 'narrow grip')) for e in r.get('events', []))
     print(json.dumps(table, indent=1))
+
+
+@app.function(image=image, cpu=4.0, memory=8192, volumes={'/vol': volume}, timeout=1800,
+              secrets=[modal.Secret.from_name('huggingface')])
+def main_bench(step: str = 'ckpt_30m'):
+    """`main`'s 3-way bench SmolVLA (IntelHack/so101-vla-bench, only read) onto the volume for src/sorter/main_vla.py,
+    and whether the sorter's LeRobot loads it. The report also goes to /vol/runs/main_bench/report.json."""
+    import os
+    import shutil
+    os.chdir('/root/lab')
+    sys.path.insert(0, '/root/lab')
+    from huggingface_hub import HfApi, snapshot_download
+    repo = 'IntelHack/so101-vla-bench'
+    files = HfApi().list_repo_files(repo)
+    configs = [f for f in files if f.endswith('config.json') and 'smolvla' in f.lower()]
+    picked = [f for f in configs if step in f] or configs
+    report = {'repo': repo, 'smolvla configs': configs[:40]}
+    if not picked:
+        report['files'] = files[:300]
+        return report
+    folder = picked[0].rsplit('/', 1)[0]
+    local = snapshot_download(repo, allow_patterns=[f'{folder}/*'], local_dir='/tmp/main_bench')
+    dest = Path('/vol/runs/main_bench/smolvla')
+    if dest.exists():
+        shutil.rmtree(dest)
+    shutil.copytree(Path(local) / folder, dest)
+    cfg = json.loads((dest / 'config.json').read_text())
+    report.update(folder=folder, dest=str(dest), files_in_folder=sorted(p.name for p in dest.iterdir()),
+                  config={k: cfg.get(k) for k in ('type', 'n_action_steps', 'chunk_size', 'input_features', 'output_features')})
+    try:
+        from src.control.policy import PolicyRunner
+        runner = PolicyRunner(str(dest), device='cpu', seed=42, self_contained=True)
+        report['loads'] = f'yes ({runner.kind}, images {sorted(runner.cfg.image_features)})'
+    except Exception as exc:
+        report['loads'] = f'no: {exc!r}'[:1500]
+    Path('/vol/runs/main_bench/report.json').write_text(json.dumps(report, indent=1, default=str))
+    volume.commit()
+    return report
+
+
+@app.local_entrypoint()
+def main_bench_main(step: str = 'ckpt_30m'):
+    print(json.dumps(main_bench.remote(step), indent=1, default=str))
+
+
+@app.function(image=image_main, cpu=4.0, memory=8192, volumes={'/vol': volume}, timeout=1800)
+def main_check(models: str = 'vision_v6r', checkpoint: str = 'runs/main_bench/smolvla'):
+    """Step by step in image_main, in scene()'s order: vision models, main's VLA, a scene's render, one chunk. A crash
+    names its step and stack (faulthandler)."""
+    import faulthandler
+    import os
+    import time
+    from types import SimpleNamespace
+    import numpy as np
+    faulthandler.enable()
+    os.chdir('/root/lab')
+    sys.path.insert(0, '/root/lab')
+    step = lambda name: print(f'step: {name}', flush=True)
+    step('torch')
+    import torch
+    print(torch.__version__, flush=True)
+    step('vision models')
+    from src.vision.train import Inspector
+    Inspector(Path(f'/vol/runs/{models}'), 'CPU')
+    step("main's VLA")
+    from src.sorter.main_vla import BENCH_PROMPT, MainSkill
+    skill = MainSkill(f'/vol/{checkpoint}', 'pick', BENCH_PROMPT, box='bin_good')
+    step('scene')
+    from src.sorter.scenes import SceneEnv
+    env = SceneEnv(dr_profile='nominal', wrist_color_mode='rgb', cameras=('wrist',))
+    env.reset(seed=98002)
+    step('chunk')
+    b = env.rnd.bricks[0]
+    skill.condition(SimpleNamespace(bins={'bin_good': {'pos_3d': env.bin_position('bin_good')}}),
+                    node={'pos_3d': env.brick_position(b.name), 'yaw': 0., 'size_3d': np.asarray(b.size, float)})
+    obs = skill.observation(env)
+    t0 = time.time()
+    actions = skill.runner.chunk(obs, BENCH_PROMPT)
+    print('actions', np.round(np.asarray(actions)[:2], 3).tolist(), 'shape', np.asarray(actions).shape,
+          f'{time.time() - t0:.1f} s', flush=True)
+    step('done')

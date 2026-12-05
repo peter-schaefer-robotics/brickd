@@ -151,9 +151,17 @@ def disturb(sorter, env, rng, kinds):
     sorter.carry = carry_disturbed
 
 
-def load_skills(variant, root, device='auto', policy='grasp_release_smolvla'):
-    """scripted: IK and scripted grasp/release; A: SmolVLA grasp + IK transport + SmolVLA release (the run `policy`)."""
+def load_skills(variant, root, device='auto', policy='grasp_release_smolvla', main=None, views=None):
+    """scripted: IK and scripted grasp/release; A: SmolVLA grasp + IK transport + SmolVLA release (the run `policy`).
+    main: a checkpoint of `main`'s bench VLA that takes the grasp instead (src/sorter/main_vla.py); views: a folder
+    for the marked top views it gets."""
     from src.sorter.demos import PROMPTS
+    if main:
+        from src.sorter.main_vla import BENCH_PROMPT, MainSkill
+        skills = load_skills(variant, root, device, policy)
+        skills['grasp'] = MainSkill(main, 'pick', BENCH_PROMPT, box='bin_good', save_views=views,
+                                    device='cpu' if device in ('auto', 'mps') else device)
+        return skills
     if variant == 'scripted':
         return {}
     if device == 'auto':  # SmolVLA takes ~9 s per chunk on a laptop CPU, ~1 s on its GPU
@@ -257,7 +265,7 @@ def summarize(results, ms, out):
                'defects_into_green': sum(b['ended'] == 'bin_good' for b in defective),
                'learned_skills': {k: {'ok': sum(e[0] == k and e[1] == 'ok' for r in results for e in r['events']),
                                       'failed': sum(e[0] == k and e[1] != 'ok' for r in results for e in r['events'])}
-                                  for k in ('vla grasp', 'vla release')},
+                                  for k in ('vla grasp', 'vla release', 'main pick', 'main place')},
                'fallbacks': sum(e[0] == 'fallback' for r in results for e in r['events']),
                **decision_stats(results),
                'wrong_box_flagged': sum(b['ended'] not in (b['expected'], 'table') and b.get('flagged', False) for b in bricks),

@@ -165,3 +165,28 @@ def test_true_pose_node_says_its_shape():
             'profiled': True, 'tall': -1}   # as src/sorter/demos.py builds it for a slope (no depth points)
     assert pipeline.profiled(node) and pipeline.tall_side(node) == -1
     assert np.isclose(pipeline.grasp_height(node), .007)
+
+
+def test_main_skill_marks_target_and_box():
+    """The adapter for main's VLA (src/sorter/main_vla.py): main's 25-value state, and the canonical top view with the
+    crosshair on the surveyed brick. Only the conditioning, no model."""
+    from types import SimpleNamespace
+    from src.common import config
+    from src.perception.canonical_view import CanonicalView, PolicyConditioning
+    from src.sorter.main_vla import MainSkill
+    from src.sorter.scenes import SceneEnv
+    env = SceneEnv(dr_profile='nominal', wrist_color_mode='rgb', cameras=('wrist',))
+    env.reset(seed=98002)
+    skill = MainSkill.__new__(MainSkill)
+    skill.cond, skill.box = PolicyConditioning(CanonicalView(**config()['canonical_view'])), 'bin_good'
+    brick = env.rnd.bricks[0]
+    node = {'pos_3d': env.brick_position(brick.name), 'yaw': .3, 'size_3d': np.asarray(brick.size, float)}
+    sorter = SimpleNamespace(bins={'bin_good': {'pos_3d': env.bin_position('bin_good')}})
+    skill.condition(sorter, node=node)
+    obs = skill.observation(env)
+    state = obs['observation.state']
+    assert state.shape == (25,)
+    assert np.allclose(state[18:21], node['pos_3d'], atol=1e-5) and np.allclose(state[22:], sorter.bins['bin_good']['pos_3d'], atol=1e-5)
+    top = obs['observation.images.top']
+    x, y = np.rint(skill.cond.view.pixel(node['pos_3d'][:2])).astype(int)
+    assert top.shape == (256, 256, 3) and tuple(top[y, x]) == (30, 255, 65)  # the green crosshair's centre
