@@ -330,7 +330,9 @@ def main():
     b.add_argument('--include-offline', action='store_true', help='for tests')
     b.add_argument('--max-tick-ms', type=float, default=60.0)
     b.add_argument('--min-frames', type=int, default=45)
-    b.add_argument('--max-stale', type=float, default=0.1, help='share of ticks whose camera frame is older than 50 ms')
+    b.add_argument('--max-stale', type=float, default=0.4, help='share of ticks whose camera frame is older than 50 ms '
+                   '(the hand camera gives ~16-30 fps in the evening light: 25 %% in the first grasp; the operators\' '
+                   'hand video repeats ~13 %% of its frames)')
     b.add_argument('--workers', type=int, default=4)
     m = sub.add_parser('merge')
     m.add_argument('--base', required=True)

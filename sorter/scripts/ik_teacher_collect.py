@@ -63,7 +63,10 @@ LOAD = np.array([-7.8, -26.5, 14.2, 98.8, -3.7])        # m100: 13 cm above the 
 #                                                         pose stays 5 cm or more over the grasp area
 GRIP_OPEN = 26.5        # the operators' open command at the grasp starts (median of the leader)
 GRIP_CLOSE = 1.0        # the leader's command when closed on a brick
-CORRECT_MIN_Z = 0.032   # jaw tips while correcting sideways: 8 mm over a brick's top (24 mm with studs)
+CORRECT_MIN_Z = 0.040   # jaw tips while correcting sideways: 16 mm over a brick's top (24 mm with studs); on the arm
+#                         the moving joints sag up to 11 mm below the plan in the sideways move (first grasp, half speed)
+CORRECT_ABORT_Z = 0.029  # measured jaw tips lower than this while still correcting sideways: the piece is stopped
+CORRECT_SPEED = 0.04    # m/s, peak, sideways (descent 0.06, lift 0.10)
 HIGH_Z = 0.10           # transfer height of the jaw tips, where reachable (far out the arm is stretched: lower)
 MIN_HIGH_Z = 0.06       # the lowest transfer height (bricks are 2.4 cm tall, plate rims ~2 cm)
 AXIS_W = 0.03           # IK weight of the tool axis (down) against position: far out the operators tilted 10-18 deg
@@ -492,7 +495,7 @@ class Teacher:
         # the highest start the arm reaches there (far out it is stretched), at most 5.5 cm
         z_top, _ = self.reach_z(g_xy + o, yaw + dyaw, q_ref, np.arange(0.055, CORRECT_MIN_Z - 1e-4, -0.0025))
         if z_top is None:
-            raise ValueError('no start pose reachable at 3.2 cm or higher (too far out)')
+            raise ValueError(f'no start pose reachable at {CORRECT_MIN_Z * 100:.1f} cm or higher (too far out)')
         z0 = min(a.start_z, z_top) if a.start_z else rng.uniform(CORRECT_MIN_Z, z_top)
         zc = max(CORRECT_MIN_Z, z0 - 0.012)
         p0, p1 = np.r_[g_xy + o, z0], np.r_[g_xy, zc]
@@ -506,7 +509,7 @@ class Teacher:
         if e0 > 0.002:
             raise ValueError(f'start pose not reachable ({e0 * 1000:.1f} mm)')
         approach = self.approach_path(p0, yaw + dyaw, q_ref, q_end=q0)  # the way in (raises if there is none)
-        t01 = max(0.5, 1.875 * np.linalg.norm(p1 - p0) / 0.06, abs(dyaw) * 1.875 / np.radians(60)) / sp
+        t01 = max(0.5, 1.875 * np.linalg.norm(p1 - p0) / CORRECT_SPEED, abs(dyaw) * 1.875 / np.radians(60)) / sp
         t12 = max(0.5, 1.875 * (zc - z_g) / 0.06) / sp
         t23 = max(0.5, 1.875 * (z_lift - z_g) / 0.10) / sp
         seg1 = self.line(p0, yaw + dyaw, p1, yaw, t01, q0)
@@ -646,7 +649,7 @@ class Teacher:
         sag[:4] = corrected[:4] - start[:4]
         z_plan = [kin.fk(t)[0][2] for t in plan['ticks']]
         z_straddle = plan['grasp_xyz'][2] - self.a.grasp_above_mm / 1000 + 0.029  # ~5 mm over a brick's top
-        dts, clamps, t_prev, late, stuck, above, paused = [], 0, None, 0, None, 0, pause is None
+        dts, clamps, t_prev, late, stuck, above, paused, dip = [], 0, None, 0, None, 0, pause is None, 0.0
         z_check = {}
         t_start = time.monotonic()
         for k, (tgt, ph) in enumerate(zip(plan['ticks'], plan['phase'])):
@@ -659,6 +662,11 @@ class Teacher:
             top, hand, age_top, age_hand = cams.latest()
             if max(age_top, age_hand) > 0.3:
                 raise RuntimeError(f'camera stalled (top {age_top:.2f} s, hand {age_hand:.2f} s old)')
+            if ph == 'correct':
+                dip = min(dip, z_meas - z_plan[k])
+                if z_meas < CORRECT_ABORT_Z:
+                    raise RuntimeError(f'jaw tips at {z_meas * 100:.1f} cm while still moving sideways (plan {z_plan[k] * 100:.1f}): '
+                                       'stopped before they reach the brick')
             late += int(max(age_top, age_hand) > 0.05)
             goal = tgt + sag
             if ph == 'descend' and stuck is None and k >= 4:
@@ -686,6 +694,7 @@ class Teacher:
                 pause(f'  {z_meas * 100:.1f} cm: do the open jaws straddle the brick (look from the side)? Enter = on, a = abort: ')
             arm.sleep(max(0.0, 1 / FPS - (time.monotonic() - t0)))
         return {'sag_ticks': sag[:4].round(1).tolist(), 'clamped_steps': clamps, 'stale_frames': late,
+                'dip_correct_cm': round(float(dip) * 100, 2),
                 'contact_stop': stuck is not None, 'z_measured_vs_plan_cm': z_check,
                 'tick_dt_ms': {'mean': float(np.mean(dts) * 1000) if dts else 0, 'max': float(np.max(dts) * 1000) if dts else 0}}
 
@@ -981,7 +990,8 @@ def main():
             rec.finish(meta)
             counts[plan['brick']] = counts.get(plan['brick'], 0) + int(ok)
             tries.append((plan['offset_cm'], bool(ok)))
-            print(f"  {'held' if ok else 'MISSED'} (gripper {grip:.1f}); {stats['clamped_steps']} clamped steps, {stats['stale_frames']} "
+            print(f"  {'held' if ok else 'MISSED'} (gripper {grip:.1f}); sideways dip {stats['dip_correct_cm']:.2f} cm; "
+                  f"{stats['clamped_steps']} clamped steps, {stats['stale_frames']} "
                   f"old frames, tick {stats['tick_dt_ms']['mean']:.1f}/{stats['tick_dt_ms']['max']:.1f} ms; jaw tips measured/planned "
                   f"{stats['z_measured_vs_plan_cm']} cm; gripper servo {temp} C; per brick {counts}", flush=True)
             if temp is not None and temp > a.max_temp:
