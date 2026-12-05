@@ -13,8 +13,9 @@
 
 --selftest loads the policy and times a few predictions on blank images; no camera, no arm.
 Per trial, from the rest pose: name the brick, then move the LEADER arm as when recording: the follower follows
-(slowly until it has caught up) until its open jaws are about 5 cm above the brick, square to it (the start of the
-grasp pieces in training); open the gripper with the leader's trigger. Enter: the follower holds there, the leader
+(slowly until it has caught up) until its open jaws are right above the brick, square to it, at the height where the
+grasp pieces start in training (shown live: about 4 cm for the recorded data, 7.5 cm for the simulation model); open
+the gripper with the leader's trigger. Enter: the follower holds there, the leader
 can be let go. The policy then sees the raw top (1280x720) and hand (640x480) images, the joint state and the
 prompt, predicts 50 actions and the arm follows the first --horizon of them at 30 Hz, then it predicts again. It
 stops when the gripper has been closing for --after-close s (the lift), or after --max-seconds. You answer whether
@@ -23,8 +24,12 @@ only place where the torque goes off) for the next trial. Without --go it predic
 prints the planned motion; the arm only holds still, and parks slowly when you quit.
 
 Safety as in station_shots.py (same driver, kinematics and calibration): every step clamped to --max-step-deg and
-the calibrated range, a floor guard, torque limited, Ctrl+C parks the arm. Studio must not use the arm or cameras.
-Log: ~/so101-data/grasp_tests/<date>.csv with the first frames of each trial.
+the calibrated range, a floor guard (--floor-cm, -1 cm: the recorded grasps reach -0.6 cm on this kinematics, so the
+runner's 0.5 cm stopped the descent and froze all joints), torque limited, Ctrl+C parks the arm. Studio must not use
+the arm or cameras.
+Log: ~/so101-data/grasp_tests/<date>.csv (a line per trial, plus its first top frame) and per trial
+<date>/<time>_t<n>/steps.csv (per step: the policy's action, the command sent, the measured joints, floor hold,
+gripper height; the hand image's age per prediction) with the images each prediction saw.
 """
 import argparse
 import csv
@@ -49,6 +54,10 @@ MODELS = Path.home() / 'so101-models'
 SHORT = {'f4000': 'peter_smolvla_pathA_filtered_step4000', 'f6000': 'peter_smolvla_pathA_filtered_step6000',
          'u6000': 'peter_smolvla_pathA_unfiltered_step6000', 's4': 'peter_smolvla_sim_grasp_release_v4'}
 SIM_PROMPT = 'grasp the brick below the gripper'
+# Where the grasp pieces start, as gripper height on this script's readout (the runner's kinematics, the recording
+# calibration): the 103 recorded grasps 3.0-5.3 cm (middle half), median 4.3; the lowest point of a grasp median 0.3.
+START_REAL = 'recorded starts: 3-5.5 cm, typically 4.3'
+START_SIM = 'simulation starts 5.5 cm over the brick top: about 7.5 cm for a Duplo brick'
 SIM_GRIP = (-0.17, 1.745)  # the simulator's gripper joint range (rad), laid linearly onto the real 0..100:
 #                            the operators' open 32-35 -> 0.45-0.50 rad (the sim's grasp opening 0.45), closed 0-2 -> -0.13
 
@@ -138,7 +147,12 @@ class Policy:
 
 
 class Cameras:
-    """Top RealSense colour 1280x720 and the hand camera 640x480, RGB, as Studio recorded them."""
+    """Top RealSense colour 1280x720 and the hand camera 640x480, RGB, as Studio recorded them.
+
+    The hand camera is read all the time in a thread and grab() waits for a frame read after it was called. Reading
+    it only on demand (as before) returned what the V4L2 queue had kept from before the last chunk: the policy saw
+    the hand view of up to a second earlier next to the current joints. hand_age_ms is the age of the returned hand
+    frame from the driver's timestamp (None if the driver gives none)."""
 
     def __init__(self):
         import pyrealsense2 as rs
@@ -150,18 +164,40 @@ class Cameras:
         self.hand.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
         self.hand.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
         self.hand.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        self.hand.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        self.latest, self.cond, self.running = (None, 0.0, 0.0), threading.Condition(), True
+        self.hand_age_ms = None
+        self.reader = threading.Thread(target=self._read_hand, daemon=True)
+        self.reader.start()
         for _ in range(30):
             self.grab()
 
+    def _read_hand(self):
+        while self.running:
+            ok, frame = self.hand.read()
+            if not ok:
+                time.sleep(0.01)
+                continue
+            stamp = self.hand.get(cv2.CAP_PROP_POS_MSEC)  # V4L2 buffer time, CLOCK_MONOTONIC, ms
+            with self.cond:
+                self.latest = (frame, time.monotonic(), stamp)
+                self.cond.notify_all()
+
     def grab(self):
-        for _ in range(2):  # the newest frames
+        t0 = time.monotonic()
+        for _ in range(2):  # RealSense hands out its latest frame set; the second one is new
             top = np.asanyarray(self.pipe.wait_for_frames(3000).get_color_frame().get_data()).copy()
-            ok, hand = self.hand.read()
-        if not ok:
+        with self.cond:
+            fresh = self.cond.wait_for(lambda: self.latest[1] > t0, timeout=1.0)
+            hand, _, stamp = self.latest
+        if not fresh or hand is None:
             raise RuntimeError('hand camera gives no picture')
+        self.hand_age_ms = round(time.monotonic() * 1000 - stamp) if stamp and stamp > 0 else None
         return top, cv2.cvtColor(hand, cv2.COLOR_BGR2RGB)
 
     def close(self):
+        self.running = False
+        self.reader.join(timeout=1.0)
         self.pipe.stop()
         self.hand.release()
 
@@ -178,11 +214,12 @@ class Leader:
         return map_leader_to_follower_ticks(self.bus.read_positions_ticks(), self.cal, follower_cal)
 
 
-def teleop_until_enter(arm, leader, hz, max_step_deg):
-    """The follower follows the leader until Enter; at 1 deg per step until it has caught up (within 5 deg)."""
+def teleop_until_enter(arm, leader, hz, max_step_deg, hint=''):
+    """The follower follows the leader until Enter; at 1 deg per step until it has caught up (within 5 deg). Shows
+    the gripper's height twice a second (the runner's kinematics, 0 = about the table)."""
     done = threading.Event()
     threading.Thread(target=lambda: (input(), done.set()), daemon=True).start()
-    caught_up = False
+    caught_up, n = False, 0
     while not done.is_set():
         t0 = time.time()
         target = leader.target(arm.kin.cal)
@@ -190,7 +227,12 @@ def teleop_until_enter(arm, leader, hz, max_step_deg):
         safe, _ = arm.kin.filter_safe_ticks(arm.cmd, target, max_step_deg if caught_up else 1.0)
         arm.bus.write_goal_positions_ticks(safe)
         arm.cmd = safe
+        n += 1
+        if n % max(1, int(hz / 2)) == 0:
+            z = float(arm.kin.fk_xyz(arm.present())[2]) * 100
+            print(f'\r  gripper height {z:4.1f} cm   {hint}   ', end='', flush=True)
         time.sleep(max(0.0, 1.0 / hz - (time.time() - t0)))
+    print()
 
 
 def main():
@@ -206,6 +248,9 @@ def main():
     p.add_argument('--hz', type=float, default=30.0)
     p.add_argument('--max-step-deg', type=float, default=4.0, help='per control step (30 Hz: 120 deg/s at most)')
     p.add_argument('--torque-pct', type=int, default=60)
+    p.add_argument('--floor-cm', type=float, default=-1.0,
+                   help='floor guard: hold the arm where the gripper would go below this height (the runner\'s '
+                        'kinematics). Its 0.5 cm stopped the descent: the recorded grasps go down to -0.6, median 0.3')
     p.add_argument('--calib', type=Path, default=Path.home() / 'so101-lab/calibration/latest_follower_arm.json')
     p.add_argument('--leader-calib', type=Path, default=Path.home() / 'so101-lab/calibration/latest_leader_arm.json')
     p.add_argument('--teleop-step-deg', type=float, default=3.0, help='follower speed limit while following the leader')
@@ -233,6 +278,8 @@ def main():
         return
 
     arm = ss.Arm(a)
+    arm.kin.floor_z_m = a.floor_cm / 100
+    hint = START_SIM if pol.sim else START_REAL
     leader = Leader(a.leader_calib)
     cams = Cameras()
     a.log.parent.mkdir(parents=True, exist_ok=True)
@@ -253,9 +300,9 @@ def main():
                 trial -= 1
                 continue
             print(f'  prompt: "{prompt}"')
-            print(f'[trial {trial}] Move the LEADER: follower ~5 cm above the brick, square to it, gripper open '
-                  '(leader trigger). Enter when it is there:', flush=True)
-            teleop_until_enter(arm, leader, a.hz, a.teleop_step_deg)  # the follower now holds this pose
+            print(f'[trial {trial}] Move the LEADER: follower right above the brick, square to it, gripper open '
+                  f'(leader trigger), at the start height of its training ({hint}). Enter when it is there:', flush=True)
+            teleop_until_enter(arm, leader, a.hz, a.teleop_step_deg, hint)  # the follower now holds this pose
             top, hand = cams.grab()
             state = arm.kin.ticks_to_m100(arm.present())
             if not a.go:
@@ -271,26 +318,52 @@ def main():
                 if not again:
                     break
                 continue
-            cv2.imwrite(str(a.log.parent / f'{datetime.now():%H%M%S}_t{trial}_top.jpg'), cv2.cvtColor(top, cv2.COLOR_RGB2BGR))
+            stamp = f'{datetime.now():%H%M%S}'
+            cv2.imwrite(str(a.log.parent / f'{stamp}_t{trial}_top.jpg'), cv2.cvtColor(top, cv2.COLOR_RGB2BGR))
+            tdir = a.log.parent / a.log.stem / f'{stamp}_t{trial}'  # per step: what the policy asked, what was sent, where the arm was
+            tdir.mkdir(parents=True, exist_ok=True)
+            steps = open(tdir / 'steps.csv', 'w', newline='')
+            sw = csv.writer(steps)
+            sw.writerow(['t', 'prediction', 'step', 'hand_age_ms', *[f'policy_{j}' for j in JOINTS],
+                         *[f'sent_{j}' for j in JOINTS], *[f'measured_{j}' for j in JOINTS],
+                         'floor_hold', 'z_sent_cm', 'z_measured_cm'])
             start, closed_at, chunks, lat = time.time(), None, 0, []
+            holds, n_steps, z_low, z_close, lag = 0, 0, 99.0, None, []
             while time.time() - start < a.max_seconds:
                 top, hand = cams.grab()
                 state = arm.kin.ticks_to_m100(arm.present())
+                cv2.imwrite(str(tdir / f'p{chunks:02d}_hand.jpg'), cv2.cvtColor(hand, cv2.COLOR_RGB2BGR))
+                if not pol.sim:
+                    cv2.imwrite(str(tdir / f'p{chunks:02d}_top.jpg'),
+                                cv2.cvtColor(cv2.resize(top, (640, 360), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2BGR))
                 t = time.time()
                 acts = pol.chunk(top, hand, state, prompt)
                 lat.append(time.time() - t)
-                chunks += 1
-                for x in acts[:a.horizon]:
+                for i, x in enumerate(acts[:a.horizon]):
                     tick0 = time.time()
                     safe, floor = arm.kin.filter_safe_ticks(arm.cmd, arm.kin.m100_to_ticks(x), a.max_step_deg)
                     arm.bus.write_goal_positions_ticks(safe)
                     arm.cmd = safe
+                    meas = np.asarray(arm.present(), dtype=np.float64)
+                    z_sent, z_meas = (float(arm.kin.fk_xyz(v)[2]) * 100 for v in (safe, meas))
+                    holds, n_steps, z_low = holds + int(bool(floor)), n_steps + 1, min(z_low, z_meas)
+                    lag.append(float(np.abs(safe[:5] - meas[:5]).max()) / ss.TICKS_PER_DEG)
+                    sw.writerow([round(tick0 - start, 3), chunks, i, cams.hand_age_ms if i == 0 else '',
+                                 *np.round(x, 2), *np.round(arm.kin.ticks_to_m100(safe), 2),
+                                 *np.round(arm.kin.ticks_to_m100(meas), 2), int(bool(floor)), round(z_sent, 2), round(z_meas, 2)])
                     if x[5] < 10 and closed_at is None:
-                        closed_at = time.time()
+                        closed_at, z_close = time.time(), z_meas
                     time.sleep(max(0.0, 1.0 / a.hz - (time.time() - tick0)))
+                chunks += 1
                 if closed_at and time.time() - closed_at > a.after_close:
                     break
+            steps.close()
             took = time.time() - start
+            closing = '-' if z_close is None else f'{z_close:.1f} cm'
+            print(f'  floor guard held the arm on {holds} of {n_steps} steps; lowest gripper height {z_low:.1f} cm '
+                  f'(recorded grasps: median 0.3 cm); the gripper began closing at {closing}; joint lag mean '
+                  f'{np.mean(lag or [0]):.1f} / max {np.max(lag or [0]):.1f} deg; hand image age {cams.hand_age_ms} ms\n'
+                  f'  log: {tdir}', flush=True)
             ok = input(f'  ran {took:.1f} s, {chunks} predictions ({np.mean(lat):.2f} s each). Got the brick? y/n: ').strip().lower()
             with open(a.log, 'a', newline='') as f:
                 w = csv.writer(f)
