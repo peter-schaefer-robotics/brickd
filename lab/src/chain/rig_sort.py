@@ -80,7 +80,7 @@ def already_there(cmd, target, tol=2.0) -> bool:
         return False
 
 
-PC_SURE = 0.80         # one PatchCore frame this high is a sure defect (defect_min 0.676; clean side views 0.2-0.4)
+PC_SURE = 0.97         # one PatchCore frame this high is a sure defect (defect_min 0.676; clean side views 0.2-0.4)
 WONT_TAKE_S = 20.0     # the script sits in its brick search this long with a task: it won't take that brick
 LOST_AFTER_S = 5.0     # a missed brick not seen again near its place this long: give up on it (was 15 s: 04:29 the
                        # run stood 15 s after every miss that pushed the brick away; the script looks ~1 per second)
@@ -2300,7 +2300,10 @@ class SortRig:
 
         def hit(r):
             mark = r["label"] in ("circle", "cross") and r["mark_p"] >= 0.8
-            return mark or r.get("pc_verdict") == "defect"     # owner 13:00: a clear defect view is respected
+            # owner 13:37 "X normally just get PatchCore general defect": a PatchCore hit ended the inspection before
+            # the classifier saw the cross from its side. Only a mark ends it early; PatchCore (>= PC_DECIDE) decides
+            # in the report after every view, and only when no mark was seen anywhere.
+            return mark
         try:
             try:                                              # the face toward the hand camera, before the station
                 self.phase = f"inspecting {brick_id}: hand camera (the face the side camera cannot see)"

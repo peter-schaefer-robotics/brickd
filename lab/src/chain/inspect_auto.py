@@ -184,6 +184,11 @@ class AutoInspector:
         return f"auto-inspection: {what} (classifier {r['mark']} {max(r['mark_p'], r['clean_p']):.2f}, PatchCore {r['anomaly']:.2f})"
 
 
+# owner 13:35 "we put a lot into the invalid box": PatchCore over its defect_min (0.676) on real views was far too
+# common (hand camera 0.73-1.0, side views up to 0.83 on bricks without marks). It counts only when it is clear.
+PC_DECIDE = 0.90
+
+
 def report(inspector: AutoInspector, brick_id: str, views: list, routine: str = "inspect_v1", decide: str = "combined") -> dict:
     """The IK investigate report from crops per view [(view name, [crop, ...]), ...], as the orchestrator hands it to
     Gemma: verdict clean / defect / uncertain (PatchCore, median of a view's frames, the worst view decides, as
@@ -216,13 +221,13 @@ def report(inspector: AutoInspector, brick_id: str, views: list, routine: str = 
         # mark names the brick; otherwise a view whose PatchCore median is over defect_min makes it "defect" (blue)
         if mark and (len(marks[mark]) >= 2 or max(marks[mark]) >= 0.9):
             label, by = mark, "classifier"
-        elif pc == "defect":
+        elif score >= PC_DECIDE:
             label, by = "defect", "patchcore"
         else:
             label, by = "clean", "classifier + patchcore"
         why = (f"classifier saw a {mark} in {len(marks[mark])} frame(s)" if by == "classifier" else
-               f"PatchCore {score:.2f} at {worst[0]} (over {inspector.defect_min:.2f}): another defect" if by == "patchcore"
-               else f"no confirmed circle or cross; PatchCore worst {score:.2f} at {worst[0]} (defect from {inspector.defect_min:.2f})")
+               f"PatchCore {score:.2f} at {worst[0]} (clear: >= {PC_DECIDE:.2f}): another defect" if by == "patchcore"
+               else f"no confirmed circle or cross; PatchCore worst {score:.2f} at {worst[0]} (counts from {PC_DECIDE:.2f})")
         return {"brick": brick_id, "routine": routine, "verdict": "clean" if label == "clean" else "defect",
                 "label": label, "score": round(score, 3), "decide": "yolo+pc (confirmed mark, else PatchCore over defect_min)",
                 "thresholds": {"clean_max": inspector.clean_max, "defect_min": inspector.defect_min},
