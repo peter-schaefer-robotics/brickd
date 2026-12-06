@@ -53,6 +53,7 @@ STILL_WORLD_S = 1.0
 TRK_CONFIRM = 3          # a new brick shows after this many sightings ...
 TRK_CONFIRM_S = 2.0      # ... within this long (a passing arm / held brick never gets there)
 TRK_KEEP_S = 8.0         # a confirmed brick not seen stays this long (a hand took it away: gone after 8 s)
+TRK_KEEP_PLATE_S = 30.0  # bricks in a plate (seen by the tracker, piled, colour flickers) stay longer
 TRK_ARM_R = 0.09         # m: around the gripper (arm busy) nothing is created or moved; bricks there stay put (occluded)                                                               # world refresh while idle
 
 
@@ -158,10 +159,11 @@ class StableBricks:
         near_arm = lambda xy: arm_xy is not None and np.hypot(*(np.asarray(xy, float) - arm_xy)) < TRK_ARM_R
         dets = [d for d in dets if not near_arm(d[0]["xy"])]
         used_t, used_d = set(), set()
-        for same, lim in ((True, 0.04), (False, 0.015)):
+        for same, lim in ((True, 0.04), (False, 0.015), ("plate", 0.03)):
             pairs = sorted((float(np.hypot(*(t["xy"] - np.asarray(d[0]["xy"], float)))), ti, di)
                            for ti, t in enumerate(self.tracks) for di, d in enumerate(dets)
-                           if (t["colour"] == d[0]["colour"] or not same))
+                           if (t["colour"] == d[0]["colour"] if same is True else
+                               (d[0].get("in_plate") and t["b"].get("in_plate")) if same == "plate" else True))
             for dist, ti, di in pairs:
                 if dist >= lim or ti in used_t or di in used_d:
                     continue
@@ -182,7 +184,7 @@ class StableBricks:
         for t in self.tracks:
             age = now - t["last"]
             if t["ok"]:
-                if age < TRK_KEEP_S or near_arm(t["xy"]):
+                if age < (TRK_KEEP_PLATE_S if t["b"].get("in_plate") else TRK_KEEP_S) or near_arm(t["xy"]):
                     keep.append(t)
             elif now - t["first"] < TRK_CONFIRM_S:
                 keep.append(t)
@@ -912,15 +914,34 @@ class SortRig:
         try:
             here = arm.kin.fk_xyz(np.asarray(arm.cmd, float))
             z_now = float(arm.kin.fk_xyz(np.asarray(arm.present(), float))[2])
-            goal = np.r_[here[:2], max(z_now + 0.05, 0.13)]
             if self._xo_ik is None:
                 self._xo_ik = self.iks.IK(arm.kin)
+            g = arm.cmd[5]
+            load = np.asarray(arm.ticks(self.ss.LOAD, float(arm.kin.ticks_to_m100(arm.cmd)[5])), float)
+            load_xyz = arm.kin.fk_xyz(load)
+            z_hi = max(z_now + 0.05, 0.16, float(load_xyz[2]))
+            goal = np.r_[here[:2], z_hi]
             q, info = self._xo_ik.solve(goal, None, arm.cmd, vertical=0.02)
             if info["err_mm"] > 15:                       # out of reach straight up: at least 5 cm, wherever
                 q, info = self._xo_ik.solve(np.r_[here[:2], z_now + 0.05], None, arm.cmd, vertical=0.02)
-            q[5] = arm.cmd[5]
+                z_hi = z_now + 0.05
+            q[5] = g
             arm.move(q, 0.8)
-            self._print(f"[chain] lifted straight up after the drop: {100 * z_now:.1f} -> {100 * goal[2]:.1f} cm")
+            # owner 13:20 "the scripted IK from fully away pulls back and turns the gripper down, pulling our boxes":
+            # main()'s next move is one joint-space swing to the loading pose; from a far drop the wrist turned the
+            # jaws down through the plates. Come back at this height in small IK steps, tool vertical, so that last
+            # swing is short and starts above the loading pose.
+            n = 0
+            for k in (1, 2, 3, 4, 5):
+                p = np.r_[here[:2] + (load_xyz[:2] - here[:2]) * k / 5, z_hi]
+                nq, inf = self._xo_ik.solve(p, None, q, vertical=0.02)
+                if inf["err_mm"] > 15:
+                    continue
+                nq[5] = g
+                arm.move(nq, 0.35)
+                q, n = nq, n + 1
+            self._print(f"[chain] after the drop: straight up {100 * z_now:.1f} -> {100 * z_hi:.1f} cm, back at that "
+                        f"height in {n} steps")
         except (KeyboardInterrupt, _Stop):
             raise
         except Exception:
@@ -2266,6 +2287,7 @@ class SortRig:
         try:
             try:                                              # the face toward the hand camera, before the station
                 self.phase = f"inspecting {brick_id}: hand camera (the face the side camera cannot see)"
+                hand_hits = 0
                 for _ in range(2):
                     crop, _full = self._hand_view(colour)
                     if crop is None:
@@ -2293,8 +2315,11 @@ class SortRig:
                         views.append(("hand camera", []))
                     views[-1][1].append(crop)
                     if hit(res):
+                        hand_hits += 1
                         sure = res["mark_p"] >= 0.9 or float(res.get("anomaly", 0)) >= PC_SURE
-                        found = ("hand camera", res["label"]) if len(views[-1][1]) >= 2 or sure else found
+                        # 13:16 B48: frame 1 under defect_min, frame 2 over -> early exit, but the report's median said
+                        # clean -> green with no station. Now two hits (or one sure), as the report counts them.
+                        found = ("hand camera", res["label"]) if hand_hits >= 2 or sure else found
                 self._print(f"[chain] hand camera: {len(views[-1][1]) if views else 0} views scored"
                             + (f", {found[1]} seen" if found else ""))
             except (KeyboardInterrupt, _Stop):
@@ -2373,6 +2398,14 @@ class SortRig:
         return r
 
     PRE_MARK_P = 0.9                          # a face seen from above with a mark this sure decides without the station
+
+    def forget_seen(self):
+        """Owner 13:19 "forget all sides we saw from bricks between user prompts": the tracker's face textures and the
+        overhead pre-inspection memory start empty for every new instruction."""
+        fits = getattr(self, "_fits", None)
+        if fits is not None and hasattr(fits, "banks"):
+            fits.banks.clear()
+        self._pre_faces = {}
 
     def pre_inspect(self, brick_id) -> dict | None:
         """Early decision from what the overhead camera has already seen (owner 05:10: "deproject + early reject from

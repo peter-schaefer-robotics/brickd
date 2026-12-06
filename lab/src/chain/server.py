@@ -1159,6 +1159,11 @@ class Chain:
         self.publish(phase="asking" if self.pending else "idle")
 
     def run_instruction(self, text: str):
+        if hasattr(self.rig, "forget_seen"):              # owner 13:19: no sides of bricks carried over between prompts
+            try:
+                self.rig.forget_seen()
+            except Exception:
+                log.exception("forget seen")
         if hasattr(self.rig, "goal_notes"):
             self.rig.goal_notes = {}                       # the class labels belong to the defect sort only
         if is_question(text) and self.backend("plan") != "rules":
