@@ -13,8 +13,8 @@ fixed spots, every spot grasped by all four policies one after the other, in the
 Per run you lay the named brick on its spot (studs up, edges square to the table's front edge, a 2x4 with its long
 side left-right), hands out, Enter. The policy grasps it: one run of ~/grasp --trials 1 (from the rest pose: survey,
 detect, IK start, the policy's chunks, hold-still close, the script's verdict, a held brick set down near its spot,
-park); the slot's brick is named on the command line, so a real-data policy gets a fixed prompt. A policy without a
-script runner (cmd None: Pi0.5 for now) is run by hand from Studio, as the operator sheet says. After each run you
+park); the slot's brick is named on the command line, so a real-data policy gets a fixed prompt. Pi0.5 runs the same
+way through ~/grasp_pi05.py (its own start pose); without it, by hand from Studio, as the operator sheet says. After each run you
 answer: held? (y = lifted clear, >= 2.5 cm, and held until it was set down, or 3 s by hand; n; f = held, then fell),
 and did you intervene during the run? (Enter = no; s = stopped it by a stop rule; p = moved or held the brick;
 a = helped the arm or gripper; d = detection or prompt wrong: the run is repeated once and the spoiled one does not
@@ -50,9 +50,8 @@ POLICIES = {
     's4': dict(cmd=[str(GRASP), '-c', 's4', *COMMON]),
     # s4 retrained with +50 % simulation data (s4-retrain session); its folder comes from --s4new
     's4new': dict(cmd=[str(GRASP), '-c', '{s4new}', *COMMON]),
-    # Pi0.5 has no script runner yet: it is run by hand from Physical AI Studio (model pi05_pathA_early_lora32,
-    # start pose and stop as fixed in the operator sheet) and the operator types the result. Once a runner exists,
-    # put its command here (the brick's words are appended, so its prompt is the slot's, not the detection's).
+    # Pi0.5 runs through ~/grasp_pi05.py when it and ~/pi05_studio_policy.py are on the laptop (set in main; the
+    # brick's words are appended, so its prompt is the slot's, not the detection's); by hand from Studio otherwise.
     'Pi0.5': dict(cmd=None, how='Studio: model pi05_pathA_early_lora32, prompt "pick up the {brick} brick"; start with '
                                 'the leader 5.5 cm over the table, 1.3 cm further out than the brick, gripper closed; '
                                 'stop when it is lifted, at most 10 s (Studio needs we\'s Hugging Face token for '
@@ -93,11 +92,9 @@ def order(row, round_no=1):
 
 
 def pi05_scripted():
-    """~/grasp runs Pi0.5 itself (-c pi05, through pi05_studio_policy.py in Studio's container) once it knows it."""
-    try:
-        return "'pi05'" in (H / 'smolvla_grasp_test.py').read_text() and (H / 'pi05_studio_policy.py').exists()
-    except OSError:
-        return False
+    """Pi0.5 runs from a script: ~/grasp_pi05.py (~/grasp with Studio's Pi0.5 through pi05_studio_policy.py in Studio's
+    container; its own start pose, gripper closed, no centring) next to the Pi0.5 server's client."""
+    return (H / 'grasp_pi05.py').exists() and (H / 'pi05_studio_policy.py').exists()
 
 
 def arm_free():
@@ -170,9 +167,9 @@ def main():
         draw_spots()
         return
     S4NEW[0] = str(Path(a.s4new).expanduser())
-    if pi05_scripted():  # the same execution, start and verdict as the others: ~/grasp -c pi05 (its own start pose)
-        POLICIES['Pi0.5'] = dict(cmd=[str(GRASP), '-c', 'pi05', *COMMON])
-    print(f"Pi0.5 runs {'from the script (~/grasp -c pi05)' if POLICIES['Pi0.5']['cmd'] else 'by hand from Studio'}")
+    if pi05_scripted():  # the same execution and verdict as the others, its own start pose
+        POLICIES['Pi0.5'] = dict(cmd=[str(H / 'so101-vla-env/bin/python'), str(H / 'grasp_pi05.py'), *COMMON])
+    print(f"Pi0.5 runs {'from the script (~/grasp_pi05.py)' if POLICIES['Pi0.5']['cmd'] else 'by hand from Studio'}")
     left_out = set(a.without)
     if 's4new' not in left_out and not (Path(S4NEW[0]) / 'config.json').exists():
         sys.exit(f'no retrained s4 at {S4NEW[0]}: give its folder with --s4new, or leave it out with --without s4new')
