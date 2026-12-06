@@ -1,0 +1,25 @@
+{
+ "reference_image": "configs/calibration/top_ref_2026-12-06_0958_rebase.png",
+ "H_new_to_base": [
+  [
+   0.9331508599245361,
+   -0.0023330561405933044,
+   64.8845557431739
+  ],
+  [
+   -0.013804706367517156,
+   0.9685260477981146,
+   9.437648089368174
+  ],
+  [
+   -5.137986125580897e-05,
+   -3.3489449832651163e-07,
+   1.004002900161712
+  ]
+ ],
+ "base_reference": "configs/calibration/top_ref_2026-12-05_nodepth.jpg",
+ "previous": "top_rebase_2026-12-06.json",
+ "when": "2026-12-06_0958",
+ "shift_px": 33.9,
+ "note": "scripts/recal_topcam.py: drift = H_new_to_base @ H(live -> reference_image)"
+}
