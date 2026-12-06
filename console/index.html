@@ -1,0 +1,2220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>brickd run console</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Unbounded:wght@900&family=Geist:wght@400;600&family=Geist+Mono:wght@500;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE    short, measured, quiet: one sentence says what the arm is doing, numbers say how fast
+   IDEA     a black stage, white words, one loud brick: the twin is the stage, the headline is the state
+   PICTURE  the 3D twin (web/brickd) across the full width; one switch lays camera, twin and policy input side by side
+   COLOUR   black, white, Fog for small labels, Slate for fields; colour only on the bricks; Signal Red only for a miss or a failure
+   TYPE     Unbounded 900 for the headline, Geist for text, Geist Mono for numbers
+   LAYOUT   one top line; the stage; under it the headline and the command on the left, four numbers on the right.
+            Everything else (plan, methods, cameras, log, rig) waits behind Details. */
+:root{color-scheme:dark;--ease:cubic-bezier(.3,0,.1,1);--hs:clamp(34px,4.6vw,68px);--fog:#8c8c8c;--slate:#1a1a1a;--line:#141414;--red:#ff2e1f;--mono:"Geist Mono",ui-monospace,monospace;--disp:Unbounded,system-ui,sans-serif;--pad:clamp(16px,3vw,40px)}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:#000;color:#fff;font:15px/1.45 Geist,system-ui,sans-serif;display:grid;grid-template-rows:auto minmax(0,1fr) auto;overflow:hidden}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer;background:none;border:0;padding:0}
+:focus-visible{outline:2px solid #fff;outline-offset:3px}
+[hidden]{display:none!important}
+a{color:#fff}
+.empty{margin:0;color:var(--fog)}
+
+.top{display:flex;align-items:center;gap:8px 20px;padding:16px var(--pad);flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:12px}
+.mark{width:42px;height:21px;flex:none;overflow:visible}
+.mark circle{fill:#fff;transition:fill .4s}
+.mark.alert circle{fill:var(--red)}
+.mark .eyes{transform-box:fill-box;transform-origin:center}
+.mark.look .eyes{animation:look 2.4s ease-in-out infinite}
+.mark.blink .eyes{animation:blink 1.2s ease-in-out infinite}
+@keyframes look{0%,100%{transform:translateX(0)}25%{transform:translateX(-4px)}75%{transform:translateX(4px)}}
+@keyframes blink{0%,55%,100%{transform:scaleY(1)}72%{transform:scaleY(.1)}}
+.word{font:900 22px/1 var(--disp);letter-spacing:-.03em}
+.where{margin:0 auto 0 8px;font:500 13px/1.3 var(--mono);color:var(--fog);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.where.hot{color:#fff}
+.seg{position:relative;display:flex;background:var(--slate);border-radius:20px;padding:3px}
+.seg button{position:relative;z-index:1;min-height:34px;padding:0 16px;border-radius:17px;color:var(--fog);font-size:14px;font-weight:600;white-space:nowrap;transition:color .45s var(--ease)}
+.seg button:hover{color:#fff}
+.seg button[aria-pressed=true]{color:#000}
+.thumb{position:absolute;left:0;top:3px;bottom:3px;width:0;border-radius:17px;background:#fff;transition:transform .55s var(--ease),width .55s var(--ease)}
+.thumb.still{transition:none}
+.textbtn{min-height:44px;padding:0 8px;font-weight:600}
+.textbtn:hover{text-decoration:underline;text-underline-offset:4px}
+.stop{min-height:44px;padding:0 22px;border-radius:22px;background:#fff;color:#000;font-weight:600;white-space:nowrap}
+.stop kbd{font:500 12px var(--mono);color:#777;margin-left:8px}
+.estop{min-height:44px;padding:0 18px;border-radius:22px;box-shadow:inset 0 0 0 1.5px #fff;font-weight:600;white-space:nowrap}
+
+/* The two views are one layout: three columns, the outer two at 0fr in Twin. Switching animates the columns, so the twin
+   slides into the middle while camera and policy input open beside it (and back); the 3D scene resizes as it goes. */
+.stage{position:relative;display:grid;grid-template-columns:0fr 1fr 0fr;column-gap:0;padding:0;min-height:0;
+  transition:grid-template-columns .8s var(--ease) .14s,column-gap .8s var(--ease) .14s,padding .8s var(--ease) .14s}
+.stage.m-pipe{grid-template-columns:1fr 1fr 1fr;column-gap:clamp(10px,1.4vw,24px);padding:4px var(--pad) 0;
+  transition:grid-template-columns .8s var(--ease),column-gap .8s var(--ease),padding .8s var(--ease)}
+.pane{position:relative;margin:0;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+.p-cam,.p-pol{opacity:0;transform:translateY(10px);pointer-events:none;transition:opacity .28s var(--ease),transform .28s var(--ease)}
+.m-pipe .p-cam,.m-pipe .p-pol{opacity:1;transform:none;pointer-events:auto;transition:opacity .7s var(--ease) .42s,transform .7s var(--ease) .42s}
+.m-pipe .p-pol{transition-delay:.54s}
+.media{position:relative;flex:1;min-height:0}
+.media iframe{position:absolute;inset:0;width:100%;height:100%;border:0;display:block;background:#000}
+.media img,.media canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;display:block}
+/* Inspection card (owner 12:25): one large current camera picture with the crop box + the cut-out the models get,
+   same height side by side; under them small, equal thumbnails of THIS brick only: the faces the overhead camera's
+   deprojection gave, then the side / hand views as they come (the saved record with labels once it is written).
+   Used twice: the floating panel's Now tab (Twin view) and pane 3 of the Pipeline view. */
+.ic{display:flex;flex-direction:column;gap:10px}
+.ic-main{display:grid;grid-template-columns:16fr 9fr;gap:8px}
+.ic figure{margin:0;min-width:0}
+.ic .im{position:relative;border-radius:10px;background:#0b0b0b;overflow:hidden}
+.ic-cur .im{aspect-ratio:16/9}
+.ic-cut .im{aspect-ratio:1}
+.ic-main img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+.ic figcaption{margin-top:4px;font:500 10.5px var(--mono);color:#7a7a7a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ic-none{margin:0;font-size:12.5px;color:var(--fog)}
+.ic-h{display:flex;align-items:baseline;gap:8px;padding-top:8px;border-top:1px solid rgba(255,255,255,.07)}
+.ic-h b{font:700 12px var(--mono)}
+.ic-h span{font:500 10.5px var(--mono);color:#7a7a7a}
+.ic-strip{display:flex;flex-wrap:wrap;gap:6px}
+.ic-strip figure{width:46px}
+.ic-strip .im{width:46px;height:46px;border-radius:7px}
+.ic-strip img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.ic-strip .fc img{inset:8%;width:84%;height:84%;object-fit:contain}
+.ic-strip figcaption{margin-top:2px;font-size:9px;text-align:center;color:#6a6a6a}
+.ic-strip .mk .im{box-shadow:inset 0 0 0 2px var(--red)}
+.ic-strip .mk figcaption{color:var(--red)}
+.ic-strip .un .im{box-shadow:inset 0 0 0 1px #555}
+.ic-strip .new .im{box-shadow:inset 0 0 0 2px #fff}
+.ic-strip .sep{flex:none;width:1px;height:46px;margin:0 4px;background:rgba(255,255,255,.14)}
+.ic-why{margin:0;font-size:12px;line-height:1.4;color:#a8a8a8}
+.ic-why:empty{display:none}
+.p-pol .ic{position:absolute;inset:0;overflow:auto;scrollbar-width:thin;scrollbar-color:#333 transparent}
+.media.none::before{content:attr(data-empty);position:absolute;inset:0;display:grid;place-items:center;padding:24px;text-align:center;color:var(--fog);font-size:14px}
+.cap{max-height:0;opacity:0;overflow:hidden;white-space:nowrap;transition:max-height .7s var(--ease) .1s,opacity .25s var(--ease),padding .7s var(--ease) .1s}
+.m-pipe .cap{max-height:96px;opacity:1;padding-bottom:12px;transition:max-height .8s var(--ease),opacity .6s var(--ease) .5s,padding .8s var(--ease)}
+.cap span{overflow:hidden;text-overflow:ellipsis}
+.cap b{display:block;font:900 clamp(16px,1.5vw,22px)/1.15 var(--disp);letter-spacing:-.02em}
+.cap b i{font:500 13px var(--mono);color:var(--fog);font-style:normal;margin-right:10px;vertical-align:3px}
+.cap span{display:block;margin-top:4px;color:var(--fog);font-size:13px}
+
+.band{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:20px 48px;align-items:end;padding:22px var(--pad) clamp(16px,3.2vh,34px)}
+/* Every line of the band has a fixed height, so nothing below or above it ever moves; text changes fade out and in */
+.fx{transition:opacity .36s var(--ease),transform .36s var(--ease)}
+.fx.out{opacity:0;transform:translateY(6px);transition-duration:.18s}
+.head{margin:0;height:calc(var(--hs) * 1.14);display:flex;align-items:flex-end;font:900 var(--hs)/1.1 var(--disp);letter-spacing:-.04em;white-space:nowrap;overflow:hidden}
+.head.bad{color:var(--red)}
+.head > span{flex:none;white-space:nowrap}
+.head .ch{display:inline-block;white-space:pre;will-change:transform,opacity}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.sub{margin:12px 0 0;height:2.9em;font-size:clamp(16px,1.25vw,19px);line-height:1.45;max-width:62ch;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}
+.prog{display:flex;align-items:center;gap:8px;height:20px;margin-top:10px;font:500 13px var(--mono);color:var(--fog);white-space:nowrap;overflow:hidden;transition:opacity .4s var(--ease)}
+.prog.off{opacity:0}
+.dots{display:flex;gap:8px;align-items:center;flex:none}
+.prog .d{width:10px;height:10px;border-radius:50%;box-shadow:inset 0 0 0 2px #4a4a4a;flex:none;animation:dotin .5s var(--ease) backwards;transition:background-color .4s var(--ease),box-shadow .4s var(--ease),transform .4s var(--ease)}
+.prog .d.ok,.prog .d.running{background:#fff;box-shadow:none}
+.prog .d.running{transform:scale(1.4)}
+.prog .d.failed{background:var(--red);box-shadow:none}
+.prog .d.paused{box-shadow:inset 0 0 0 2px #9a9a9a;animation:dotin .5s var(--ease) backwards,breathe 2.4s ease-in-out infinite}
+@keyframes breathe{0%,100%{opacity:.3}50%{opacity:1}}
+@keyframes dotin{from{opacity:0;transform:scale(.4)}}
+.prog .t{margin-left:6px;flex:none}
+#progM{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.prog .bad{color:var(--red);font-weight:700}
+@keyframes rise{from{opacity:0;transform:translateY(10px)}}
+.reveal{animation:rise .8s var(--ease) backwards;animation-delay:var(--d,0ms)}
+.cmd{display:flex;gap:12px;align-items:center;margin-top:24px;max-width:680px}
+.mic{flex:none;width:56px;height:56px;border-radius:50%;background:#fff;color:#000;display:grid;place-items:center;transition:background-color .35s var(--ease),color .35s var(--ease),opacity .35s var(--ease),box-shadow .16s linear}
+.mic svg{width:22px;height:22px}
+.mic[data-s=rec]{background:#000;color:#fff;box-shadow:0 0 0 2px #fff,0 0 0 calc(2px + var(--lv,0) * 14px) #333}
+.mic[data-s=busy]{opacity:.45;cursor:progress}
+.mic[data-s=off]{background:var(--slate);color:var(--fog)}
+.field{flex:1;display:flex;align-items:center;background:var(--slate);border-radius:28px;min-height:56px;padding:0 7px 0 22px}
+.field:focus-within{box-shadow:0 0 0 2px #fff}
+.field input{flex:1;background:none;border:0;outline:0;font-size:17px;min-height:54px}
+.field input::placeholder{color:var(--fog)}
+.send{min-height:42px;padding:0 16px;border-radius:21px;font-weight:600}
+.send:hover{background:#2a2a2a}
+.nums{display:grid;grid-template-columns:repeat(4,clamp(104px,9.5vw,150px));gap:12px clamp(16px,2vw,32px);margin:0}
+.nums .v{display:block;font-variant-numeric:tabular-nums}
+.nums .v.pop{animation:pop .5s var(--ease)}
+@keyframes pop{from{opacity:.2}}
+.nums dt{font-size:13px;color:var(--fog)}
+.nums dd{margin:2px 0 0;font:700 clamp(22px,2.2vw,32px)/1.1 var(--mono);letter-spacing:-.02em;white-space:nowrap}
+.nums small{display:block;margin-top:4px;font:500 13px var(--mono);letter-spacing:0;color:var(--fog)}
+
+.drawer{position:fixed;z-index:20;top:0;right:0;bottom:0;width:min(460px,100vw);background:#000;box-shadow:-1px 0 0 var(--slate),-40px 0 80px #000;display:flex;flex-direction:column;
+  transform:translateX(104%);visibility:hidden;transition:transform .5s var(--ease),visibility 0s linear .5s}
+.drawer.open{transform:none;visibility:visible;transition:transform .5s var(--ease),visibility 0s}
+.db.in{animation:rise .5s var(--ease) backwards}
+.dh{display:flex;align-items:center;gap:4px;padding:14px 12px 12px 16px;border-bottom:1px solid var(--slate)}
+.dtabs{display:flex;gap:2px;flex:1;overflow-x:auto}
+.dtabs button{min-height:40px;padding:0 10px;border-radius:20px;color:var(--fog);font-weight:600;white-space:nowrap}
+.dtabs button:hover{color:#fff}
+.dtabs button[aria-selected=true]{color:#000;background:#fff}
+.x{width:44px;height:44px;border-radius:50%;font-size:22px;line-height:1;flex:none}
+.x:hover{background:var(--slate)}
+.db{flex:1;overflow:auto;padding:20px 24px 40px}
+.db h3{margin:30px 0 10px;font-size:13px;font-weight:600;color:var(--fog)}
+.db > h3:first-child{margin-top:0}
+.instr{margin:0;font:900 20px/1.25 var(--disp);letter-spacing:-.02em;overflow-wrap:anywhere}
+.meta{margin:6px 0 0;color:var(--fog);font-size:13px}
+.list{list-style:none;margin:0;padding:0}
+.list li{display:grid;grid-template-columns:22px minmax(0,1fr) auto;gap:10px;padding:9px 0;border-bottom:1px solid var(--line)}
+.list .n{font:500 13px var(--mono);color:var(--fog);padding-top:2px}
+.list .w{font:500 13px var(--mono);color:var(--fog);white-space:nowrap;padding-top:2px}
+.list .w.ok{color:#fff}
+.list .w.bad{color:var(--red)}
+.list .w.paused{color:#9a9a9a;animation:breathe 2.4s ease-in-out infinite}
+.list li.paused > span:nth-child(2){color:var(--fog)}
+.list .w.on{color:#000;background:#fff;padding:0 6px;border-radius:4px;align-self:start}
+.list small{display:block;color:var(--fog);font-size:13px}
+.why{margin:14px 0 0}
+.calls{list-style:none;margin:0;padding:0;font:500 13px/1.7 var(--mono);color:var(--fog)}
+.calls b{color:#fff;font-weight:500}
+.calls .bad{color:var(--red)}
+.chat{list-style:none;margin:0;padding:0;display:grid;gap:9px}
+.chat li{display:grid;grid-template-columns:58px minmax(0,1fr);gap:10px}
+.chat .who{font:500 13px var(--mono);color:var(--fog);padding-top:2px}
+.chat .ask .txt{font-weight:600}
+.st{padding:16px 0;border-bottom:1px solid var(--line)}
+.st:first-child{padding-top:0}
+.st-h{display:flex;align-items:baseline;gap:10px}
+.st-h b{font-weight:600}
+.st-h span{margin-left:auto;font:500 13px var(--mono);color:var(--fog);white-space:nowrap}
+.st-h span.bad{color:var(--red)}
+.st select,.fl input[type=text],.fl input[type=number],.fl select{min-height:44px;background:var(--slate);border:0;border-radius:10px;padding:0 12px;font-size:16px}
+.st select{margin-top:10px;width:100%}
+.st p{margin:6px 0 0;color:var(--fog);font-size:13px;overflow-wrap:anywhere}
+.st p.one{color:#fff;font-size:15px}
+.st p:empty{display:none}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.pill{min-height:44px;padding:0 18px;border-radius:22px;background:var(--slate);font-weight:600}
+.pill:hover{background:#2a2a2a}
+.pill.white{background:#fff;color:#000}
+.pill:disabled{opacity:.4;cursor:default}
+.fl{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:10px 0}
+.fl input[type=text],.fl input[type=number],.fl select{width:13em}
+.fl input[type=checkbox]{width:22px;height:22px;accent-color:#fff}
+.cams{display:grid;gap:20px}
+/* Details > Overlay: the twin from the top camera's calibration over that camera's picture */
+.drawer.wide{width:min(1180px,100vw)}
+.ovbox{position:relative;aspect-ratio:16/9;background:#0a0a0a;border-radius:10px;overflow:hidden}
+.ovbox img,.ovbox iframe{position:absolute;inset:0;width:100%;height:100%;border:0;display:block}
+.ovbox iframe{background:transparent;pointer-events:none}
+.ovctl{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:4px 24px;margin-top:8px}
+.ovg{margin:18px 0 0;font-size:13px;font-weight:600;color:#fff;display:flex;align-items:center;gap:14px}
+.ovg small{font-weight:400;color:var(--fog)}
+.ovctl label{display:grid;grid-template-columns:3.6em 30px 1fr 30px 4.6em;align-items:center;gap:6px;font-size:13px;color:var(--fog)}
+.ovctl label button{min-height:30px;width:30px;padding:0;border-radius:50%;border:1px solid var(--slate);color:#fff;font:600 16px/1 var(--mono)}
+.ovctl label button:active{background:#fff;color:#000}
+.ovctl label b{font:500 12px var(--mono);color:#fff;text-align:right}
+.ovctl input[type=range]{width:100%;accent-color:#fff}
+/* Details > Hardware: live load per chip from the accelerator monitor (:18805) */
+.hwg{display:grid;gap:16px}
+.hwc{border:1px solid var(--slate);border-radius:12px;padding:14px 16px}
+.hwc .hd{display:flex;align-items:baseline;justify-content:space-between;gap:10px}
+.hwc .hd b{font-size:15px;font-weight:600}
+.hwc .hd span{font:500 12px var(--mono);color:var(--fog)}
+.hwc .nums{display:flex;align-items:baseline;gap:16px;margin:6px 0 8px}
+.hwc .now{font:700 34px/1 var(--mono);color:#fff}
+.hwc .pk{font:500 13px var(--mono);color:var(--fog)}
+.hwc .pk em{font-style:normal;color:#fff}
+.hwc svg{display:block;width:100%;height:56px}
+.hwc .on{margin:8px 0 0;font-size:12px;color:var(--fog);line-height:1.5}
+.ovrow{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:12px}
+.ovrow button{min-height:36px;padding:0 14px;border-radius:18px;border:1px solid var(--slate);color:#fff}
+.ovrow button[aria-pressed=true]{background:#fff;color:#000}
+.cams figure{margin:0}
+.cams figcaption{font-size:13px;color:var(--fog);margin-bottom:6px}
+.cbox{position:relative;aspect-ratio:4/3;background:#0a0a0a;border-radius:6px;overflow:hidden}
+.cbox img,.cbox canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;display:block}
+.evs{list-style:none;margin:12px 0 0;padding:0;font:500 13px/1.5 var(--mono)}
+.evs summary{display:grid;grid-template-columns:auto auto minmax(0,1fr);gap:10px;padding:4px 0;cursor:pointer;list-style:none}
+.evs summary::-webkit-details-marker{display:none}
+.evs time,.evs .es{color:var(--fog)}
+.evs .et{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.evs details[open] .et{white-space:normal}
+.evs .bad .et{color:var(--red)}
+.evs pre{margin:4px 0 10px;padding:10px;background:var(--slate);border-radius:6px;overflow:auto;max-height:260px;color:#ddd;font:13px/1.4 var(--mono)}
+
+/* Inspection panel (owner 2026-12-06 10:00): floats over the stage; Now = what the models judge this second, Textures =
+   the face textures the overhead camera found per brick, Scans = the exact crops the anomaly models got per brick.
+   Drag by the header, fold to the header; position and tab are remembered on this screen. */
+.gal{position:absolute;right:var(--pad);top:10px;width:min(360px,calc(100% - 2*var(--pad)));max-height:calc(100% - 20px);z-index:6;display:flex;flex-direction:column;
+  background:rgba(8,8,8,.74);-webkit-backdrop-filter:blur(18px) saturate(1.2);backdrop-filter:blur(18px) saturate(1.2);border-radius:16px;
+  box-shadow:0 0 0 1px rgba(255,255,255,.09),0 24px 60px rgba(0,0,0,.55);overflow:hidden;transition:opacity .3s var(--ease)}
+.gal.drag{transition:none;user-select:none}
+.gh{display:flex;align-items:center;gap:10px;padding:10px 10px 10px 14px;cursor:grab;touch-action:none}
+.gal.drag .gh{cursor:grabbing}
+.gh b{font-size:13px;font-weight:600;letter-spacing:.01em}
+.gh .gn{font:500 11px var(--mono);color:var(--fog)}
+.gh .fold{margin-left:auto;width:28px;height:28px;border-radius:50%;color:var(--fog);font:600 15px/1 var(--mono)}
+.gh .fold:hover{color:#fff;background:var(--slate)}
+.gtabs{position:relative;display:flex;margin:0 10px 8px;background:var(--slate);border-radius:15px;padding:2px}
+.gtabs button{flex:1;min-height:28px;border-radius:13px;font-size:12px;font-weight:600;color:var(--fog);transition:color .3s var(--ease),background-color .3s var(--ease)}
+.gtabs button:hover{color:#fff}
+.gtabs button[aria-selected=true]{background:#fff;color:#000}
+.gtabs button i{font:500 10px var(--mono);font-style:normal;margin-left:5px;opacity:.6}
+.gal.folded .gtabs,.gal.folded .gb{display:none}
+.gb{position:relative;overflow:auto;padding:0 12px 12px;scrollbar-width:thin;scrollbar-color:#333 transparent;min-height:0}
+.gb section[hidden]{display:none}
+.gb .empty{font-size:13px;padding:6px 2px 4px}
+.glab{margin:12px 0 6px;font:600 10.5px/1.2 Geist,system-ui,sans-serif;letter-spacing:.08em;text-transform:uppercase;color:var(--fog)}
+.glab:first-child{margin-top:2px}
+.gnow img{width:100%;display:block;border-radius:10px;background:#111}
+.gnow .t{margin-top:6px;font-size:12px;line-height:1.4;color:#cfcfcf;max-height:5.6em;overflow:hidden}
+.gbr{display:flex;align-items:baseline;gap:8px;margin:0 0 6px}
+.gbr .id{display:inline-flex;align-items:center;gap:6px;font:700 12px var(--mono)}
+.gbr .dot{width:9px;height:9px;border-radius:3px;flex:none;box-shadow:inset 0 0 0 1px rgba(255,255,255,.18)}
+.gbr .v{font-size:12px;font-weight:600}
+.gbr .v.mk{color:var(--red)}
+.gbr .v.un{color:var(--fog)}
+.gbr .to{font-size:12px;color:var(--fog)}
+.gbr time{margin-left:auto;font:500 10.5px var(--mono);color:#666}
+.gcard{padding:10px 0 12px;border-top:1px solid rgba(255,255,255,.07)}
+.gcard:first-child{border-top:0;padding-top:2px}
+.gfaces{display:grid;grid-template-columns:repeat(3,1fr);gap:6px 12px}
+.gface{margin:0;cursor:zoom-in}
+.gface .im,.gscan .im{position:relative;aspect-ratio:1;border-radius:8px;background:#0e0e0e;overflow:hidden}
+.gface img{position:absolute;inset:6%;width:88%;height:88%;object-fit:contain}
+.gface figcaption{display:flex;justify-content:space-between;gap:4px;margin-top:3px;font:500 10px var(--mono);color:#777}
+.gface figcaption .mk,.gscan .mk{color:var(--red)}
+.gface.mk .im,.gscan.mk .im{box-shadow:inset 0 0 0 2px var(--red)}
+.gscans{display:grid;grid-template-columns:repeat(auto-fill,minmax(54px,1fr));gap:5px}
+.gscan{margin:0;cursor:zoom-in}
+.gscan img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.gscan.un .im{box-shadow:inset 0 0 0 1px #555}
+.gscan .hc{position:absolute;left:3px;top:3px;padding:0 4px;border-radius:4px;background:rgba(0,0,0,.7);font:600 9px/14px var(--mono);color:#ddd}
+.gscan figcaption{margin-top:2px;font:500 9.5px var(--mono);color:#666;text-align:center;white-space:nowrap}
+.gscan figcaption.hi{color:#fff}
+.gwhy{margin:6px 0 0;font-size:11.5px;line-height:1.35;color:#8a8a8a}
+.gzoom{position:absolute;inset:0;z-index:2;display:flex;flex-direction:column;background:rgba(6,6,6,.96);padding:10px 12px 12px;opacity:0;visibility:hidden;transition:opacity .25s var(--ease),visibility 0s .25s}
+.gzoom.on{opacity:1;visibility:visible;transition:opacity .25s var(--ease),visibility 0s}
+.gzoom .zi{flex:1;min-height:0;display:grid;place-items:center;cursor:zoom-out}
+.gzoom img{width:100%;height:100%;object-fit:contain;border-radius:10px}
+.gzoom .zc{margin-top:8px;font-size:12px;line-height:1.45;color:#ddd}
+.gzoom .zc b{font:700 12px var(--mono)}
+.gzoom .zc .n{font:500 11.5px var(--mono);color:var(--fog)}
+.gzoom .zn{display:flex;align-items:center;gap:6px;margin-top:8px}
+.gzoom .zn button{min-height:30px;padding:0 12px;border-radius:15px;background:var(--slate);font-size:12px;font-weight:600}
+.gzoom .zn button:hover{background:#262626}
+.gzoom .zn span{font:500 11px var(--mono);color:var(--fog);margin-right:auto}
+@media (max-width:900px){.gal{max-height:calc(100% - 20px);width:calc(100% - 2*var(--pad))}}
+/* Plan tab (owner 10:40 "a proper visualiser for our geometric planning"): the arrange tool's geometry from above,
+   oriented like the top camera (away from the robot = up, robot's left = left) */
+.pmap{position:relative;border-radius:12px;background:#070707;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);overflow:hidden}
+.pmap svg{display:block;width:100%;height:auto}
+.pmap text{font:600 var(--fs,15px) "Geist Mono",ui-monospace,monospace;paint-order:stroke;stroke:#000;stroke-width:calc(var(--u,1) * 4px);stroke-linejoin:round}
+.pmap .dim{fill:#8a8a8a;font-weight:500;font-size:calc(var(--fs,15px) * .85)}
+.pmap [stroke-width]{vector-effect:non-scaling-stroke}
+.gal.wide{width:min(460px,calc(100% - 2*var(--pad)))}
+.pkey{display:flex;flex-wrap:wrap;gap:4px 12px;margin:8px 0 0;font:500 10.5px var(--mono);color:#777}
+.pkey i{display:inline-block;width:14px;height:0;border-top:2px solid #fff;vertical-align:middle;margin-right:5px}
+.pkey i.d{border-top-style:dashed;opacity:.6}
+.pkey i.g{border-color:#888;border-top-style:dashed}
+.pkey i.r{border-color:var(--red)}
+.psum{margin:10px 0 0;font-size:12.5px;line-height:1.45;color:#ddd}
+.psum b{font-weight:600}
+.psum .n{font:500 11.5px var(--mono);color:var(--fog)}
+.psum .bad{color:var(--red)}
+.psteps{list-style:none;margin:8px 0 0;padding:0;display:grid;gap:3px;font:500 12px/1.4 var(--mono)}
+.psteps li{display:grid;grid-template-columns:18px auto 1fr auto;gap:8px;align-items:center;color:#cfcfcf}
+.psteps .n{color:#666}
+.psteps .dot{width:9px;height:9px;border-radius:3px}
+.psteps .w{color:var(--fog)}
+.psteps .w.on{color:#fff;font-weight:700}
+.psteps .w.ok{color:#9a9a9a}
+.psteps .w.bad{color:var(--red)}
+/* the 3D plan overlay's switch, on the stage itself (owner 11:00 "make the plan 3d overlay toggleable"); key L */
+.ptog{position:absolute;left:50%;top:10px;transform:translateX(-50%);z-index:7;display:flex;align-items:center;gap:8px;min-height:32px;padding:0 14px 0 10px;border-radius:16px;
+  background:rgba(8,8,8,.74);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);box-shadow:0 0 0 1px rgba(255,255,255,.14);color:var(--fog);font-size:12.5px;font-weight:600;white-space:nowrap;transition:background-color .3s var(--ease),color .3s var(--ease)}
+.ptog:hover{color:#fff}
+.ptog .sw{position:relative;width:26px;height:15px;border-radius:8px;background:#333;transition:background-color .3s var(--ease)}
+.ptog .sw::after{content:"";position:absolute;left:2px;top:2px;width:11px;height:11px;border-radius:50%;background:#888;transition:transform .3s var(--ease),background-color .3s var(--ease)}
+.ptog[aria-pressed=true]{color:#fff}
+.ptog[aria-pressed=true] .sw{background:#fff}
+.ptog[aria-pressed=true] .sw::after{transform:translateX(11px);background:#000}
+.ptog kbd{font:500 11px var(--mono);color:#666;margin-left:2px}
+.ptwin{display:flex;align-items:center;gap:8px;margin:10px 0 0;font-size:12px;color:var(--fog);cursor:pointer}
+.ptwin input{accent-color:#fff}
+/* Conversation (owner 10:40: "the chat not just a cut-off subheading where you can barely read"): every line in full,
+   newest at the bottom; floats bottom-left over the stage, folds to its header */
+.talk{position:absolute;left:var(--pad);bottom:10px;width:min(400px,calc(100% - 2*var(--pad)));max-height:calc(100% - 20px);z-index:6;display:flex;flex-direction:column;
+  background:rgba(8,8,8,.74);-webkit-backdrop-filter:blur(18px) saturate(1.2);backdrop-filter:blur(18px) saturate(1.2);border-radius:16px;
+  box-shadow:0 0 0 1px rgba(255,255,255,.09),0 24px 60px rgba(0,0,0,.55);overflow:hidden}
+.talk .gh{cursor:default}
+.talk.folded .tl{display:none}
+.tl{list-style:none;margin:0;padding:2px 12px 12px;overflow:auto;display:flex;flex-direction:column;gap:8px;scrollbar-width:thin;scrollbar-color:#333 transparent;min-height:0}
+.tl li{display:flex;flex-direction:column;max-width:88%;animation:tin .35s var(--ease) backwards}
+@keyframes tin{from{opacity:0;transform:translateY(6px)}}
+.tl .meta{font:500 10.5px var(--mono);color:#6e6e6e;margin:0 2px 2px}
+.tl .txt{padding:7px 11px;border-radius:13px;font-size:13.5px;line-height:1.42;color:#eee;background:#1b1b1b;white-space:pre-wrap;overflow-wrap:anywhere}
+.tl .op{align-self:flex-end;align-items:flex-end}
+.tl .op .txt{background:#fff;color:#000;border-bottom-right-radius:4px}
+.tl .planner .txt{background:#151515;box-shadow:inset 0 0 0 1px #2a2a2a;border-bottom-left-radius:4px}
+.tl .robot .txt{border-bottom-left-radius:4px}
+.tl .ask .txt{box-shadow:inset 0 0 0 1.5px #fff;font-weight:600}
+.tl .sys{align-self:center;max-width:100%;align-items:center;text-align:center}
+.tl .sys .txt{background:none;padding:0 6px;color:#7d7d7d;font-size:12px}
+.tl .sys .meta{display:none}
+.tl .bad .txt{color:var(--red)}
+.tl .empty{color:var(--fog);font-size:13px;align-self:flex-start;max-width:100%}
+.talk .more{position:absolute;right:14px;bottom:12px;min-height:26px;padding:0 10px;border-radius:13px;background:#fff;color:#000;font:600 11px var(--mono);box-shadow:0 6px 18px rgba(0,0,0,.5)}
+@media (max-width:900px){.talk{position:relative;left:auto;bottom:auto;width:auto;margin:10px var(--pad) 0;max-height:40vh}}
+.toast{position:fixed;left:50%;top:76px;transform:translate(-50%,-12px);opacity:0;background:#fff;color:#000;padding:11px 18px;border-radius:22px;font-weight:600;pointer-events:none;transition:opacity .25s,transform .25s;max-width:calc(100vw - 32px);z-index:30}
+.toast.on{opacity:1;transform:translate(-50%,0)}
+
+@media (max-width:900px){
+  html,body{height:auto}
+  body{display:block;overflow:auto}
+  .stage,.stage.m-pipe{grid-template-columns:minmax(0,1fr);transition:none}
+  .stage{height:56vh;min-height:300px}
+  .stage:not(.m-pipe) .p-cam,.stage:not(.m-pipe) .p-pol{display:none}
+  .stage.m-pipe{height:auto}
+  .m-pipe .pane{height:48vh;min-height:260px}
+  .band{grid-template-columns:minmax(0,1fr)}
+  .nums{grid-template-columns:repeat(2,clamp(120px,40vw,180px));justify-content:start}
+}
+@media (max-width:620px){
+  .where{order:9;flex-basis:100%;margin:0}
+  .brand{margin-right:auto}
+  .seg{order:8}
+  .stop kbd{display:none}
+}
+/* Settings: one sheet over the page; the page stays as it is. Mode first, then how each stage works. */
+.sheet{position:fixed;inset:0;z-index:25;display:grid;place-items:center;padding:24px;background:rgba(0,0,0,.55);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);opacity:0;visibility:hidden;transition:opacity .35s var(--ease),visibility 0s .35s}
+.sheet.open{opacity:1;visibility:visible;transition:opacity .35s var(--ease),visibility 0s}
+.sheet .pan{width:min(620px,100%);max-height:calc(100vh - 48px);overflow:auto;background:#000;border-radius:22px;box-shadow:0 0 0 1px var(--slate),0 40px 120px #000;padding:26px 28px 30px;transform:translateY(14px);transition:transform .45s var(--ease)}
+.sheet.open .pan{transform:none}
+.pan .ph{display:flex;align-items:center;margin-bottom:6px}
+.pan .ph b{font:900 26px/1 var(--disp);letter-spacing:-.03em}
+.pan .ph .x{margin-left:auto}
+.pan h3{margin:28px 0 12px;font-size:13px;font-weight:600;color:var(--fog)}
+.modes{display:grid;gap:8px}
+.modes button{display:block;width:100%;text-align:left;padding:14px 16px;border-radius:14px;background:var(--slate);transition:background-color .3s var(--ease),color .3s var(--ease)}
+.modes button b{display:block;font-weight:600}
+.modes button span{display:block;margin-top:2px;font-size:14px;color:var(--fog);transition:color .3s var(--ease)}
+.modes button:hover{background:#242424}
+.modes button[aria-pressed=true]{background:#fff;color:#000}
+.modes button[aria-pressed=true] span{color:#555}
+.pan .row{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chips button{min-height:40px;padding:0 16px;border-radius:20px;background:var(--slate);font-weight:600;color:var(--fog)}
+.chips button:hover{color:#fff}
+.chips button[aria-pressed=true]{background:#fff;color:#000}
+.pan .note{margin:8px 0 0;font-size:14px;color:var(--fog)}
+.pan .fl select,.pan .fl input[type=text],.pan .fl input[type=number]{width:16em}
+.pan input[type=range]{width:16em;accent-color:#fff}
+.pan details{margin-top:28px}
+.pan summary{cursor:pointer;font-size:13px;font-weight:600;color:var(--fog)}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<header class="top reveal">
+  <div class="brand">
+    <svg id="mark" class="mark" viewBox="0 0 64 32" fill="none" aria-hidden="true"><path d="M2.5 11V2.5h11M50.5 2.5h11V11M61.5 21v8.5h-11M13.5 29.5h-11V21" stroke="#fff" stroke-width="5.5"></path><g class="eyes"><circle cx="17" cy="16" r="8.5"></circle><circle cx="47" cy="16" r="8.5"></circle></g></svg>
+    <span class="word">brickd</span>
+  </div>
+  <span class="where" id="where">connecting</span>
+  <div class="seg" id="seg" role="group" aria-label="View"><i class="thumb still" id="thumb" aria-hidden="true"></i><button type="button" data-view="twin" aria-pressed="true" title="The 3D twin of the arm and the bricks">Twin</button><button type="button" data-view="pipe" aria-pressed="false" title="Camera, twin and policy input side by side">Pipeline</button></div>
+  <button type="button" class="textbtn" id="bSettings" aria-haspopup="dialog" aria-controls="sheet">Settings</button>
+  <button type="button" class="textbtn" id="bDetails" aria-expanded="false" aria-controls="drawer">Details</button>
+  <button type="button" class="estop" id="bEstop" hidden>E-stop</button>
+  <button type="button" class="stop" id="bStop">Stop<kbd>esc</kbd></button>
+</header>
+
+<main class="stage m-twin reveal" id="stage" style="--d:120ms">
+  <figure class="pane p-cam">
+    <div class="cap"><b><i>1</i>Camera</b><span class="fx" id="capCam"></span></div>
+    <div class="media" id="mediaCam" data-empty="No camera frame yet."><img id="camImg" alt="Camera frame from the rig" hidden><canvas id="camCv" hidden></canvas></div>
+  </figure>
+  <figure class="pane p-twin">
+    <div class="cap"><b><i>2</i>Twin</b><span>What we measure: joints, bricks, plates.</span></div>
+    <div class="media"><iframe id="scene" title="3D twin of the SO-101 and the measured bricks" src="brickd/index.html?cams=0&amp;embed=1"></iframe></div>
+  </figure>
+  <figure class="pane p-pol">
+    <div class="cap"><b><i>3</i>Inspection</b><span class="fx" id="capPol"></span></div>
+    <div class="media" id="mediaPol" data-empty="No policy frame yet."><img id="polImg" alt="Policy input rendered from the twin" hidden><canvas id="polCv" hidden></canvas>
+<div class="ic" id="ic2"><div class="ic-main"><figure class="ic-cur"><div class="im"><img id="ic2Cur" alt="The camera picture being judged, with the crop box" hidden></div><figcaption id="ic2CurT">camera · crop box</figcaption></figure><figure class="ic-cut"><div class="im"><img id="ic2Cut" alt="The cut-out the models get, with their answer" hidden></div><figcaption>cut out · what the models get</figcaption></figure></div><p class="ic-none" id="ic2None">No inspection of this brick yet.</p><div class="ic-h"><b id="ic2B"></b><span id="ic2N"></span></div><div class="ic-strip" id="ic2Strip"></div><p class="ic-why" id="ic2Why"></p></div></div>
+  </figure>
+  <aside class="gal" id="gal" hidden aria-label="Inspection: live model input, brick textures, anomaly scans">
+    <div class="gh" id="galHead"><b id="galTitle">Inspection</b><span class="gn" id="galN"></span><button type="button" class="fold" id="galFold" aria-expanded="true" aria-label="Fold the inspection panel">&minus;</button></div>
+    <div class="gtabs" id="galTabs" role="tablist"><button type="button" role="tab" data-g="now" aria-selected="true">Now</button><button type="button" role="tab" data-g="tex" aria-selected="false">Textures<i id="galNT"></i></button><button type="button" role="tab" data-g="scan" aria-selected="false">Scans<i id="galNS"></i></button><button type="button" role="tab" data-g="plan" aria-selected="false">Plan</button></div>
+    <div class="gb" id="galBody">
+      <section data-gp="now" class="gnow"><div class="ic" id="ic1"><div class="ic-main"><figure class="ic-cur"><div class="im"><img id="ic1Cur" alt="The camera picture being judged, with the crop box" hidden></div><figcaption id="ic1CurT">camera · crop box</figcaption></figure><figure class="ic-cut"><div class="im"><img id="ic1Cut" alt="The cut-out the models get, with their answer" hidden></div><figcaption>cut out · what the models get</figcaption></figure></div><p class="ic-none" id="ic1None">No inspection of this brick yet.</p><div class="ic-h"><b id="ic1B"></b><span id="ic1N"></span></div><div class="ic-strip" id="ic1Strip"></div><p class="ic-why" id="ic1Why"></p></div></section>
+      <section data-gp="tex" hidden><div id="galTex"></div></section>
+      <section data-gp="scan" hidden><div id="galScan"></div></section>
+      <section data-gp="plan" hidden><div id="galPlan"></div></section>
+    </div>
+    <div class="gzoom" id="galZoom" aria-hidden="true"><div class="zi" id="galZi"><img id="galZimg" alt=""></div><div class="zc" id="galZc"></div><div class="zn"><span id="galZpos"></span><button type="button" id="galZprev" aria-label="Previous picture">&lsaquo;</button><button type="button" id="galZnext" aria-label="Next picture">&rsaquo;</button><button type="button" id="galZx">Close</button></div></div>
+  </aside>
+  <button type="button" class="ptog" id="planTog" aria-pressed="true" hidden title="Show or hide the arrangement plan in the 3D twin (key L)"><span class="sw" aria-hidden="true"></span>Plan overlay<kbd>L</kbd></button>
+  <aside class="talk" id="talk" aria-label="Conversation with the planner and the arm">
+    <div class="gh"><b>Conversation</b><span class="gn" id="talkN"></span><button type="button" class="fold" id="talkFold" aria-expanded="true" aria-label="Fold the conversation">&minus;</button></div>
+    <ol class="tl" id="talkList" aria-live="polite"></ol>
+    <button type="button" class="more" id="talkMore" hidden>new messages &darr;</button>
+  </aside>
+</main>
+
+<section class="band">
+  <div>
+    <div class="reveal" style="--d:260ms"><h1 class="head" id="head"><span class="sr" id="headSr" aria-live="polite">brickd.</span><span id="headVis" aria-hidden="true">brickd.</span></h1></div>
+    <div class="reveal" style="--d:360ms"><p class="sub fx" id="sub"></p></div>
+    <div class="reveal" style="--d:460ms"><div class="prog off" id="prog"><span class="dots" id="dots"></span><span class="t fx" id="progT"></span><span class="fx" id="progM"></span></div></div>
+    <form class="cmd reveal" id="say" style="--d:560ms">
+      <button type="button" class="mic" id="mic" data-s="idle" aria-label="Talk (hold space)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><rect x="8.5" y="2.5" width="7" height="12" rx="3.5"></rect><path d="M5 11a7 7 0 0 0 14 0M12 18v3.5"></path></svg></button>
+      <div class="field"><input id="text" type="text" autocomplete="off" aria-label="Instruction" placeholder="Say or type what the arm should do"><button type="submit" class="send">Send</button></div>
+    </form>
+  </div>
+  <dl class="nums reveal" id="nums" style="--d:660ms">
+    <div><dt>Plan</dt><dd><span class="v" id="nPlan">–</span><small class="fx" id="wPlan">&nbsp;</small></dd></div>
+    <div><dt>Policy</dt><dd><span class="v" id="nPolicy">–</span><small class="fx" id="wPolicy">&nbsp;</small></dd></div>
+    <div><dt>Cycle</dt><dd><span class="v" id="nCycle">–</span><small class="fx" id="wCycle">&nbsp;</small></dd></div>
+    <div><dt>Picks</dt><dd><span class="v" id="nPicks">–</span><small class="fx" id="wPicks">&nbsp;</small></dd></div>
+  </dl>
+</section>
+
+<aside class="drawer" id="drawer" aria-label="Details">
+  <div class="dh">
+    <div class="dtabs" id="dtabs" role="tablist"><button type="button" role="tab" data-tab="run">Run</button><button type="button" role="tab" data-tab="methods">Methods</button><button type="button" role="tab" data-tab="cams">Cameras</button><button type="button" role="tab" data-tab="overlay">Overlay</button><button type="button" role="tab" data-tab="hw">Hardware</button><button type="button" role="tab" data-tab="log">Log</button><button type="button" role="tab" data-tab="rig">Rig</button></div>
+    <button type="button" class="x" id="bClose" aria-label="Close details">×</button>
+  </div>
+  <div class="db" id="db"></div>
+</aside>
+
+<div class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetT"><div class="pan" id="pan"></div></div>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<script>
+{
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
+const cssq = (s) => String(s).replace(/["\\]/g, '\\$&');
+const JN = ['shoulder_pan','shoulder_lift','elbow_flex','wrist_flex','wrist_roll','gripper'];
+const API = 'api/';
+// display colours (sRGB 0..1) for the colour names the chain sends; the scene wants rgb
+const RGB = {red:[0.8,0.07,0.09], green:[0.1,0.58,0.24], blue:[0.06,0.38,0.85], yellow:[0.95,0.75,0.06], orange:[0.96,0.45,0.08],
+  cyan:[0.1,0.7,0.85], pink:[0.95,0.5,0.7], purple:[0.5,0.2,0.6], white:[0.9,0.9,0.9], brown:[0.45,0.3,0.15], black:[0.12,0.12,0.12],
+  gray:[0.55,0.55,0.55], grey:[0.55,0.55,0.55]};
+const cssRgb = (c) => 'rgb(' + c.map((v) => Math.round(255 * v)).join(',') + ')';
+const clamp01 = (x) => Math.max(0, Math.min(1, +x || 0));
+const fmtMs = (ms) => ms == null ? '–' : ms < 1000 ? Math.round(ms) + ' ms' : (ms / 1000).toFixed(1) + ' s';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const STRAT = {policy:'policy', pick_only:'policy, pick only', scripted_ik:'scripted IK'};
+const SW = {idle:'idle', active:'working', ok:'ok', error:'error'};
+const STEPW = {pending:'next', running:'now', ok:'done', failed:'failed', skipped:'skipped', paused:'on hold'};   // on hold: a question stopped the plan; the answer re-plans
+const ROLE = {operator:'you', planner:'Gemma', robot:'brickd', system:'system'};
+const FL = {overlay:'Top camera with IDs', top:'Top camera', wrist:'Hand camera', inspect:'Side camera'};
+const frameLabel = (n) => FL[n] || (n.startsWith('p_') ? 'Policy input · ' + n.slice(2) : n);
+
+let S = null, mode = 'boot', bridge = null, failures = 0, offline = false, viewMode = 'twin', tab = 'run', evFilter = 'all';
+const MODES = {
+  speech: {t:'Plan from speech', d:'Say or type an order. Gemma plans it from the twin.', short:''},
+  class:  {t:'Sort by flaw', d:'Every brick is inspected and goes to the plate of its class: clean, circle, cross.', short:'sorting by flaw', verb:'sort every brick by flaw'},
+  colour: {t:'Sort by colour', d:'Every brick goes to the plate of its colour. Fastest.', short:'sorting by colour', verb:'sort every brick by colour'},
+};
+const GATE = {off:['Off', 'Straight to the arm.'], advisory:['Rehearse', 'Rehearse in the twin, then run.'],
+  gate:['Gate', 'Run only what works in the twin.'], approve:['Ask me', 'Rehearse, then ask before the arm moves.']};
+const STAGE_NAMES = {speech:'Speech', plan:'Planner', policy:'Grasp policy', watchdog:'Pickup watchdog'};
+let opMode = 'speech', sheetOpen = false;
+try { const m = localStorage.getItem('brickd.mode'); if (MODES[m]) opMode = m; } catch (err) { /* private mode */ }
+const canSort = () => !!(S && S.world && ('clusters' in S.world || /sort/i.test(String(S.world.source || ''))));
+
+let micState = 'idle', rec = null, armConfirm = false, armTimer = 0, ptt = false, hold = null;   // hold: just sent, the server has not picked it up yet
+const seen = {}, openEv = new Set();
+let worst = {}, lastLat = {}, runT0 = 0, runLast = null, runWorst = 0, evMax = 0, tries = 0, picks = 0, session = null;
+const changed = (k, v) => { const j = JSON.stringify(v ?? null); if (seen[k] === j) return false; seen[k] = j; return true; };
+const forget = (prefix) => { for (const k in seen) if (!prefix || k.startsWith(prefix)) delete seen[k]; };
+const stageOf = (id) => ((S && S.stages) || []).find((s) => s.id === id);
+const tidy = (l) => String(l || '').replace(/^sort demo:\s*/i, '').replace(/\s*\([^)]*\)\s*$/, '').replace(/^./, (c) => c.toUpperCase());
+const backendLabel = (s) => { const b = s && (s.backends || []).find((x) => x.id === s.backend); return b ? b.label : s ? String(s.backend || '') : ''; };
+
+// Calm text changes: fade the old text out, put the new one in while it is invisible, fade in. A change that
+// arrives mid-swap only updates what will be shown, so a burst of states never makes the screen flicker.
+const swaps = new Map();
+function swap(el, content, delay = 0, opt = {}){
+  let s = swaps.get(el);
+  if (!s){ s = {want: opt.html ? el.innerHTML : el.textContent, timer: 0}; swaps.set(el, s); }
+  s.opt = opt;
+  if (content === s.want) return;
+  s.want = content;
+  if (s.timer) return;
+  s.timer = setTimeout(() => {
+    el.classList.add('out');
+    s.timer = setTimeout(() => {
+      if (s.opt.html) el.innerHTML = s.want; else el.textContent = s.want;
+      if (s.opt.then) s.opt.then(el);
+      el.classList.remove('out');
+      s.timer = 0;
+    }, 190);
+  }, delay);
+}
+function setNow(el, content, html){    // for a line that is invisible anyway: no fade, and no later swap back
+  const s = swaps.get(el); if (s){ clearTimeout(s.timer); s.timer = 0; s.want = content; }
+  if (html) el.innerHTML = content; else el.textContent = content;
+  el.classList.remove('out');
+}
+function fitHead(el){                  // one line, always: a long headline gets a smaller size, set while it is invisible
+  el.style.fontSize = '';
+  const over = el.scrollWidth / Math.max(1, el.clientWidth);
+  if (over > 1) el.style.fontSize = Math.max(18, parseFloat(getComputedStyle(el).fontSize) / over * 0.97) + 'px';
+}
+// The headline, letter by letter: the old word leaves upwards, the new one rises from under the line (the headline
+// box clips, so the letters come out of the baseline). A newer state mid-way starts from where the letters are.
+const reduced = !!(window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
+const HEAD = {shown:'brickd.', bad:false, want:null, timer:0};
+function headTo(text, bad){
+  HEAD.want = {text, bad};
+  if (HEAD.timer) return 900;          // the old word is still leaving: the newest state comes in after it
+  if (text === HEAD.shown && bad === HEAD.bad){ HEAD.want = null; return 0; }
+  const el = $('head'), old = [...$('headVis').querySelectorAll('.ch')];
+  let wait = 0;
+  if (old.length && !reduced){
+    old.forEach((c, i) => {
+      const cs = getComputedStyle(c), from = {transform: cs.transform && cs.transform !== 'none' ? cs.transform : 'translateY(0)', opacity: cs.opacity};
+      c.getAnimations().forEach((a) => a.cancel());
+      c.animate([from, {transform:'translateY(-55%)', opacity:0}], {duration:220, delay:i * 9, easing:'cubic-bezier(.5,0,.9,.5)', fill:'forwards'});
+    });
+    wait = Math.min(220 + old.length * 9, 460);
+  }
+  HEAD.timer = setTimeout(() => {
+    HEAD.timer = 0;
+    const w = HEAD.want || {text, bad}; HEAD.want = null;
+    HEAD.shown = w.text; HEAD.bad = w.bad;
+    el.classList.toggle('bad', w.bad);
+    $('headSr').textContent = w.text;
+    const vis = $('headVis');
+    vis.innerHTML = [...w.text].map((ch) => `<span class="ch">${esc(ch)}</span>`).join('');
+    fitHead(el);
+    if (!reduced) [...vis.children].forEach((c, i) => c.animate([{transform:'translateY(108%)', opacity:0}, {transform:'translateY(0)', opacity:1}],
+      {duration:620, delay:60 + i * 24, easing:'cubic-bezier(.2,.7,.1,1)', fill:'backwards'}));
+  }, wait);
+  return reduced ? 0 : wait + 60 + [...text].length * 24 + 620;   // ms until the new word stands
+}
+let drawerOpen = false;
+function toast(msg){ const t = $('toast'); t.textContent = msg; t.classList.add('on'); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('on'), 4200); }
+
+// ---------- talking to the chain server (so101-lab/src/chain/server.py), through serve.py ----------
+async function post(path, body, wav){
+  if (mode === 'demo') return Demo.post(path, body);
+  try {
+    const r = await fetch(API + path, {method:'POST', headers:{'Content-Type': wav ? 'audio/wav' : 'application/json'}, body: wav ? body : JSON.stringify(body || {})});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok && j.error) toast(j.error);
+    return {ok:r.ok, status:r.status, body:j};
+  } catch (e) { toast('The chain server does not answer.'); return {ok:false, status:0, body:{}}; }
+}
+async function poll(){
+  if (mode !== 'live') return;
+  let wait = 150;
+  try {
+    const r = await fetch(API + 'state' + (S ? '?after=' + S.rev : ''), {cache:'no-store', signal: AbortSignal.timeout(4000)});
+    if (r.status === 204){ if (failures){ failures = 0; offline = false; renderTop(); renderNow(); } }
+    else if (r.ok){ const st = await r.json(); failures = 0; offline = false; if (mode === 'live') apply(st); }
+    else throw new Error('HTTP ' + r.status);
+  } catch (e) {
+    failures++; wait = Math.min(3000, 400 * failures);
+    // 502: serve.py says the chain server is not there; anything else counts after the second miss
+    if (!offline && (failures >= 2 || e.message === 'HTTP 502')){ offline = true; renderTop(); renderNow(); }
+  }
+  setTimeout(poll, wait);
+}
+
+// ---------- state → screen ----------
+function apply(st){
+  S = st;
+  for (const f of [track, renderTop, renderNow, renderNums, renderStage, renderDrawer, renderSheet, feedScene, renderPlan, renderTalk]){
+    try { f(); } catch (e) { console.error('brickd console:', f.name, e); }
+  }
+}
+function resetCounters(){ worst = {}; lastLat = {}; runT0 = 0; runLast = null; runWorst = 0; evMax = 0; tries = 0; picks = 0; }
+function track(){                      // what the numbers need: worst latencies, cycle time, picks over tries (this page's view of the session)
+  if (S.session !== session){ session = S.session; resetCounters(); }
+  for (const s of S.stages || []) if (s.latency_ms != null){
+    const sig = (s.runs ?? '') + ':' + s.latency_ms;
+    if (lastLat[s.id] !== sig){ lastLat[s.id] = sig; worst[s.id] = Math.max(worst[s.id] || 0, s.latency_ms); }
+  }
+  for (const e of S.events || []) if (typeof e.id === 'number' && e.id > evMax){
+    evMax = e.id;
+    if (e.kind === 'attempt') tries++;
+    if (e.kind === 'picked' && e.stage === 'policy') picks++;
+  }
+  if (hold && ((S.phase !== 'idle' && !(hold.ask && S.phase === 'asking')) || (S.chain && S.chain.instruction === hold.text)
+      || performance.now() > hold.until || (hold.ask && lastAnswer() && lastAnswer().q === hold.text))) hold = null;
+  const busy = S.phase === 'planning' || S.phase === 'running';
+  if (busy && !runT0) runT0 = performance.now();
+  if (!busy && runT0){ runLast = (performance.now() - runT0) / 1000; runWorst = Math.max(runWorst, runLast); runT0 = 0; }
+}
+const speechBackend = () => mode === 'demo' ? 'demo' : (stageOf('speech') || {}).backend || 'typed';
+function phaseNow(){
+  if (micState === 'rec') return 'listening';
+  if (micState === 'busy') return 'transcribing';
+  if (mode === 'live' && offline) return 'offline';
+  if (hold && S && (S.phase === 'idle' || (hold.ask && S.phase === 'asking')) && performance.now() < hold.until) return 'sent';
+  return S ? String(S.phase || 'idle') : 'boot';
+}
+function renderTop(){
+  const w = $('where'); let text, hot = false;
+  if (mode === 'demo') text = 'demo · a sample run, not live data';
+  else if (mode === 'live' && offline) text = 'no chain server · retrying';
+  else if (!S) text = 'connecting';
+  else { const a = S.arm || {}, m = String(S.mode || ''); hot = /torque on/i.test(m) || (a.fake === false && a.armed === true);
+    text = ['live', a.fake === false || /real/i.test(m) ? 'real arm' : 'simulated arm', opMode !== 'speech' && canSort() ? MODES[opMode].short : ''].filter(Boolean).join(' · '); }
+  if (w.textContent !== text) w.textContent = text;
+  w.classList.toggle('hot', hot);
+  $('bEstop').hidden = !(mode === 'live' && S && S.arm && S.arm.armed != null);
+  const ph = phaseNow(), mk = $('mark');
+  mk.classList.toggle('blink', ['planning', 'sent', 'loading', 'transcribing'].includes(ph));
+  mk.classList.toggle('look', ['listening', 'running'].includes(ph));
+  mk.classList.toggle('alert', !!(S && S.chain && S.chain.status === 'failed' && ph === 'idle'));
+}
+function pendingAsk(){
+  const c = (S && S.chat) || [];
+  for (let i = c.length - 1; i >= 0; i--){ if (c[i].role === 'operator') return null; if (c[i].role === 'robot' && c[i].meta && c[i].meta.ask) return c[i]; }
+  return null;
+}
+// A question about the table ("how many are red?") is answered by the chain without moving (chain event plan/answer):
+// the answer stands in the headline until the next message. Same test as the chain's is_question().
+const ASK_RE = /^\s*(what|which|where|how|who|why|is|are|does|did|was|were|tell me|wie|was|welche[rsmn]?|wo|wieviele|sind|ist|gibt es)\b/i,
+  DO_RE = /^\s*(can|could|would|will|please|bitte|kannst|k\u00f6nntest)\b/i;
+function looksAsk(t){ t = String(t || '').trim(); return !!t && !DO_RE.test(t) && (t.endsWith('?') || ASK_RE.test(t)); }
+function lastAnswer(){
+  const c = (S && S.chat) || [], last = c[c.length - 1], ev = (S && S.events) || [];
+  if (!last || last.role !== 'robot') return null;
+  let a = null; for (let i = ev.length - 1; i >= 0 && !a; i--) if (ev[i].stage === 'plan' && ev[i].kind === 'answer') a = ev[i];
+  if (!a || String(a.text) !== String(last.text)) return null;
+  const op = c.length > 1 && c[c.length - 2].role === 'operator' ? String(c[c.length - 2].text) : '';
+  return {text:String(last.text), q:op};
+}
+function lastSaid(role){ const c = (S && S.chat) || []; for (let i = c.length - 1; i >= 0; i--) if (c[i].role === role) return c[i]; return null; }
+function stepHead(t){                  // "Pick up brick B2" → "Picking B2."
+  t = String(t || '');
+  const b = t.match(/\bB\d+\b/), g = t.match(/\bG\d+\b/);
+  if (/^pick/i.test(t) && b) return 'Picking ' + b[0] + '.';
+  if (/^(drop|place|put)/i.test(t)) return g ? 'Placing on ' + g[0] + '.' : 'Placing.';
+  if (/investigate|inspect|check/i.test(t) && b) return 'Checking ' + b[0] + '.';
+  return t.replace(/[.\s]*$/, '.');
+}
+function nowLine(){
+  const ph = phaseNow(), ch = (S && S.chain) || {}, steps = ch.steps || [];
+  const q = ch.instruction ? '“' + ch.instruction + '”' : '';
+  const hint = speechBackend() === 'typed' ? 'Type what the arm should do.' : 'Hold space, or tap the button, and say what the arm should do.';
+  if (ph === 'offline') return {h:'Offline.', s:'The chain server does not answer. Retrying.', urgent:true};
+  if (ph === 'boot') return {h:'brickd.', s:'Connecting.'};
+  if (ph === 'listening') return {h:'Listening.', s:'Let go of space, or tap the button again, to send.', urgent:true};
+  if (ph === 'transcribing') return {h:'Transcribing.', s:''};
+  if (ph === 'loading'){ const a = (S.stages || []).find((s) => s.status === 'active'); return {h:'Loading.', s:a ? a.label + ': ' + (a.detail || backendLabel(a)) : ''}; }
+  if (ph === 'planning') return {h:'Thinking.', s:q};
+  if (ph === 'sent') return {h:'Thinking.', s:'“' + hold.text + '”'};
+  const ans = (ph === 'idle' || ph === 'asking') ? lastAnswer() : null;
+  if (ans) return {h:'Answer.', s:ans.text};
+  if (ph === 'asking'){        // a short question is the headline; a long one goes under "Your turn."
+    const a = pendingAsk(), t = a ? String(a.text) : '';
+    return t && t.length <= 28 ? {h:t, s:'Answer by voice, or type below.'} : {h:'Your turn.', s:t || 'Answer by voice, or type below.'};
+  }
+  if (ph === 'running'){ const r = steps.find((s) => s.status === 'running'), all = steps.length && steps.every((s) => s.status === 'ok'); return {h:r ? stepHead(r.text) : all ? 'Finishing.' : 'Working.', s:q}; }
+  if (ch.status === 'done' || ch.status === 'ok') return {h:'Done.', s:q};
+  if (ch.status === 'stopped') return {h:'Stopped.', s:'The arm holds where it is. Give a new instruction.', urgent:true};
+  if (ch.status === 'failed'){ const r = lastSaid('robot'); return {h:'Failed.', s:r ? r.text : q, bad:true, urgent:true}; }
+  return {h:'Ready.', s: opMode !== 'speech' && canSort() ? 'Press Enter to ' + MODES[opMode].verb + ', or give an order.' : hint};
+}
+// Every state stays on screen until its word stands and then HOLD ms more, so a quick one (Transcribing, 0.3 s on
+// the laptop) is still read and not flashed. Whatever comes meanwhile waits; then only the newest is shown.
+// Stop, Offline, Failed and Listening never wait. Headline and the line under it change together.
+const HOLD = 600, NOW = {key:'', until:0, timer:0};
+function renderNow(){
+  const n = nowLine(), bad = !!n.bad, key = n.h + '\u0000' + n.s + (bad ? '!' : ''), t = performance.now();
+  if (key !== NOW.key){
+    if (!n.urgent && t < NOW.until){
+      if (!NOW.timer) NOW.timer = setTimeout(() => { NOW.timer = 0; renderNow(); }, NOW.until - t + 10);
+    } else {
+      clearTimeout(NOW.timer); NOW.timer = 0;
+      const headChanged = n.h !== HEAD.shown || bad !== HEAD.bad || !!HEAD.timer;
+      NOW.key = key;
+      // the headline first, the line under it a beat later, the steps after that: one thing moves at a time
+      const ms = headTo(n.h, bad);
+      swap($('sub'), n.s, headChanged ? 260 : 0); $('sub').title = n.s;
+      NOW.until = performance.now() + (headChanged ? Math.max(ms, 700) : 560) + HOLD;
+    }
+  } else if (NOW.timer){ clearTimeout(NOW.timer); NOW.timer = 0; }   // back to what is shown: nothing to wait for
+  renderProg(); renderMic();
+  const sc = (S && S.scene) || {}, b = (sc.bricks || []).find((x) => !x.in_goal), g = (sc.goals || [])[0];
+  const ph = b && g ? `Say or type, e.g. “Put ${b.id} on ${g.id}”` : 'Say or type what the arm should do';
+  if ($('text').placeholder !== ph) $('text').placeholder = ph;
+}
+let planSig = '';
+function renderProg(){
+  const ch = (S && S.chain) || {}, steps = ch.steps || [], wd = (S && S.watchdog) || {}, at = wd.attempts || [];
+  const prog = $('prog'), dots = $('dots');
+  if (!steps.length){ prog.classList.add('off'); planSig = ''; return; }   // the old dots fade out with the line
+  const sig = steps.map((s) => s.n + ':' + s.text).join('|');
+  if (sig !== planSig){                // a new plan: its dots come in one by one
+    planSig = sig;
+    dots.innerHTML = steps.map((s, i) => `<i class="d ${esc(s.status)}" style="animation-delay:${240 + i * 90}ms" title="${esc(s.n + '. ' + s.text)}"></i>`).join('');
+    if (prog.classList.contains('off')){ setNow($('progT'), ''); setNow($('progM'), '', true); }   // no old words while the line comes in
+  } else steps.forEach((s, i) => { const d = dots.children[i], c = 'd ' + s.status; if (d && d.className !== c) d.className = c; });
+  prog.classList.remove('off');
+  const i = steps.findIndex((s) => s.status === 'running'), done = steps.filter((s) => s.status === 'ok').length;
+  const held = steps.filter((s) => s.status === 'paused').length;
+  swap($('progT'), i >= 0 ? `step ${i + 1} of ${steps.length}` : `${done} of ${steps.length} done` + (held ? ` · ${held} on hold` : ''), 380);
+  let m = '';
+  if (wd.task && at.length && at[at.length - 1].outcome !== 'ok'){
+    const a = at[at.length - 1], miss = at.slice().reverse().find((x) => x.outcome === 'failed');
+    if (at.length > 1) m += `· try ${at.length}, ${esc(STRAT[a.strategy] || a.strategy)} `;
+    if (miss) m += `· <b class="bad">Missed</b> ${esc(miss.reason || '')}`;
+  }
+  swap($('progM'), m, 460, {html:true});
+  $('progM').title = m.replace(/<[^>]+>/g, '').replace(/^· /, '');   // the whole reason on hover when it is cut
+}
+function renderNums(){
+  const pl = stageOf('plan'), po = stageOf('policy'), cyc = runT0 ? (performance.now() - runT0) / 1000 : runLast;
+  const lat = (s) => s && s.latency_ms != null ? fmtMs(s.latency_ms) : '–';
+  const wst = (s) => s && worst[s.id] != null ? 'worst ' + fmtMs(worst[s.id]) : '';
+  // fixed tiles: the value changes in place (a new value glows in), the small line fades
+  const val = (id, v, glow) => { const el = $(id); if (el.textContent === v) return; el.textContent = v; if (glow){ el.classList.remove('pop'); void el.offsetWidth; el.classList.add('pop'); } };
+  val('nPlan', lat(pl), true); val('nPolicy', lat(po), false); val('nPicks', tries ? picks + '/' + tries : '–', true);
+  val('nCycle', cyc != null ? cyc.toFixed(1) + ' s' : '–', !runT0);
+  swap($('wPlan'), wst(pl) || '\u00a0'); swap($('wPolicy'), wst(po) || '\u00a0');
+  swap($('wCycle'), runT0 ? 'running' : runWorst ? 'worst ' + runWorst.toFixed(1) + ' s' : '\u00a0');
+  swap($('wPicks'), tries ? 'picked / tries' : '\u00a0');
+}
+setInterval(() => { if (runT0 && S) try { renderNums(); } catch (e) { /* next state renders it */ } }, 200);
+
+// ---------- the stage: the 3D twin, or camera → twin → policy input side by side ----------
+const panes = {cam:{img:$('camImg'), cv:$('camCv'), media:$('mediaCam'), slot:{}}, pol:{img:$('polImg'), cv:$('polCv'), media:$('mediaPol'), slot:{}}};
+function loadInto(slot, img, name){   // one request in flight per picture; a new revision of the frame loads when the last one is in
+  const rev = S.frames[name];
+  if (slot.img !== img){ slot.img = img; slot.name = slot.rev = null; }
+  // a request that hangs (2026-12-06 09:46: Tailscale dropped, the kiosk talks to the Tailscale address) kept `busy`
+  // set for good and the pane froze even after the network came back: give up on a picture after 3 s
+  if (slot.busy && Date.now() - (slot.t0 || 0) > 3000){ slot.busy = false; if (slot.im) slot.im.src = ''; }
+  if ((slot.name === name && slot.rev === rev) || slot.busy) return;
+  slot.busy = true; slot.t0 = Date.now();
+  const im = new Image(); slot.im = im;
+  im.onload = () => { slot.busy = false; if (slot.img === img){ img.src = im.src; slot.name = name; slot.rev = rev; } };
+  im.onerror = () => { slot.busy = false; };
+  im.src = API + 'frame/' + encodeURIComponent(name) + '?r=' + encodeURIComponent(rev);
+}
+function showFrame(p, name){
+  p.media.classList.toggle('none', !name);
+  if (!name){ p.img.hidden = p.cv.hidden = true; return; }
+  if (mode === 'demo'){ p.img.hidden = true; p.cv.hidden = false; Demo.draw(p.cv, name); return; }
+  p.cv.hidden = true; p.img.hidden = false; loadInto(p.slot, p.img, name);
+}
+// inspection panel: Now (chain frames p_inspect + inspect_best/inspect_sheet, the last inspection event; owner 09:37),
+// Textures + Scans (the console server's /gallery.json = the day's ~/so101-data/chain_inspections; owner 10:00)
+const inspSlots = {live:{}, sheet:{}};
+const G = {data:null, sig:'', tab:'now', folded:false, zoom:null, busy:false, t0:0, rendered:{tex:'', scan:''}};
+try { const m = JSON.parse(localStorage.getItem('brickd.gal') || '{}'); if (m.tab) G.tab = m.tab; G.folded = !!m.folded; G.pos = m.pos || null; } catch (e) { /* defaults */ }
+const galSave = () => { try { localStorage.setItem('brickd.gal', JSON.stringify({tab:G.tab, folded:G.folded, pos:G.pos})); } catch (e) { /* per screen only */ } };
+const MARKS = new Set(['circle', 'cross', 'defect']);
+const p2 = (x) => x == null ? '–' : (+x).toFixed(2).replace(/^0\./, '.');
+const dotCss = (c) => RGB[String(c || '').toLowerCase()] ? cssRgb(RGB[String(c).toLowerCase()]) : '#444';
+function renderInspect(){
+  if (!S || !S.frames) return;
+  try { insvCollect(); renderCard('ic1'); } catch (e) { console.error('brickd console: inspection card', e); }
+  galShow();
+}
+function galShow(){
+  const g = G.data, n = g ? g.textures.length + g.scans.length : 0, f = (S && S.frames) || {};
+  const has = n > 0 || f.p_inspect != null || f.inspect != null || f.inspect_best != null || f.inspect_sheet != null || !!(S && S.layout);
+  $('gal').hidden = !has || mode === 'demo' || viewMode === 'pipe';   // owner 11:55: not in the Pipeline view
+  $('gal').classList.toggle('folded', G.folded);
+  $('galFold').textContent = G.folded ? '+' : '−'; $('galFold').setAttribute('aria-expanded', String(!G.folded));
+  $('galNT').textContent = g && g.textures.length ? g.textures.length : '';
+  $('galNS').textContent = g && g.scans.length ? g.scans.length : '';
+  const lay = S && S.layout;
+  $('galTitle').textContent = G.tab === 'plan' ? 'Plan' : 'Inspection';
+  $('gal').classList.toggle('wide', G.tab === 'plan' || G.tab === 'now');
+  $('galN').textContent = G.tab === 'plan' ? (lay ? 'arrange · ' + (lay.clock || '') : '') : g && g.scans.length ? g.scans.length + ' inspected · ' + g.day : '';
+  document.querySelectorAll('#galTabs [data-g]').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.g === G.tab)));
+  document.querySelectorAll('#galBody [data-gp]').forEach((el) => { el.hidden = el.dataset.gp !== G.tab; });
+}
+// one card per item, keyed by its folder: an unchanged card stays in the DOM (no image reloads, scroll stays)
+function galList(box, items, key, card, empty){
+  if (!items.length){ box.innerHTML = `<p class="empty">${empty}</p>`; return; }
+  const old = new Map([...box.children].filter((el) => el.dataset.k).map((el) => [el.dataset.k, el]));
+  const frag = document.createDocumentFragment();
+  for (const it of items){
+    const sig = JSON.stringify(it), k = key(it);
+    let el = old.get(k);
+    if (!el || el.dataset.sig !== sig){ el = document.createElement('div'); el.className = 'gcard'; el.dataset.k = k; el.innerHTML = card(it); }
+    el.dataset.sig = sig; frag.appendChild(el);
+  }
+  box.replaceChildren(frag);
+}
+const FACE_NAME = {top:'Top', long:'Long', short:'Short'};     // owner 12:30: people names, no scores in the label
+const faceName = (k) => FACE_NAME[k] || String(k || '').replace(/^./, (c) => c.toUpperCase());
+function viewNames(frames){                     // 'hand camera' -> Hand (Hand 2), station views -> Side 1, Side 2, ...
+  let h = 0, sd = 0; const nh = frames.filter((x) => /hand/.test(x.view || x.camera || '')).length;
+  return frames.map((x) => /hand/.test(x.view || x.camera || '') ? (nh > 1 ? 'Hand ' + (++h) : 'Hand') : 'Side ' + (++sd));
+}
+const faceMark = (fc) => MARKS.has(fc.mark) && (fc.mark_p || 0) > (fc.clean_p || 0);
+function texCard(t){
+  const mk = t.faces.filter(faceMark).sort((a, b) => b.mark_p - a.mark_p)[0];
+  const to = t.decides ? 'decided from above' + (t.plate ? ' → ' + esc(t.plate) : '') : '→ station';
+  const v = (mk ? `<span class="v mk">${esc(mk.mark)} ${p2(mk.mark_p)}</span>` : '<span class="v">no mark seen</span>') + `<span class="to">${to}</span>`;
+  return `<div class="gbr"><span class="id"><i class="dot"${t.colour ? ` style="background:${dotCss(t.colour)}"` : ' data-auto="1"'}></i>${esc(t.brick)}</span>${v}<time>${esc(t.clock)}</time></div>` +
+    '<div class="gfaces">' + t.faces.map((fc, i) => `<figure class="gface${faceMark(fc) ? ' mk' : ''}" data-z="tex" data-dir="${esc(t.dir)}" data-i="${i}"><div class="im"><img loading="lazy" src="${esc(fc.url)}" alt="${esc(t.brick)} ${esc(fc.kind)} face"></div>` +
+      `<figcaption><span>${esc(faceName(fc.kind))}</span>${faceMark(fc) ? `<span class="mk">${esc(faceName(fc.mark))}</span>` : ''}</figcaption></figure>`).join('') + '</div>';
+}
+const scanCls = (fr) => MARKS.has(fr.label) ? ' mk' : fr.label === 'clean' ? '' : ' un';
+function scanCard(s){
+  const lab = s.label || s.verdict || '?', mk = MARKS.has(lab);
+  const to = s.plate ? (s.placed === false ? 'not placed (' + esc(s.plate) + ')' : '→ ' + esc(s.plate)) : '';
+  return `<div class="gbr"><span class="id"><i class="dot" style="background:${dotCss(s.colour)}"></i>${esc(s.brick)}</span><span class="v${mk ? ' mk' : lab === 'clean' ? '' : ' un'}">${esc(lab)}</span><span class="to">${to}</span><time>${esc(s.clock)}</time></div>` +
+    '<div class="gscans">' + s.frames.map((fr, i) => {
+      const hot = fr.anomaly != null && s.defect_min != null && fr.anomaly >= s.defect_min;
+      return `<figure class="gscan${scanCls(fr)}" data-z="scan" data-dir="${esc(s.dir)}" data-i="${i}" title="${esc(fr.view)}: ${esc(fr.label)}"><div class="im"><img loading="lazy" src="${esc(fr.url)}" alt="${esc(s.brick)} ${esc(fr.view)}">${/hand/.test(fr.camera || fr.view || '') ? '<span class="hc">hand</span>' : ''}</div>` +
+        `<figcaption class="${hot ? 'hi' : ''}">pc ${p2(fr.anomaly)}</figcaption></figure>`; }).join('') + '</div>' +
+    (s.reason ? `<p class="gwhy">${esc(s.reason)}${s.decided_by ? ' · decided by ' + esc(s.decided_by) : ''}</p>` : '');
+}
+function galRender(){
+  const g = G.data; if (!g) return;
+  galList($('galTex'), g.textures, (t) => t.dir, texCard, 'No textures yet: the overhead camera records them before a brick is picked.');
+  galList($('galScan'), g.scans, (s) => s.dir, scanCard, 'No scans yet: every inspected brick shows its model inputs here.');
+  if (G.zoom) galZoom(G.zoom.kind, G.zoom.dir, G.zoom.i);
+  $('galTex').querySelectorAll('.dot[data-auto]').forEach(galDot);
+  galShow();
+}
+// a look with no station inspection after it: the dot takes the colour of its top texture (saturated pixels)
+function galDot(dot){
+  const img = dot.closest('.gcard') && dot.closest('.gcard').querySelector('.gface img'); if (!img) return;
+  dot.removeAttribute('data-auto');
+  const run = () => { try {
+    const c = document.createElement('canvas'); c.width = c.height = 16; const x = c.getContext('2d'); x.drawImage(img, 0, 0, 16, 16);
+    const d = x.getImageData(0, 0, 16, 16).data; let r = 0, g = 0, b = 0, n = 0;
+    for (let i = 0; i < d.length; i += 4){ const mx = Math.max(d[i], d[i+1], d[i+2]), mn = Math.min(d[i], d[i+1], d[i+2]); if (mx > 60 && mx - mn > 50){ r += d[i]; g += d[i+1]; b += d[i+2]; n++; } }
+    if (n) dot.style.background = `rgb(${r / n | 0},${g / n | 0},${b / n | 0})`;
+  } catch (e) { /* stays grey */ } };
+  if (img.complete && img.naturalWidth) run(); else img.addEventListener('load', run, {once:true});
+}
+async function galPoll(){
+  if (mode === 'demo' || G.busy){ if (G.busy && Date.now() - G.t0 > 5000) G.busy = false; return; }
+  G.busy = true; G.t0 = Date.now();
+  const ac = new AbortController(), to = setTimeout(() => ac.abort(), 4000);
+  try {
+    const r = await fetch('gallery.json?sig=' + encodeURIComponent(G.sig), {signal:ac.signal, cache:'no-store'});
+    if (r.status === 200){ const g = await r.json(); G.data = g; G.sig = g.sig || ''; galRender(); }
+  } catch (e) { /* the next poll tries again */ }
+  finally { clearTimeout(to); G.busy = false; }
+}
+setInterval(galPoll, 3000); setTimeout(galPoll, 400);
+// zoom: one picture large with what the models said about it
+function galItems(kind, dir){
+  const g = G.data; if (!g) return null;
+  if (kind === 'tex'){ const t = g.textures.find((x) => x.dir === dir); return t && {head:t, list:t.faces}; }
+  const s = g.scans.find((x) => x.dir === dir); return s && {head:s, list:s.frames};
+}
+function galZoom(kind, dir, i){
+  const it = galItems(kind, dir); if (!it || !it.list.length){ galUnzoom(); return; }
+  i = (i + it.list.length) % it.list.length; G.zoom = {kind, dir, i};
+  const x = it.list[i], h = it.head;
+  $('galZimg').src = x.url;
+  let cap;
+  if (kind === 'tex'){
+    cap = `<b>${esc(h.brick)}</b> · ${esc(faceName(x.kind))} face, deprojected from the overhead camera<br>` +
+      `<span class="n">classifier: ${faceMark(x) ? '<span style="color:var(--red)">' + esc(x.mark) + ' ' + p2(x.mark_p) + '</span>' : 'clean ' + p2(x.clean_p)}${h.decides ? ' · decided from above, no station' : ''}</span>`;
+  } else {
+    const mk = MARKS.has(x.label);
+    cap = `<b>${esc(h.brick)}</b> · ${esc(x.view)}${x.camera && x.camera !== x.view ? ' (' + esc(x.camera) + ')' : ''} · ` +
+      `<span style="${mk ? 'color:var(--red)' : ''}">${esc(x.label)}</span><br>` +
+      `<span class="n">classifier ${esc(x.mark)} ${p2(x.mark_p)} / clean ${p2(x.clean_p)} · PatchCore ${p2(x.anomaly)}` +
+      (h.clean_max != null ? ` (clean ≤ ${p2(h.clean_max)}, defect ≥ ${p2(h.defect_min)})` : '') + '</span><br>' +
+      '<span class="n">exactly the crop the models got (masked)</span>';
+  }
+  $('galZc').innerHTML = cap; $('galZpos').textContent = (i + 1) + ' / ' + it.list.length;
+  $('galZoom').classList.add('on'); $('galZoom').setAttribute('aria-hidden', 'false');
+}
+function galUnzoom(){ G.zoom = null; $('galZoom').classList.remove('on'); $('galZoom').setAttribute('aria-hidden', 'true'); }
+$('galBody').addEventListener('click', (e) => { const fg = e.target.closest('[data-z]'); if (fg) galZoom(fg.dataset.z, fg.dataset.dir, +fg.dataset.i); });
+$('galZi').addEventListener('click', galUnzoom); $('galZx').addEventListener('click', galUnzoom);
+$('galZprev').addEventListener('click', () => G.zoom && galZoom(G.zoom.kind, G.zoom.dir, G.zoom.i - 1));
+$('galZnext').addEventListener('click', () => G.zoom && galZoom(G.zoom.kind, G.zoom.dir, G.zoom.i + 1));
+$('galTabs').addEventListener('click', (e) => { const b = e.target.closest('[data-g]'); if (!b) return; G.tab = b.dataset.g; G.folded = false; galUnzoom(); galSave(); galShow(); });
+$('galFold').addEventListener('click', (e) => { e.stopPropagation(); G.folded = !G.folded; galSave(); galShow(); });
+// drag by the header, kept inside the stage
+{
+  const box = $('gal'), head = $('galHead');
+  const place = () => { if (!G.pos) return; const st = $('stage').getBoundingClientRect(), w = box.offsetWidth, h = Math.min(box.offsetHeight, st.height);
+    const x = Math.max(0, Math.min(st.width - w, G.pos.x)), y = Math.max(0, Math.min(Math.max(0, st.height - h), G.pos.y));
+    box.style.left = x + 'px'; box.style.top = y + 'px'; box.style.right = 'auto'; };
+  let d = null;
+  head.addEventListener('pointerdown', (e) => { if (e.target.closest('button')) return; const r = box.getBoundingClientRect(), st = $('stage').getBoundingClientRect();
+    d = {dx:e.clientX - r.left, dy:e.clientY - r.top, st}; box.classList.add('drag'); head.setPointerCapture(e.pointerId); });
+  head.addEventListener('pointermove', (e) => { if (!d) return; G.pos = {x:e.clientX - d.st.left - d.dx, y:e.clientY - d.st.top - d.dy}; place(); });
+  const end = () => { if (!d) return; d = null; box.classList.remove('drag'); galSave(); };
+  head.addEventListener('pointerup', end); head.addEventListener('pointercancel', end);
+  head.addEventListener('dblclick', (e) => { if (e.target.closest('button')) return; G.pos = null; box.style.left = box.style.top = box.style.right = ''; galSave(); });
+  window.addEventListener('resize', place); setTimeout(place, 0);
+}
+// ---------- the geometric planner's view: state.layout (one arrange call of src/orchestrator/layout.py) ----------
+// Drawn twice: from above in the panel's Plan tab, and in 3D in the twin ({type:'plan'} to web/brickd/plan.js).
+const PL = {n:null, on:true, key:'', sceneKey:''};
+try { PL.on = localStorage.getItem('brickd.planTwin') !== '0'; } catch (e) { /* default on */ }
+const hexOf = (name) => { const c = RGB[String(name || '').toLowerCase()]; return c ? (Math.round(255 * c[0]) << 16) + (Math.round(255 * c[1]) << 8) + Math.round(255 * c[2]) : null; };
+const cssOf = (name) => { const c = RGB[String(name || '').toLowerCase()]; return c ? cssRgb(c) : '#777'; };
+// per place: the status of its "Drop off at place P#" step (running while its brick is being picked)
+function placeStatus(lay){
+  const steps = (S && S.chain && S.chain.steps) || [], st = {};
+  for (let i = 0; i < steps.length; i++){
+    const m = String(steps[i].text).match(/\bat place (P\d+)/i); if (!m) continue;
+    const prev = steps[i - 1], pick = prev && /^pick/i.test(prev.text) ? prev.status : null;
+    st[m[1]] = steps[i].status === 'ok' ? 'ok' : steps[i].status === 'failed' || pick === 'failed' ? 'failed'
+      : steps[i].status === 'running' || pick === 'running' ? 'running' : 'pending';
+  }
+  return st;
+}
+function planRelevant(lay){
+  if (!lay) return false;
+  const steps = (S && S.chain && S.chain.steps) || [];
+  return steps.some((x) => /\bat place P\d+/i.test(x.text)) || (Date.now() / 1000 - (lay.t || 0)) < 15 * 60;
+}
+// bricks where the tracker sees them now (the plan holds where they were when it was made): a placed brick sits in its place
+function liveBricks(lay){
+  const wb = (S && S.world && S.world.bricks) || [], by = new Map(wb.filter((x) => x.label && x.pos).map((x) => [String(x.label), x.pos]));
+  return (lay.bricks || []).map((b) => { const p = by.get(b.id); return p ? {...b, xy:[+p[0].toFixed(4), +p[1].toFixed(4)]} : b; });
+}
+function planMsg(lay){
+  const st = placeStatus(lay);
+  return {...lay, places:(lay.places || []).map((p) => ({...p, status:st[p.id] || (lay.ok ? 'pending' : 'failed')})),
+    bricks:liveBricks(lay).map((b) => ({...b, rgbHex:hexOf(b.color)}))};
+}
+function feedPlan(){
+  const lay = S && S.layout, msg = lay && PL.on && planRelevant(lay) ? planMsg(lay) : null, k = JSON.stringify(msg);
+  if (k === PL.sceneKey || !sceneOk) return;
+  PL.sceneKey = k;
+  try { sceneEl.contentWindow.postMessage({type:'plan', plan:msg}, '*'); } catch (e) { /* the scene is still loading */ }
+}
+// SVG from above: 1 unit = 1 mm, x (away from the robot) up, +y (robot's left) left; robot base at the bottom centre
+const svgPt = (xy) => [(-xy[1] * 1000).toFixed(1), (-xy[0] * 1000).toFixed(1)];
+const svgPoly = (q) => q.map((p) => svgPt(p).join(',')).join(' ');
+function svgArc(c, r, a0, a1, n = 48){
+  return Array.from({length:n + 1}, (_, i) => { const a = (a0 + (a1 - a0) * i / n) * Math.PI / 180; return svgPt([c[0] + r * Math.cos(a), c[1] + r * Math.sin(a)]).join(','); }).join(' ');
+}
+function planSvg(lay){
+  const L = lay.limits || {}, wx = L.workspace_x || [0.11, 0.42], wy = L.workspace_y || [-0.24, 0.24], rr = L.reach_r || [0.14, 0.42];
+  lay = {...lay, bricks:liveBricks(lay)};
+  const st = placeStatus(lay), bricks = Object.fromEntries((lay.bricks || []).map((b) => [b.id, b]));
+  // the view: the arrangement (places, the bricks that move, the request) with a margin, at least 26 x 20 cm
+  const pts = [...(lay.places || []).flatMap((p) => p.keepout), ...(lay.requested || []).flatMap((p) => p.foot),
+    ...(lay.bricks || []).filter((b) => b.place || b.asked).map((b) => b.xy)].map(svgPt).map((q) => q.map(Number));
+  if (!pts.length) pts.push([-wy[1] * 1000, -wx[1] * 1000], [-wy[0] * 1000, -wx[0] * 1000]);
+  let x0 = Math.min(...pts.map((q) => q[0])) - 45, x1 = Math.max(...pts.map((q) => q[0])) + 45;
+  let y0 = Math.min(...pts.map((q) => q[1])) - 45, y1 = Math.max(...pts.map((q) => q[1])) + 45;
+  if (x1 - x0 < 260){ const c = (x0 + x1) / 2; x0 = c - 130; x1 = c + 130; }
+  if ((y1 - y0) < 0.62 * (x1 - x0)){ const c = (y0 + y1) / 2, hh = 0.31 * (x1 - x0); y0 = c - hh; y1 = c + hh; }
+  if ((y1 - y0) > 0.9 * (x1 - x0)){ const c = (x0 + x1) / 2, hw = (y1 - y0) / 1.8; x0 = c - hw; x1 = c + hw; }
+  const fs = ((x1 - x0) / 24).toFixed(1), u = (x1 - x0) / 340;      // label size and line width follow the zoom
+  let h = `<svg viewBox="${x0.toFixed(0)} ${y0.toFixed(0)} ${(x1 - x0).toFixed(0)} ${(y1 - y0).toFixed(0)}" role="img" aria-label="The arrangement from above" style="--fs:${fs}px;--u:${u.toFixed(3)}"><defs><marker id="pa" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="context-stroke"/></marker></defs>`;
+  // reach ring sector + safe box + robot base
+  const ring = svgArc([0, 0], rr[1], -100, 100, 64) + ' ' + svgArc([0, 0], rr[0], 100, -100, 32);
+  h += `<polygon points="${ring}" fill="#fff" fill-opacity=".035"/>`;
+  h += `<polyline points="${svgArc([0, 0], rr[1], -100, 100, 64)}" fill="none" stroke="#fff" stroke-opacity=".28" stroke-width="2" stroke-dasharray="8 6"/>`;
+  h += `<polyline points="${svgArc([0, 0], rr[0], -100, 100, 32)}" fill="none" stroke="#fff" stroke-opacity=".28" stroke-width="2" stroke-dasharray="8 6"/>`;
+  h += `<polygon points="${svgPoly([[wx[0], wy[0]], [wx[1], wy[0]], [wx[1], wy[1]], [wx[0], wy[1]]])}" fill="none" stroke="#fff" stroke-opacity=".45" stroke-width="2" stroke-dasharray="14 8"/>`;
+  h += `<path d="M-34 0 A34 34 0 0 1 34 0 Z" fill="#fff"/>`;
+  if (y1 < -10){ const cx = Math.max(x0 + 40 * u, Math.min(x1 - 40 * u, 0)); h += `<text x="${cx.toFixed(0)}" y="${(y1 - 8 * u).toFixed(0)}" text-anchor="middle" class="dim">robot ↓ ${Math.round(-y1 / 10)} cm</text>`; }
+  else h += `<text x="0" y="${(-40 * u).toFixed(0)}" text-anchor="middle" class="dim">robot</text>`;
+  h += `<text x="${-wy[1] * 1000 + 6}" y="${-wx[1] * 1000 - 8}" class="dim">safe box</text><text x="${(-rr[1] * Math.sin(1.25) * 1000).toFixed(0)}" y="${(-rr[1] * Math.cos(1.25) * 1000 - 8).toFixed(0)}" class="dim" text-anchor="middle">reach ${Math.round(rr[1] * 100)} cm</text>`;
+  // goals + their clearance, bricks that stay + their keep-out
+  for (const g of lay.goals || []){
+    const [cx, cy] = svgPt(g.xy);
+    h += `<circle cx="${cx}" cy="${cy}" r="${g.radius * 1000}" fill="${cssOf(g.color)}" fill-opacity=".22" stroke="${cssOf(g.color)}" stroke-width="2"/>`;
+    h += `<circle cx="${cx}" cy="${cy}" r="${(g.radius + (L.goal_clear || 0.01)) * 1000}" fill="none" stroke="#fff" stroke-opacity=".4" stroke-width="1.5" stroke-dasharray="6 5"/>`;
+    h += `<text x="${cx}" y="${+cy + 5}" text-anchor="middle" class="dim">${esc(g.id)}</text>`;
+  }
+  // the request as asked (when the planner moved it or it failed)
+  const rq = lay.requested_guide;
+  if (rq && rq.center && rq.radius_cm != null){
+    const a0 = rq.shape === 'circle' ? 0 : rq.start_deg, a1 = rq.shape === 'circle' ? 360 : rq.end_deg;
+    h += `<polyline points="${svgArc(rq.center, rq.radius_cm / 100, a0, a1)}" fill="none" stroke="#888" stroke-width="2" stroke-dasharray="5 5"/>`;
+  }
+  for (const p of lay.requested || []) h += `<polygon points="${svgPoly(p.foot)}" fill="none" stroke="${p.bad ? 'var(--red)' : '#888'}" stroke-width="2" stroke-dasharray="5 4"/>`;
+  // the fitted shape
+  const gd = lay.guide;
+  if (gd && gd.center && gd.radius_cm != null){
+    const a0 = gd.shape === 'circle' ? 0 : gd.start_deg, a1 = gd.shape === 'circle' ? 360 : gd.end_deg;
+    h += `<polyline points="${svgArc(gd.center, gd.radius_cm / 100, a0, a1)}" fill="none" stroke="#fff" stroke-opacity=".75" stroke-width="2.5"/>`;
+  } else if ((lay.places || []).length > 1) h += `<polyline points="${lay.places.map((p) => svgPt(p.xy).join(',')).join(' ')}" fill="none" stroke="#fff" stroke-opacity=".4" stroke-width="2" stroke-dasharray="10 6"/>`;
+  // bricks on the table now
+  for (const b of lay.bricks || []){
+    if (b.in_goal) continue;
+    const [cx, cy] = svgPt(b.xy), moving = !!b.place;
+    if (b.stays) h += `<circle cx="${cx}" cy="${cy}" r="${(L.brick_clear || 0.038) * 1000}" fill="none" stroke="${cssOf(b.color)}" stroke-opacity=".5" stroke-width="1.5" stroke-dasharray="5 4"/>`;
+    const half = [14, 14];      // a marker: the brick's yaw is not part of the plan, so no footprint that could mislead
+    h += `<rect x="${cx - half[1]}" y="${cy - half[0]}" width="${2 * half[1]}" height="${2 * half[0]}" rx="3" fill="${cssOf(b.color)}" fill-opacity="${moving ? 1 : .55}" stroke="#000" stroke-width="1.5"/>`;
+    h += `<text x="${cx}" y="${(cy - half[0] - 6 * u).toFixed(1)}" text-anchor="middle" fill="#fff" class="${moving ? '' : 'dim'}">${esc(b.id)}</text>`;
+  }
+  // places: jaw-room keep-out, footprint in the brick's colour, label; arrow from the brick
+  for (const p of lay.places || []){
+    const s = st[p.id] || 'pending', b = p.brick ? bricks[p.brick] : null, col = b ? cssOf(b.color) : '#555', [cx, cy] = svgPt(p.xy);
+    const stroke = s === 'failed' ? 'var(--red)' : '#fff';
+    h += `<polygon points="${svgPoly(p.keepout)}" fill="#fff" fill-opacity=".05" stroke="${stroke}" stroke-opacity=".5" stroke-width="1.5" stroke-dasharray="4 3"/>`;
+    h += `<polygon points="${svgPoly(p.foot)}" fill="${col}" fill-opacity="${s === 'ok' ? .9 : .4}" stroke="${stroke}" stroke-width="${s === 'running' ? 3.5 : 2}"/>`;
+    if (b && s !== 'ok'){
+      const [bx, by] = svgPt(b.xy), dx = cx - bx, dy = cy - by, d = Math.hypot(dx, dy);
+      if (d > 30){
+        const ux = dx / d, uy = dy / d, ax = +bx + ux * 20, ay = +by + uy * 20, bx2 = cx - ux * 22, by2 = cy - uy * 22, mx = (ax + bx2) / 2, my = (ay + by2) / 2;
+        h += `<line x1="${ax.toFixed(1)}" y1="${ay.toFixed(1)}" x2="${bx2.toFixed(1)}" y2="${by2.toFixed(1)}" stroke="${s === 'running' ? '#fff' : col}" stroke-opacity="${s === 'running' ? 1 : .85}" stroke-width="2.5" marker-end="url(#pa)"/>`;
+        if (p.step) h += `<circle cx="${mx.toFixed(1)}" cy="${my.toFixed(1)}" r="${(10 * u).toFixed(1)}" fill="#fff"/><text x="${mx.toFixed(1)}" y="${(my + 4.5 * u).toFixed(1)}" text-anchor="middle" fill="#000" style="stroke:none;font-size:calc(var(--fs) * .8)">${p.step}</text>`;
+      }
+    }
+    h += `<text x="${cx}" y="${(+cy + 4.5 * u).toFixed(1)}" text-anchor="middle" fill="${s === 'failed' ? 'var(--red)' : '#fff'}" style="font-size:calc(var(--fs) * .8)">${esc(p.id)}${s === 'ok' ? '✓' : ''}</text>`;
+  }
+  return h + '</svg>';
+}
+function planSummary(lay){
+  const gd = lay.guide || lay.requested_guide || {}, n = (lay.places || []).length || (lay.requested || []).length;
+  const deg = (v) => (v > 0 ? '+' : '') + Math.round(v) + '°';
+  const where = gd.shape === 'arc' ? `arc around ${gd.center && !gd.center[0] && !gd.center[1] ? 'the robot' : 'its centre'}, r ${gd.radius_cm} cm, ${deg(gd.start_deg)} to ${deg(gd.end_deg)}`
+    : gd.shape === 'circle' ? `circle r ${gd.radius_cm} cm` : gd.shape === 'grid' ? `grid ${gd.rows} × ${gd.cols}, ${gd.spacing_cm} cm apart` : gd.shape === 'line' ? `line ${gd.start} → ${gd.end}` : esc(lay.shape);
+  let h = `<p class="psum"><b>${lay.ok ? 'Fits' : 'Does not fit'}</b> · ${esc(where)} · ${n} places${lay.order_by === 'hue' ? ' · ordered by hue' : ''}<br>`;
+  if (lay.instruction) h += `<span class="n">“${esc(lay.instruction)}”</span><br>`;
+  const adj = lay.adjusted || {}, gv = lay.given || {}, names = {radius_cm:'radius', start_deg:'start', end_deg:'end', spacing_cm:'spacing', places:'places'};
+  const changed = Object.keys(adj).filter((k) => k !== 'left_out');
+  if (changed.length) h += `<span class="n">moved by the planner: ${changed.map((k) => `${names[k] || k} ${gv[k] != null ? esc(gv[k]) : 'default'} → ${esc(adj[k])}`).join(', ')}</span><br>`;
+  if (adj.left_out && adj.left_out.length) h += `<span class="n">left out: ${esc(adj.left_out.join(', '))}</span><br>`;
+  for (const w of lay.warnings || []) h += `<span class="n">${esc(w)}</span><br>`;
+  for (const e of lay.errors || []) h += `<span class="bad">${esc(e)}</span><br>`;
+  h += '</p>';
+  const st = placeStatus(lay), byB = Object.fromEntries((lay.places || []).filter((p) => p.brick).map((p) => [p.brick, p]));
+  const cols = Object.fromEntries((lay.bricks || []).map((b) => [b.id, b.color]));
+  if ((lay.order || []).length) h += '<ol class="psteps">' + lay.order.map((b, i) => {
+    const p = byB[b], s = p ? st[p.id] || 'pending' : 'pending';
+    return `<li><span class="n">${i + 1}</span><span class="dot" style="background:${cssOf(cols[b])}"></span><span>${esc(b)} → ${esc(p ? p.id : '?')}</span><span class="w ${s === 'ok' ? 'ok' : s === 'running' ? 'on' : s === 'failed' ? 'bad' : ''}">${{ok:'placed', running:'now', failed:'failed', pending:'next'}[s]}</span></li>`; }).join('') + '</ol>';
+  return h;
+}
+function renderPlan(){
+  const lay = S && S.layout;
+  if (lay && lay.n !== PL.n){ if (PL.n !== null){ G.tab = 'plan'; G.folded = false; galSave(); } PL.n = lay.n; }
+  feedPlan(); planTog();
+  const k = JSON.stringify([lay, placeStatus(lay || {}), PL.on, lay ? liveBricks(lay).map((b) => b.xy.map((v) => Math.round(v * 200))) : 0]);
+  if (k === PL.key) return;
+  PL.key = k;
+  const box = $('galPlan');
+  if (!lay){ box.innerHTML = '<p class="empty">No arrangement yet. Ask for one, e.g. “sort the bricks by hue in a half circle”.</p>'; galShow(); return; }
+  box.innerHTML = `<div class="pmap">${planSvg(lay)}</div>` +
+    '<div class="pkey"><span><i></i>shape</span><span><i class="d"></i>safe box · reach</span><span><i class="g"></i>as asked</span><span><i class="r"></i>problem</span></div>' +
+    planSummary(lay) + `<label class="ptwin"><input type="checkbox" id="planTwin"${PL.on ? ' checked' : ''}> Show the plan in the twin</label>`;
+  galShow();
+}
+function setPlanOn(on){
+  PL.on = !!on; try { localStorage.setItem('brickd.planTwin', PL.on ? '1' : '0'); } catch (err) { /* per screen */ }
+  PL.sceneKey = ''; PL.key = ''; if (S) renderPlan(); else planTog();
+}
+function planTog(){                     // the stage switch shows while there is a plan to draw
+  const lay = S && S.layout, b = $('planTog');
+  b.hidden = !(lay && planRelevant(lay)) || mode === 'demo';
+  b.setAttribute('aria-pressed', String(PL.on));
+}
+$('galPlan').addEventListener('change', (e) => { if (e.target.id === 'planTwin') setPlanOn(e.target.checked); });
+$('planTog').addEventListener('click', () => setPlanOn(!PL.on));
+
+// ---------- conversation: every chat line in full (owner 10:40) ----------
+const TK = {n:0, key:'', folded:false};
+try { TK.folded = localStorage.getItem('brickd.talkFold') === '1'; } catch (e) { /* default open */ }
+const TALK_WHO = {operator:'you', planner:'Gemma', robot:'brickd', system:'system'};
+function renderTalk(){
+  const c = (S && S.chat) || [], box = $('talkList'), talk = $('talk');
+  talk.hidden = mode === 'demo' && !c.length;
+  talk.classList.toggle('folded', TK.folded);
+  $('talkFold').textContent = TK.folded ? '+' : '−'; $('talkFold').setAttribute('aria-expanded', String(!TK.folded));
+  const last = c[c.length - 1], k = c.length + '|' + (last ? last.clock + last.text : '');
+  $('talkN').textContent = last ? last.clock : '';
+  if (k === TK.key) return;
+  TK.key = k;
+  const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  if (!c.length){ box.innerHTML = '<li class="empty">Nothing said yet. Say or type an instruction below.</li>'; return; }
+  const ask = pendingAsk();
+  box.innerHTML = c.slice(-60).map((m) => {
+    const cls = m.role === 'operator' ? 'op' : m.role === 'system' ? 'sys' : m.role;
+    const bad = /^(Error|I could not|I cannot|Could not)/.test(String(m.text)) ? ' bad' : '';
+    return `<li class="${cls}${m === ask || (m.meta && m.meta.ask && m === last) ? ' ask' : ''}${bad}"><span class="meta">${esc(TALK_WHO[m.role] || m.role)} · ${esc(m.clock || '')}</span><span class="txt">${esc(m.text)}</span></li>`;
+  }).join('');
+  if (atEnd || TK.n === 0){ box.scrollTop = box.scrollHeight; $('talkMore').hidden = true; } else $('talkMore').hidden = false;
+  TK.n = c.length;
+}
+$('talkList').addEventListener('scroll', () => { const b = $('talkList'); if (b.scrollHeight - b.scrollTop - b.clientHeight < 40) $('talkMore').hidden = true; });
+$('talkMore').addEventListener('click', () => { const b = $('talkList'); b.scrollTop = b.scrollHeight; $('talkMore').hidden = true; });
+$('talkFold').addEventListener('click', () => { TK.folded = !TK.folded; try { localStorage.setItem('brickd.talkFold', TK.folded ? '1' : '0'); } catch (e) { /* per screen */ } TK.key = ''; renderTalk(); const b = $('talkList'); b.scrollTop = b.scrollHeight; });
+
+// ---------- Pipeline pane 3: inspection of the current brick (owner 11:58) ----------
+// now = chain frame p_inspect; faces = the newest overhead look of this brick (gallery.json textures); side views =
+// every p_inspect picture judged after the grasp of this attempt, collected here as they come; once the record is
+// saved (gallery.json scans of this brick, after the attempt began) its labelled model inputs replace them.
+const INSV = {attempt:null, brick:null, t0:0, live:[], rev:null, busy:false, key:'', rev0:{}};
+const insvSlot = {};
+function insvBrick(){
+  const steps = (S && S.chain && S.chain.steps) || [];
+  const r = steps.find((x) => x.status === 'running' && /\bB\d+\b/.test(x.text)) || [...steps].reverse().find((x) => x.status !== 'pending' && /\bB\d+\b/.test(x.text));
+  const m = r && String(r.text).match(/\bB\d+\b/); return m ? m[0] : null;
+}
+function insvCollect(){
+  const c = mode === 'live' ? attemptNow() : null, rev = S && S.frames ? S.frames.p_inspect : null;
+  if (c && c.key !== INSV.attempt){
+    INSV.live.forEach((x) => URL.revokeObjectURL(x.url)); INSV.live = []; INSV.attempt = c.key; INSV.brick = insvBrick();
+    INSV.rev0 = {inspect:S.frames ? S.frames.inspect : null, p_inspect:rev};
+    const ev = (S.events || []).find((e) => e.id === c.key); INSV.t0 = ev ? ev.t : Date.now() / 1000; INSV.rev = rev;
+  }
+  if (c && !INSV.brick) INSV.brick = insvBrick();
+  if (!c || !c.picked || rev == null || rev === INSV.rev || INSV.busy) return;
+  INSV.rev = rev; INSV.busy = true;
+  const att = INSV.attempt, ac = new AbortController(), to = setTimeout(() => ac.abort(), 3000);
+  fetch(API + 'frame/p_inspect?r=' + encodeURIComponent(rev), {signal:ac.signal}).then((r) => r.ok ? r.blob() : null).then((b) => {
+    if (b && att === INSV.attempt){ INSV.live.push({url:URL.createObjectURL(b), t:Date.now()}); if (INSV.live.length > 24) URL.revokeObjectURL(INSV.live.shift().url); }
+  }).catch(() => {}).finally(() => { clearTimeout(to); INSV.busy = false; });
+}
+function renderInsPane(){ insvCollect(); renderCard('ic2'); }
+const cardSlots = {};
+// one card: k = 'ic1' (floating panel, Twin view) or 'ic2' (Pipeline pane 3)
+function renderCard(k){
+  const f = (S && S.frames) || {}, sl = cardSlots[k] || (cardSlots[k] = {cur:{}, cut:{}});
+  // THIS brick: the pictures count only when they changed since this brick's attempt began
+  const fresh = (n) => f[n] != null && (INSV.attempt == null || f[n] !== INSV.rev0[n]);
+  const cur = fresh('inspect') ? 'inspect' : null, cutf = fresh('p_inspect') ? 'p_inspect' : null;
+  if (cur) loadInto(sl.cur, $(k + 'Cur'), cur);
+  if (cutf) loadInto(sl.cut, $(k + 'Cut'), cutf);
+  $(k + 'Cur').hidden = !cur; $(k + 'Cut').hidden = !cutf;
+  $(k + 'None').hidden = !!(cur || cutf);
+  const g = G.data, b = INSV.brick;
+  const tex = g && b ? g.textures.find((t) => t.brick === b && (!INSV.t0 || clockSec(t.clock) >= clockSec(new Date((INSV.t0 - 600) * 1000)))) : null;
+  const saved = g && b ? g.scans.find((x) => x.brick === b && INSV.t0 && clockSec(x.clock) >= clockSec(new Date((INSV.t0 - 5) * 1000))) : null;
+  const ev = (S && S.events || []).filter((e) => e.stage === 'policy' && /inspection/.test(String(e.kind)) && (!INSV.t0 || e.t >= INSV.t0)).pop();
+  const key = JSON.stringify([b, tex && tex.dir, saved && saved.dir, INSV.live.length, INSV.attempt, ev && ev.id]);
+  if (sl.key === key) return;
+  sl.key = key;
+  $(k + 'B').textContent = b ? 'This brick · ' + b : 'This brick';
+  const nf = tex ? tex.faces.length : 0, ns = saved ? saved.frames.length : INSV.live.length;
+  $(k + 'N').textContent = [nf ? nf + ' from above' : '', ns ? ns + (saved ? ' judged · ' + (saved.label || saved.verdict || '') : ' side views so far') : ''].filter(Boolean).join(' · ');
+  let h = '';
+  if (tex) h += tex.faces.map((fc) => `<figure class="fc${faceMark(fc) ? ' mk' : ''}" title="${esc(fc.kind)} face from above: ${faceMark(fc) ? esc(fc.mark) + ' ' + p2(fc.mark_p) : 'clean ' + p2(fc.clean_p)}"><div class="im"><img src="${esc(fc.url)}" alt="${esc(fc.kind)} face"></div><figcaption>${esc(faceName(fc.kind))}</figcaption></figure>`).join('');
+  if (tex && ns) h += '<span class="sep" aria-hidden="true"></span>';
+  const vn = saved ? viewNames(saved.frames) : [];
+  if (saved) h += saved.frames.map((fr, i) => `<figure class="${MARKS.has(fr.label) ? 'mk' : fr.label === 'clean' ? '' : 'un'}" title="${esc(fr.view)}: ${esc(fr.label)} · PatchCore ${p2(fr.anomaly)}"><div class="im"><img src="${esc(fr.url)}" alt="${esc(fr.view)}"></div><figcaption>${esc(vn[i])}</figcaption></figure>`).join('');
+  else h += INSV.live.map((x, i) => `<figure class="${i === INSV.live.length - 1 ? 'new' : ''}"><div class="im"><img src="${x.url}" alt="view ${i + 1}"></div><figcaption>View ${i + 1}</figcaption></figure>`).join('');
+  $(k + 'Strip').innerHTML = h || `<p class="ic-none" style="grid-column:1/-1">${b ? 'Nothing of ' + esc(b) + ' yet.' : ''}</p>`;
+  $(k + 'Why').textContent = saved && saved.reason ? saved.reason : ev ? String(ev.text) : '';
+}
+function clockSec(c){ if (c instanceof Date) return c.getHours() * 3600 + c.getMinutes() * 60 + c.getSeconds(); const m = String(c || '').match(/(\d+):(\d+):(\d+)/); return m ? +m[1] * 3600 + +m[2] * 60 + +m[3] : 0; }
+setInterval(() => { if (viewMode === 'pipe' && S && mode === 'live') try { renderInsPane(); } catch (e) { /* next tick */ } }, 700);
+
+function renderStage(){
+  const st = $('stage');
+  try { renderInspect(); } catch (e) { /* the panel never breaks the stage */ }
+  st.classList.toggle('m-twin', viewMode === 'twin'); st.classList.toggle('m-pipe', viewMode === 'pipe');
+  let moved = false;
+  document.querySelectorAll('#seg [data-view]').forEach((b) => { const v = String(b.dataset.view === viewMode); if (b.getAttribute('aria-pressed') !== v){ b.setAttribute('aria-pressed', v); moved = true; } });
+  if (moved || !$('thumb').style.width) placeThumb(!$('thumb').style.width);
+  if (S && mode === 'live') try { insvCollect(); } catch (e) { /* never breaks the stage */ }
+  if (viewMode !== 'pipe' || !S) return;
+  const names = Object.keys(S.frames || {});
+  const cam = ['top', 'overlay'].find((n) => names.includes(n)) || names.find((n) => !n.startsWith('p_')) || null;
+  const pol = names.find((n) => n.startsWith('p_') && /top/.test(n)) || names.find((n) => n.startsWith('p_')) || null;
+  showFrame(panes.cam, cam); renderInsPane();
+  const demo = mode === 'demo';
+  const c1 = cam ? (demo ? 'Drawn for the demo. Live: the real top camera.' : 'What the rig sees: ' + frameLabel(cam).toLowerCase() + '.') : '';
+  const c3 = INSV.brick ? 'Brick ' + INSV.brick + ': what the anomaly models get.' : 'What the anomaly models get.';
+  swap($('capCam'), c1); swap($('capPol'), c3);
+}
+$('seg').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-view]');
+  if (!b || b.dataset.view === viewMode) return;
+  viewMode = b.dataset.view;
+  try { localStorage.setItem('brickd.view', viewMode); } catch (err) { /* private mode */ }
+  renderStage();
+});
+function placeThumb(still){            // the white pill slides under the chosen view
+  const b = document.querySelector(`#seg [data-view="${viewMode}"]`), t = $('thumb');
+  if (!b || !t) return;
+  t.classList.toggle('still', !!still);
+  t.style.width = b.offsetWidth + 'px'; t.style.transform = `translateX(${b.offsetLeft - 3}px)`;
+  if (still) requestAnimationFrame(() => requestAnimationFrame(() => t.classList.remove('still')));
+}
+addEventListener('resize', () => placeThumb(true));
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => placeThumb(true));
+try { if (localStorage.getItem('brickd.view') === 'pipe') viewMode = 'pipe'; } catch (err) { /* private mode */ }
+
+// the 3D twin scene (web/brickd), fed by postMessage with the world message of the state
+const sceneEl = $('scene');
+let sceneOk = false, sceneKey = '', sceneFrame = 0;
+sceneEl.addEventListener('load', () => { sceneOk = true; sceneKey = ''; PL.sceneKey = ''; if (S){ feedScene(); feedPlan(); } });
+// plates are measured anew in every frame: about 1 cm and 1 cm of radius of noise made them breathe in the twin.
+// Each plate is smoothed (slow average); a plate that stays more than 3.5 cm off for 3 updates really moved and jumps there.
+const binHold = {};
+function steadyBin(b){
+  const p = b.pos || [0, 0, 0], r = b.radius, h = binHold[b.id];
+  if (!h){ binHold[b.id] = {pos:[...p], r, far:0}; return b; }
+  if (Math.hypot(p[0] - h.pos[0], p[1] - h.pos[1]) > 0.035){
+    if (++h.far >= 3){ h.pos = [...p]; h.r = r; h.far = 0; }
+  } else {
+    h.far = 0;
+    h.pos = h.pos.map((v, i) => v + 0.05*((p[i] || 0) - v));
+    if (r != null) h.r = h.r == null ? r : h.r + 0.05*(r - h.r);
+  }
+  return {...b, pos:h.pos.map((v) => +v.toFixed(4)), radius:h.r != null ? +h.r.toFixed(4) : r};
+}
+// The sort rig sends every brick at z 9.6 mm (half a body), the twin draws a brick around the centre of its box with
+// the studs: bricks sank 2 mm into the table and into a plate's floor. A brick inside a plate's circle stands on its
+// floor (8.4 mm, catalogue.json plate), any other on the table. A brick sent higher (stacked, carried) keeps its z.
+const KIND_H = {plate_2x4:0.0143, slope_2x2:0.0335, curved_2x2:0.0335}, PLATE_FLOOR = 0.0084;
+// A brick looks the same turned by its symmetry (2x2: 90 deg, 1x2 / 2x4: 180 deg); the detector's yaw jumps between
+// those twins and the twin, turning the short way, spins the brick. Send the twin nearest to the yaw already shown.
+const YAW_SYM = {brick_2x2: Math.PI / 2, slope_2x2: 2 * Math.PI, curved_2x2: 2 * Math.PI}, yawShown = new Map();
+function qmulWxyz(a, b){
+  return [a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3], a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+          a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1], a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0]];
+}
+function steadyYaw(b){
+  const q = b.quat;
+  if (!q || q.length !== 4 || b.id == null) return b;
+  const yaw = Math.atan2(2 * (q[0] * q[3] + q[1] * q[2]), 1 - 2 * (q[2] * q[2] + q[3] * q[3]));
+  const P = YAW_SYM[b.kind] || Math.PI, shown = yawShown.get(b.id);
+  let y = yaw;
+  if (shown != null){
+    y = yaw + Math.round((shown - yaw) / P) * P;        // the look-alike of the new yaw nearest the one on screen
+    if (Math.abs(y - shown) < 0.07) y = shown;          // under 4 degrees: detector jitter, hold still
+  }
+  yawShown.set(b.id, y);
+  const d = y - yaw;
+  return Math.abs(d) < 1e-6 ? b : {...b, quat: qmulWxyz([Math.cos(d / 2), 0, 0, Math.sin(d / 2)], q)};
+}
+function seatBrick(b, bins){
+  const p = b.pos || [0, 0, 0];
+  if (b.held || !(p[2] < 0.02)) return b;
+  const h = KIND_H[b.kind] || 0.0239;
+  const inPlate = b.in_plate || bins.some((g) => g.pos && Math.hypot(p[0] - g.pos[0], p[1] - g.pos[1]) < (g.radius || 0.095) - 0.012);
+  return {...b, pos:[p[0], p[1], +((inPlate ? PLATE_FLOOR : 0) + h / 2).toFixed(4)]};
+}
+// The sort script does not look at the table while it grasps and carries, and its "GOT THE BRICK" / "released" lines
+// come seconds after the jaws: the twin follows the jaws themselves. During an attempt the picked brick goes into the
+// jaws when they have stopped on it (twin gripper 0.12-0.52 rad: on a 1x2 ~0.19, a 2x2 ~0.36; empty ~0, open > 0.55)
+// and the arm starts to lift; it rides at the gripper frame (FK of the live joints) and turns with it; it is let go
+// where the jaws open, and stays there until the next look at the table (the world's t changes). The chain's events
+// ("picked", "placed") are the fallback when the jaws are not readable.
+const JAW_HOLD = [0.12, 0.52], JAW_OPEN = 0.55;
+let carry = null;
+function attemptNow(){
+  const ev = (S && S.events) || [];
+  let picked = false, placed = false;
+  for (let i = ev.length - 1; i >= 0; i--){
+    const e = ev[i];
+    if (e.stage === 'chain' && e.kind === 'stop') return null;
+    if (e.stage !== 'policy') continue;
+    if (e.kind === 'picked') picked = true;
+    else if (e.kind === 'placed' || e.kind === 'place_failed') placed = true;
+    else if (e.kind === 'attempt'){ const t = (e.data && e.data.task) || {}; return t.brick_source ? {key:e.id, name:t.brick_source, picked, placed} : null; }
+  }
+  return null;
+}
+function yawOfQuat(q){ return q && q.length === 4 ? Math.atan2(2 * (q[0] * q[3] + q[1] * q[2]), 1 - 2 * (q[2] * q[2] + q[3] * q[3])) : 0; }
+function carryBricks(bricks, w){
+  const c = mode === 'live' ? attemptNow() : null;
+  if (!c || !Kin.ready() || !w.joints){ carry = null; return bricks; }
+  if (!carry || carry.key !== c.key) carry = {key:c.key, name:c.name, phase:'wait', zmin:Infinity, dyaw:0, last:null, quat:null, t:null};
+  const T = Kin.frame(w.joints), tcp = [T[3], T[7], T[11]], g = Number(w.joints.gripper), jawYaw = Math.atan2(T[4], T[0]);
+  const b = bricks.find((x) => x.name === c.name);
+  if (carry.phase === 'wait'){
+    carry.zmin = Math.min(carry.zmin, tcp[2]);
+    const onBrick = g >= JAW_HOLD[0] && g <= JAW_HOLD[1] && tcp[2] > carry.zmin + 0.004;
+    if ((onBrick || c.picked) && !c.placed && b && b.pos && (c.picked || Math.hypot(b.pos[0] - tcp[0], b.pos[1] - tcp[1]) < 0.06)){
+      carry.phase = 'held'; carry.dyaw = yawOfQuat(b.quat) - jawYaw;
+    }
+  }
+  if (carry.phase === 'held'){
+    if (g > JAW_OPEN || c.placed){ carry.phase = 'dropped'; carry.t = w.t; if (g > JAW_OPEN) carry.last = [tcp[0], tcp[1], 0]; }
+    else {
+      const y = jawYaw + carry.dyaw;
+      carry.last = [tcp[0], tcp[1], Math.max(0.012, tcp[2] + 0.002)];
+      carry.quat = [Math.cos(y / 2), 0, 0, Math.sin(y / 2)];
+      return bricks.map((x) => x.name === c.name ? {...x, pos:carry.last, quat:carry.quat, held:true} : x);
+    }
+  }
+  if (carry.phase === 'dropped' && carry.last && w.t === carry.t)
+    return bricks.map((x) => x.name === c.name ? {...x, pos:[carry.last[0], carry.last[1], 0], quat:carry.quat || x.quat, held:false} : x);
+  return bricks;
+}
+function feedScene(){
+  const w = S && S.world;
+  if (!sceneOk || !w) return;            // a world without joints (the sort demo's map) still moves the bricks
+  const key = JSON.stringify([w.frame, w.t, w.joints, (w.bricks || []).map((b) => b.pos)]);
+  if (key === sceneKey) return;
+  sceneKey = key;
+  const bins = (w.bins || []).map((b) => steadyBin({...b, color: b.color || RGB[String(b.color_name || '').toLowerCase()] || [0.35, 0.35, 0.35]}));
+  const msg = {...w, type:'world', v:1, frame: w.frame != null ? w.frame : ++sceneFrame, bins,
+    bricks: carryBricks(w.bricks || [], w).map((b) => seatBrick(steadyYaw({...b, color: b.color || RGB[String(b.color_name || '').toLowerCase()] || [0.6, 0.6, 0.6], label: b.label || b.chain_id || null}), bins))};
+  const off = sceneOff(msg);
+  try { sceneEl.contentWindow.postMessage(ovAdj.main ? off : msg, '*'); } catch (e) { /* the scene is still loading */ }
+  lastScene = off; ovFeed();
+}
+
+// ---------- Details: run, methods, cameras, log, rig ----------
+function openDrawer(on){
+  drawerOpen = on; $('drawer').classList.toggle('open', on); $('bDetails').setAttribute('aria-expanded', String(on));
+  if (on){ forget('d-'); renderDrawer(); dbIn(); }
+}
+function renderDrawer(){
+  if (!drawerOpen) return;
+  document.querySelectorAll('#dtabs [data-tab]').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.tab === tab)));
+  if (!S && tab !== 'hw'){ if (changed('d-none', 1)) $('db').innerHTML = '<p class="empty">Waiting for the chain server.</p>'; return; }
+  $('drawer').classList.toggle('wide', tab === 'overlay');
+  ({run:renderRun, methods:renderMethods, cams:renderCams, overlay:renderOverlay, hw:renderHw, log:renderLog, rig:renderRig})[tab]();
+}
+$('bDetails').onclick = () => openDrawer(!drawerOpen);
+function dbIn(){ const d = $('db'); d.classList.remove('in'); void d.offsetWidth; d.classList.add('in'); }
+$('bClose').onclick = () => openDrawer(false);
+$('dtabs').addEventListener('click', (e) => { const b = e.target.closest('[data-tab]'); if (!b) return; if (b.dataset.tab === tab) return; tab = b.dataset.tab; forget('d-'); $('db').scrollTop = 0; renderDrawer(); dbIn(); });
+function trail(){
+  const ev = S.events || []; let start = 0;
+  for (let i = ev.length - 1; i >= 0; i--) if (ev[i].stage === 'chat' && ev[i].kind === 'operator'){ start = i; break; }
+  return ev.slice(start).filter((e) => e.stage === 'plan' && ['tool_call', 'error', 'plan'].includes(e.kind));
+}
+function renderRun(){
+  const ch = S.chain || {}, tr = trail(), wd = S.watchdog || {}, c = S.chat || [], steps = ch.steps || [];
+  if (!changed('d-run', [ch, tr.map((e) => e.id), wd.attempts, wd.ladder, c.length, c.length ? c[c.length - 1].text : ''])) return;
+  let h = '';
+  if (ch.instruction || steps.length){
+    h += `<h3>Instruction</h3><p class="instr">${esc(ch.instruction || '')}</p><p class="meta">${esc([ch.planner ? 'planner: ' + ch.planner : '', ch.status || ''].filter(Boolean).join(' · '))}</p>`;
+    if (steps.length) h += '<h3>Steps</h3><ol class="list">' + steps.map((s) => `<li class="${s.status === 'paused' ? 'paused' : ''}"><span class="n">${esc(s.n)}</span><span>${esc(s.text)}${s.detail ? `<small>${esc(s.detail)}</small>` : ''}</span><span class="w ${s.status === 'ok' ? 'ok' : s.status === 'failed' ? 'bad' : s.status === 'running' ? 'on' : s.status === 'paused' ? 'paused' : ''}">${esc((STEPW[s.status] || s.status || '') + (s.attempts > 1 ? ' · ' + s.attempts + ' tries' : ''))}</span></li>`).join('') + '</ol>';
+    let why = '';
+    for (let i = tr.length - 1; i >= 0 && !why; i--){ const a = tr[i].data && tr[i].data.arguments; if (a) why = a.explanation || a.reasoning || ''; }
+    if (why) h += `<p class="why">${esc(why)}</p>`;
+    if (tr.length) h += '<h3>Model calls</h3><ul class="calls">' + tr.map((e) => {
+      if (e.kind !== 'tool_call') return `<li class="${e.kind === 'error' ? 'bad' : ''}">${esc(e.text)}</li>`;
+      const t = String(e.text), name = t.split(' ')[0];
+      return `<li><b>${esc(name)}</b> ${esc(t.slice(name.length).trim())}</li>`;
+    }).join('') + '</ul>';
+  } else h += '<h3>Instruction</h3><p class="empty">None yet.</p>';
+  const at = wd.attempts || [], ladder = wd.ladder || [];
+  if (at.length){
+    h += '<h3>Pick attempts</h3><ol class="list">';
+    for (let i = 0; i < Math.max(at.length, ladder.length); i++){
+      const a = at[i], strat = a ? a.strategy : ladder[i];
+      const w = !a ? 'if needed' : a.outcome === 'running' ? 'now' : a.outcome === 'ok' ? 'picked' : a.outcome === 'failed' ? 'missed' : a.outcome;
+      const cls = !a ? '' : a.outcome === 'ok' ? 'ok' : a.outcome === 'failed' ? 'bad' : a.outcome === 'running' ? 'on' : '';
+      h += `<li><span class="n">${i + 1}</span><span>${esc(STRAT[strat] || strat)}${a && a.reason ? `<small>${esc(a.reason)}</small>` : ''}</span><span class="w ${cls}">${esc(w)}</span></li>`;
+    }
+    h += '</ol>';
+  }
+  h += '<h3>Conversation</h3>' + (c.length ? '<ol class="chat">' + c.slice(-40).map((m) => `<li class="${m.meta && m.meta.ask ? 'ask' : ''}"><span class="who">${esc(ROLE[m.role] || m.role)}</span><span class="txt">${esc(m.text)}</span></li>`).join('') + '</ol>' : '<p class="empty">Nothing said yet.</p>');
+  $('db').innerHTML = h;
+}
+function armBlock(){
+  const a = S.arm;
+  if (!a || a.armed == null) return '<p>No real arm on this rig.</p>';
+  const tmax = Array.isArray(a.temperature) && a.temperature.length ? Math.max(...a.temperature) : null;
+  return `<p class="one">Torque ${a.armed ? 'on' : 'off'}${a.torque_pct != null ? ' · limit ' + esc(a.torque_pct) + ' %' : ''}${tmax != null ? ' · hottest servo ' + esc(tmax) + ' °C' : ''}${a.teleop ? ' · teleop on' : ''}</p>` +
+    (a.calibration ? `<p>${esc(a.calibration)}</p>` : '') + '<div class="row">' +
+    (a.armed ? '<button type="button" class="pill white" data-arm="off">Torque off</button>' : `<button type="button" class="pill${armConfirm ? ' white' : ''}" data-arm="on">${armConfirm ? 'Confirm: torque on, owner at the arm' : 'Torque on'}</button>`) +
+    `<button type="button" class="pill" data-arm="teleop">${a.teleop ? 'Teleop off' : 'Teleop on'}</button></div>`;
+}
+function renderMethods(){
+  const st = S.stages || [], db = $('db');
+  const shape = [st.map((s) => [s.id, s.label, s.backend, (s.backends || []).map((b) => [b.id, b.label, b.ready, b.needs])]), !!(S.arm && S.arm.armed != null)];
+  if (changed('d-methods', shape)){
+    db.innerHTML = st.map((s) => `<section class="st" data-st="${esc(s.id)}"><div class="st-h"><b>${esc(s.label)}</b><span data-k="stat"></span></div>` +
+      ((s.backends || []).length > 1
+        ? `<select data-stage="${esc(s.id)}" aria-label="${esc(s.label)}: method">${s.backends.map((b) => `<option value="${esc(b.id)}"${b.id === s.backend ? ' selected' : ''}${b.ready || b.id === s.backend ? '' : ' disabled'}>${esc(b.label + (b.ready ? '' : ' · ' + (b.needs || 'not ready')))}</option>`).join('')}</select>`
+        : `<p class="one">${esc(backendLabel(s))}</p>`) +
+      `<p data-k="detail"></p>${s.id === 'arm' ? '<div data-k="arm"></div>' : ''}</section>`).join('') || '<p class="empty">This runner reports no stages.</p>';
+    forget('d-arm');
+  }
+  for (const s of st){
+    const el = db.querySelector(`[data-st="${cssq(s.id)}"]`);
+    if (!el) continue;
+    const stat = el.querySelector('[data-k=stat]'), d = el.querySelector('[data-k=detail]');
+    const txt = (SW[s.status] || s.status || 'idle') + (s.latency_ms != null ? ' · ' + fmtMs(s.latency_ms) : '') + (worst[s.id] != null ? ' · worst ' + fmtMs(worst[s.id]) : '');
+    if (stat.textContent !== txt) stat.textContent = txt;
+    stat.classList.toggle('bad', s.status === 'error');
+    if (d.textContent !== (s.detail || '')) d.textContent = s.detail || '';
+    if (s.id === 'arm'){ const a = el.querySelector('[data-k=arm]'), h = armBlock(); if (a && changed('d-arm', h)) a.innerHTML = h; }
+  }
+}
+const camSlots = {};
+function renderCams(){
+  const names = Object.keys(S.frames || {}), db = $('db');
+  if (changed('d-cams', [names, mode])){
+    db.innerHTML = names.length ? '<div class="cams">' + names.map((n) => `<figure><figcaption>${esc(frameLabel(n))}</figcaption><div class="cbox"><img data-f="${esc(n)}" alt="${esc(frameLabel(n))}"${mode === 'demo' ? ' hidden' : ''}><canvas data-c="${esc(n)}"${mode === 'demo' ? '' : ' hidden'}></canvas></div></figure>`).join('') + '</div>'
+      : '<p class="empty">This rig sends no camera frames.</p>';
+  }
+  for (const n of names){
+    if (mode === 'demo'){ const cv = db.querySelector(`canvas[data-c="${cssq(n)}"]`); if (cv) Demo.draw(cv, n); continue; }
+    const img = db.querySelector(`img[data-f="${cssq(n)}"]`);
+    if (img) loadInto(camSlots[n] || (camSlots[n] = {}), img, n);
+  }
+}
+// Details > Overlay. The twin drawn from the top camera's calibration (brickd/top_camera_3d.json, a copy of
+// configs/calibration/top_camera_3d_*.json: K, R, t in the base frame) lies over the top camera's live picture.
+// Where the two part is the error of the calibration, of the twin's map or of the arm's joints. The sliders move the
+// virtual camera (mm in the base frame, degrees about its own axes, focal %) until they agree: the nudge that makes
+// them agree is the error. Kept in this browser (localStorage).
+let lastScene = null, ovCal = null, ovSlot = {};
+const OVK = [['x', 'x', 'mm', 80, 'cam'], ['y', 'y', 'mm', 80, 'cam'], ['z', 'z', 'mm', 80, 'cam'], ['pan', 'pan', '°', 8, 'cam'], ['tilt', 'tilt', '°', 8, 'cam'],
+  ['roll', 'roll', '°', 8, 'cam'], ['f', 'focal', '%', 10, 'cam'], ['sx', 'x', 'mm', 80, 'scene'], ['sy', 'y', 'mm', 80, 'scene'], ['syaw', 'turn', '°', 10, 'scene']];
+// Scene offset: the measured bricks and plates moved (x, y in the base frame, turned about the base's axis) against
+// the arm, for the overlay and, with "Use in the twin", for the dashboard's twin too. A carried brick rides the jaws.
+function sceneOff(msg){
+  const a = ovAdj, dx = (a.sx || 0) / 1000, dy = (a.sy || 0) / 1000, th = (a.syaw || 0) * Math.PI / 180;
+  if (!dx && !dy && !th) return msg;
+  const c = Math.cos(th), sn = Math.sin(th), qz = [Math.cos(th / 2), 0, 0, Math.sin(th / 2)];
+  const mv = (o) => { if (!o || !o.pos || o.held) return o; const [x, y, z] = o.pos;
+    return {...o, pos:[c * x - sn * y + dx, sn * x + c * y + dy, z], quat:o.quat ? qmulWxyz(qz, o.quat) : o.quat}; };
+  return {...msg, bricks:(msg.bricks || []).map(mv), bins:(msg.bins || []).map(mv)};
+}
+let ovAdj = (() => { try { return JSON.parse(localStorage.getItem('brickd-ov') || '{}'); } catch (e) { return {}; } })();
+let ovOpts = {alpha:60, diff:false};
+function ovStep(u){ return u === 'mm' ? 1 : u === '%' ? 0.2 : 0.1; }
+function ovCam(){
+  const fr = $('ovScene'); if (!fr || !ovCal) return;
+  const a = ovAdj, rad = Math.PI / 180;
+  const adj = {x:(a.x || 0) / 1000, y:(a.y || 0) / 1000, z:(a.z || 0) / 1000, pan:(a.pan || 0) * rad, tilt:(a.tilt || 0) * rad, roll:(a.roll || 0) * rad, f:1 + (a.f || 0) / 100};
+  try { fr.contentWindow.postMessage({type:'camview', K:ovCal.K, R:ovCal.R_world_to_cam, t:ovCal.t_world_to_cam, size:ovCal.size, adj}, '*'); } catch (e) { /* loading */ }
+}
+function ovFeed(){ const fr = $('ovScene'); if (fr && lastScene) try { fr.contentWindow.postMessage(lastScene, '*'); } catch (e) { /* loading */ } }
+function ovText(){
+  const a = ovAdj, say = (g) => OVK.filter((o) => o[4] === g && a[o[0]]).map(([k, l, u]) => `${l} ${a[k] > 0 ? '+' : ''}${a[k]} ${u}`).join(', ');
+  const c = say('cam'), sc = say('scene');
+  $('ovT').textContent = (c ? 'Camera nudge: ' + c + '. ' : 'Camera as calibrated. ') + (sc ? 'Scene offset: ' + sc + (a.main ? ' (used in the twin).' : ' (overlay only).') : 'No scene offset.')
+    + (c || sc ? ' With twin and picture in line, these are the errors.' : '');
+}
+function renderOverlay(){
+  const db = $('db');
+  if (mode !== 'live'){ if (changed('d-ov', mode)) db.innerHTML = '<p class="empty">The overlay needs the live top camera.</p>'; return; }
+  if (changed('d-ov', mode)){
+    db.innerHTML = `<p class="meta" style="margin:0 0 12px">The twin seen from where the top camera is calibrated to stand, over that camera's picture. Where they part is the error; move the virtual camera until they agree.</p>
+      <div class="ovbox"><img id="ovImg" alt="Top camera"><iframe id="ovScene" title="The twin from the top camera" src="brickd/index.html?cams=0&amp;embed=1"></iframe></div>
+      <div class="ovrow"><label class="fl" style="margin:0;gap:10px">Twin<input type="range" id="ovA" min="0" max="100" value="${ovOpts.alpha}" style="width:140px;accent-color:#fff"></label>
+        <button type="button" id="ovD" aria-pressed="${ovOpts.diff}">Difference</button><button type="button" id="ovR">Reset all</button><button type="button" id="ovC">Copy values</button></div>
+      <h4 class="ovg">Camera <small>where the virtual top camera stands</small></h4>
+      <div class="ovctl">${OVK.filter((o) => o[4] === 'cam').map(([k, l, u, m]) => `<label>${esc(l)}<button type="button" data-k="${k}" data-d="-1" aria-label="${esc(l)} minus">−</button><input type="range" data-k="${k}" min="${-m}" max="${m}" step="${ovStep(u)}" value="${ovAdj[k] || 0}"><button type="button" data-k="${k}" data-d="1" aria-label="${esc(l)} plus">+</button><b id="ovv_${k}">${ovAdj[k] || 0} ${u}</b></label>`).join('')}</div>
+      <h4 class="ovg">Scene offset <small>bricks and plates against the arm</small><label class="fl" style="margin:0 0 0 auto;gap:8px;font-weight:400;color:var(--fog)">Use in the twin<input type="checkbox" id="ovM"${ovAdj.main ? ' checked' : ''}></label></h4>
+      <div class="ovctl">${OVK.filter((o) => o[4] === 'scene').map(([k, l, u, m]) => `<label>${esc(l)}<button type="button" data-k="${k}" data-d="-1" aria-label="scene ${esc(l)} minus">−</button><input type="range" data-k="${k}" min="${-m}" max="${m}" step="${ovStep(u)}" value="${ovAdj[k] || 0}"><button type="button" data-k="${k}" data-d="1" aria-label="scene ${esc(l)} plus">+</button><b id="ovv_${k}">${ovAdj[k] || 0} ${u}</b></label>`).join('')}</div>
+      <p class="meta" id="ovT"></p>`;
+    const fr = $('ovScene'), look = () => { fr.style.opacity = ovOpts.alpha / 100; fr.style.mixBlendMode = ovOpts.diff ? 'difference' : 'normal'; };
+    look(); ovText();
+    fr.addEventListener('load', () => { ovCam(); ovFeed(); setTimeout(() => { ovCam(); ovFeed(); }, 600); });
+    if (!ovCal) fetch('brickd/top_camera_3d.json', {cache:'no-store'}).then((r) => r.json()).then((c) => { ovCal = c; ovCam(); }).catch(() => { $('ovT').textContent = 'No top camera calibration found (brickd/top_camera_3d.json).'; });
+    $('ovA').oninput = (e) => { ovOpts.alpha = +e.target.value; look(); };
+    $('ovD').onclick = (e) => { ovOpts.diff = !ovOpts.diff; e.target.setAttribute('aria-pressed', String(ovOpts.diff)); look(); };
+    $('ovR').onclick = () => { ovAdj = {}; localStorage.removeItem('brickd-ov'); $('ovM').checked = false; db.querySelectorAll('.ovctl input').forEach((i) => { i.value = 0; $('ovv_' + i.dataset.k).textContent = '0 ' + OVK.find(([k]) => k === i.dataset.k)[2]; }); ovText(); ovCam(); sceneKey = ''; feedScene(); };
+    $('ovC').onclick = async (e) => { const pick = (g) => Object.fromEntries(OVK.filter((o) => o[4] === g && ovAdj[o[0]]).map((o) => [o[0], ovAdj[o[0]]]));
+      const t = JSON.stringify({top_camera_nudge:pick('cam'), scene_offset:pick('scene'), units:'mm in the base frame; camera pan/tilt/roll and scene turn in degrees; focal in %'});
+      try { await navigator.clipboard.writeText(t); e.target.textContent = 'Copied'; } catch (err) { e.target.textContent = 'Copy blocked'; console.log(t); } setTimeout(() => { e.target.textContent = 'Copy values'; }, 1400); };
+    const setK = (k, v) => { const [, , u, m] = OVK.find(([x]) => x === k), st = ovStep(u);
+      v = Math.max(-m, Math.min(m, Math.round(v / st) * st)); v = +v.toFixed(2);
+      if (v) ovAdj[k] = v; else delete ovAdj[k];
+      const r = db.querySelector(`.ovctl input[data-k="${k}"]`); if (r && +r.value !== v) r.value = v;
+      $('ovv_' + k).textContent = v + ' ' + u;
+      localStorage.setItem('brickd-ov', JSON.stringify(ovAdj)); ovText();
+      if (k.startsWith('s')){ sceneKey = ''; feedScene(); } else ovCam(); };
+    const ctl = db.querySelectorAll('.ovctl');
+    ctl.forEach((g) => g.addEventListener('input', (e) => { if (e.target.dataset.k) setK(e.target.dataset.k, +e.target.value); }));
+    $('ovM').onchange = (e) => { if (e.target.checked) ovAdj.main = true; else delete ovAdj.main; localStorage.setItem('brickd-ov', JSON.stringify(ovAdj)); sceneKey = ''; feedScene(); ovText(); };
+    // − / +: one step a click; held down, it keeps stepping
+    let rep = 0;
+    const stopRep = () => { clearInterval(rep); clearTimeout(rep); rep = 0; };
+    ctl.forEach((g) => g.addEventListener('pointerdown', (e) => { const b = e.target.closest('button[data-d]'); if (!b) return;
+      e.preventDefault(); const k = b.dataset.k, d = +b.dataset.d, u = OVK.find(([x]) => x === k)[2], step = () => setK(k, (ovAdj[k] || 0) + d * ovStep(u));
+      step(); stopRep(); rep = setTimeout(() => { rep = setInterval(step, 70); }, 380); }));
+    for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) ctl.forEach((g) => g.addEventListener(ev, stopRep));
+  }
+  if (S.frames && S.frames.top != null) loadInto(ovSlot, $('ovImg'), 'top');
+}
+// Details > Hardware. The accelerator monitor (~/so101-accel/accel_monitor.py, port 18805, CORS open) samples every
+// 0.5 s: CPU, the Arc iGPU's compute engine, the NPU and the SoC's power. Shown: now, the 2 min peak and mean
+// against the chip's maximum (100 %, 65 W), and what runs there.
+const HW = {buf:[], t:0, busy:false, now:null, err:'', lastNow:0};
+setInterval(() => { if (drawerOpen && tab === 'hw') hwPoll(); }, 1000);   // also while the chain server is down
+const HWC = [['npu', 'NPU', '%', 100], ['gpu', 'Arc iGPU · compute', '%', 100], ['cpu', 'CPU', '%', 100], ['package_W', 'SoC power', 'W', 65]];
+function hwUrl(p){ return `${location.protocol}//${location.hostname}:18805${p}`; }
+function hwPoll(){
+  if (HW.busy || Date.now() - HW.t < 900) return;
+  HW.busy = true; HW.t = Date.now();
+  const since = HW.buf.length ? HW.buf[HW.buf.length - 1].t : Date.now() / 1000 - 120;
+  const q = [fetch(hwUrl('/api/history?since=' + since), {cache:'no-store'}).then((r) => r.json())];
+  if (Date.now() - HW.lastNow > 4000) q.push(fetch(hwUrl('/api/now'), {cache:'no-store'}).then((r) => r.json()).then((n) => { HW.now = n; HW.lastNow = Date.now(); }));
+  Promise.all(q).then(([rows]) => { HW.err = '';
+    for (const r of rows || []) if (!HW.buf.length || r.t > HW.buf[HW.buf.length - 1].t) HW.buf.push(r);
+    const cut = Date.now() / 1000 - 120; while (HW.buf.length && HW.buf[0].t < cut) HW.buf.shift();
+    hwDraw(); })
+  .catch(() => { HW.err = 'The accelerator monitor (port 18805) does not answer.'; hwDraw(); })
+  .finally(() => { HW.busy = false; });
+}
+function hwSpark(k, top){
+  const b = HW.buf.filter((r) => typeof r[k] === 'number'); if (b.length < 2) return '';
+  const t0 = Date.now() / 1000 - 120, X = (t) => Math.max(0, (t - t0) / 120 * 300), Y = (v) => 54 - Math.min(v, top) / top * 52;
+  const d = b.map((r, i) => `${i ? 'L' : 'M'}${X(r.t).toFixed(1)},${Y(r[k]).toFixed(1)}`).join(' ');
+  const vals = b.map((r) => r[k]), mx = Math.max(...vals), mean = vals.reduce((a, c) => a + c, 0) / vals.length, im = vals.indexOf(mx);
+  return {svg:`<svg viewBox="0 0 300 56" preserveAspectRatio="none" aria-hidden="true"><line x1="0" x2="300" y1="2" y2="2" stroke="#2a2a2a" stroke-dasharray="3 5" vector-effect="non-scaling-stroke"/>
+    <path d="${d} L${X(b[b.length - 1].t).toFixed(1)},54 L${X(b[0].t).toFixed(1)},54 Z" fill="rgba(255,255,255,.1)"/><path d="${d}" fill="none" stroke="#fff" stroke-width="1.5" vector-effect="non-scaling-stroke"/>
+    <line x1="0" x2="300" y1="${Y(mean).toFixed(1)}" y2="${Y(mean).toFixed(1)}" stroke="#8c8c8c" stroke-dasharray="2 3" vector-effect="non-scaling-stroke"/>
+    <circle cx="${X(b[im].t).toFixed(1)}" cy="${Y(mx).toFixed(1)}" r="3" fill="#fff"/></svg>`, mx, mean, last:vals[vals.length - 1]};
+}
+function hwOn(k){
+  const n = HW.now || {}, l = n.loaded || {}, last = HW.buf[HW.buf.length - 1] || {};
+  const top = (o) => Object.entries(o || {}).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([p, v]) => `${p} ${Math.round(v)} %`).join(' · ');
+  if (k === 'npu') return [l.detector_device === 'NPU' ? 'brick masks (YOLO11n-seg)' : '', /npu/i.test(l.inspection || '') ? 'mark classifier' : ''].filter(Boolean).join(' · ') || '—';
+  if (k === 'gpu') return [l.policy_backend ? 'SmolVLA: ' + l.policy_backend : '', /GPU/.test(l.inspection || '') ? 'PatchCore' : '', 'Gemma 4 (llama.cpp)'].filter(Boolean).join(' · ') + (top(last.gpu_by) ? '<br>now: ' + esc(top(last.gpu_by)) : '');
+  if (k === 'cpu') return 'speech, voice, IK, twin' + (top(last.cpu_by) ? '<br>now: ' + esc(top(last.cpu_by)) : '');
+  return `${last.psys_W != null ? 'whole laptop ' + Math.round(last.psys_W) + ' W · ' : ''}${last.temp_C != null ? Math.round(last.temp_C) + ' °C' : ''}`;
+}
+function hwDraw(){
+  const g = $('hwG'); if (!g) return;
+  if (HW.err && !HW.buf.length){ g.innerHTML = `<p class="empty">${esc(HW.err)}</p>`; return; }
+  g.innerHTML = HWC.map(([k, name, u, top]) => { const s = hwSpark(k, top), f = (v) => v == null ? '–' : (u === 'W' ? v.toFixed(1) : Math.round(v));
+    return `<div class="hwc"><div class="hd"><b>${esc(name)}</b><span>max ${top} ${u}</span></div>
+      <div class="nums"><span class="now">${s ? f(s.last) : '–'} ${u}</span><span class="pk">peak <em>${s ? f(s.mx) : '–'} ${u}</em> · mean ${s ? f(s.mean) : '–'} ${u}</span></div>
+      ${s ? s.svg : ''}<p class="on">${hwOn(k)}</p></div>`; }).join('');
+  $('hwT').textContent = HW.err || `Last 2 min, sampled every 0.5 s · dotted line: mean · dot: peak${HW.now && HW.now.host ? ' · ' + HW.now.host : ''}`;
+}
+function renderHw(){
+  const db = $('db');
+  if (changed('d-hw', 1)){
+    db.innerHTML = `<p class="meta" style="margin:0 0 14px">Live load of each chip, against its maximum, and what runs on it.</p><div class="hwg" id="hwG"></div><p class="meta" id="hwT"></p>`;
+    hwDraw();
+  }
+  hwPoll();
+}
+function renderLog(){
+  const all = S.events || [], stages = ['all', ...new Set(all.map((e) => e.stage))], db = $('db');
+  if (changed('d-log', [stages, evFilter, mode])){
+    db.innerHTML = `<label class="fl">Show<select id="evSel">${stages.map((s) => `<option${s === evFilter ? ' selected' : ''}>${esc(s)}</option>`).join('')}</select></label><ol class="evs" id="evs"></ol>` +
+      (mode === 'live' ? '<p class="meta"><a href="api/session.jsonl" target="_blank" rel="noopener">The whole session log</a></p>' : '');
+    forget('d-evs');
+  }
+  const ev = all.filter((e) => evFilter === 'all' || e.stage === evFilter).slice(-120);
+  if (!changed('d-evs', [ev.length ? ev[ev.length - 1].id : 0, ev.length])) return;
+  $('evs').innerHTML = ev.slice().reverse().map((e) => `<li class="${/error|abort|stop|fail/.test(e.kind) ? 'bad' : ''}"><details data-id="${esc(e.id)}"${openEv.has(String(e.id)) ? ' open' : ''}><summary><time>${esc(e.clock)}</time><span class="es">${esc(e.stage)}</span><span class="et">${esc(e.kind)} · ${esc(e.text)}</span></summary>${e.data != null ? `<pre>${esc(JSON.stringify(e.data, null, 1))}</pre>` : ''}</details></li>`).join('')
+    || '<li class="empty">No events yet.</li>';
+}
+function renderRig(){
+  if (!changed('d-rig', [mode, !!bridge])) return;
+  const c = S.config || {}, wc = (S.watchdog && S.watchdog.config) || {};
+  $('db').innerHTML = '<h3>Run</h3>' +
+    `<label class="fl">Real-time pace (sim)<input type="checkbox" data-cfg="realtime"${c.realtime ? ' checked' : ''}></label>` +
+    `<label class="fl">Check the transcript before it is sent<input type="checkbox" data-cfg="review_speech"${c.review_speech ? ' checked' : ''}></label>` +
+    `<label class="fl">Gemma server<input type="text" data-cfg="gemma_url" spellcheck="false" value="${esc(c.gemma_url || '')}"></label>` +
+    `<label class="fl">Pick budget, control steps<input type="number" data-cfg="budget" min="30" max="2000" step="10" value="${esc(wc.pick_budget_steps ?? '')}"></label>` +
+    '<h3>Test the watchdog</h3><div class="row"><button type="button" class="pill" data-fault="miss">Inject a miss</button><button type="button" class="pill" data-fault="stall">Inject a stall</button></div>' +
+    '<h3>New scene (sim)</h3>' +
+    '<label class="fl">Seed<input type="text" id="rSeed" placeholder="random"></label>' +
+    '<label class="fl">Bricks<input type="number" id="rCount" min="1" max="8" value="4"></label>' +
+    '<label class="fl">Shapes<select id="rShapes"><option value="box">box</option><option value="mixed">mixed</option><option value="all">all</option></select></label>' +
+    '<label class="fl">Colours<select id="rColors"><option value="train">training set</option><option value="all">all ten</option></select></label>' +
+    '<div class="row"><button type="button" class="pill" id="bReset">New scene</button></div>' +
+    `<h3>Demo</h3><div class="row"><button type="button" class="pill" id="bDemo">${mode === 'demo' ? (bridge ? 'Back to the live chain' : 'Restart the demo run') : 'Play the demo run'}</button></div>`;
+}
+async function armAction(k){
+  if (k === 'on' && !armConfirm){ armConfirm = true; clearTimeout(armTimer); armTimer = setTimeout(() => { armConfirm = false; if (S) renderDrawer(); }, 5000); renderDrawer(); return; }
+  if (k === 'on'){ armConfirm = false; await post('torque', {on:true}); }
+  if (k === 'off') await post('torque', {on:false});
+  if (k === 'teleop') await post('teleop', {on: !(S.arm && S.arm.teleop)});
+  renderDrawer();
+}
+$('db').addEventListener('change', async (e) => {
+  const t = e.target;
+  if (t.matches('select[data-stage]')){
+    const st = stageOf(t.dataset.stage), r = await post('config', {stage:t.dataset.stage, backend:t.value});
+    if (r.ok) toast(r.status === 202 ? 'Loading ' + (t.selectedOptions[0] || {}).textContent + '…' : 'Switched.');
+    else if (st) t.value = st.backend;
+    return;
+  }
+  if (t.id === 'evSel'){ evFilter = t.value; renderDrawer(); return; }
+  const k = t.dataset && t.dataset.cfg;
+  if (k === 'realtime' || k === 'review_speech') post('config', {[k]: t.checked});
+  if (k === 'gemma_url') post('config', {gemma_url: t.value.trim()});
+  if (k === 'budget') post('config', {watchdog:{pick_budget_steps: Number(t.value)}});
+});
+$('db').addEventListener('click', (e) => {
+  const t = e.target.closest('button');
+  if (!t) return;
+  if (t.dataset.arm) armAction(t.dataset.arm);
+  if (t.dataset.fault) post('config', {fault:t.dataset.fault}).then((r) => { if (r.ok) toast('Fault queued for the next policy attempt.'); });
+  if (t.id === 'bReset') post('reset', {seed:$('rSeed').value, count:Number($('rCount').value) || 4, shapes:$('rShapes').value, colors:$('rColors').value});
+  if (t.id === 'bDemo'){ openDrawer(false); if (mode === 'demo' && bridge) goLive(); else startDemo(); }
+});
+$('db').addEventListener('toggle', (e) => { const id = e.target.dataset && e.target.dataset.id; if (!id) return; if (e.target.open) openEv.add(id); else openEv.delete(id); }, true);
+
+// ---------- Settings: operating mode, try in the twin first, methods, grasp centring ----------
+function openSheet(on){
+  sheetOpen = on; $('sheet').classList.toggle('open', on);
+  if (on){ forget('s-'); renderSheet(); setTimeout(() => { const b = $('pan').querySelector('button[aria-pressed=true]') || $('pan').querySelector('button'); if (b) b.focus(); }, 60); }
+  else $('bSettings').focus();
+}
+function renderSheet(){
+  if (!sheetOpen) return;
+  const live = mode === 'live' && S, sort = canSort(), g = (S && S.gate) || {}, c = (S && S.config) || {};
+  const stages = ((S && S.stages) || []).filter((st) => STAGE_NAMES[st.id] && (st.backends || []).length > 1);
+  const clusters = (S && S.world && S.world.clusters) || [];
+  const shape = [mode, sort, opMode, g.available, g.mode, g.samples, stages.map((st) => [st.id, st.backend, (st.backends || []).map((b) => [b.id, b.ready])]),
+    c.residual_gain, c.review_speech, c.gemma_url, clusters.length, S && S.phase, recalBusy, recalMsg, recalRev];
+  if (!changed('s-all', shape)) return;
+  const pan = $('pan'), keep = document.activeElement && pan.contains(document.activeElement) ? document.activeElement.dataset.k : null;
+  let h = '<div class="ph"><b id="sheetT">Settings</b><button type="button" class="x" data-k="close" aria-label="Close settings">×</button></div>';
+  if (!live) h += '<p class="note">Settings need the live chain server.</p>';
+  h += '<h3>Mode</h3><div class="modes">' + Object.entries(MODES).filter(([k]) => k === 'speech' || sort).map(([k, m]) =>
+    `<button type="button" data-k="mode:${k}" aria-pressed="${opMode === k}"><b>${esc(m.t)}</b><span>${esc(m.d)}</span></button>`).join('') + '</div>';
+  if (sort && opMode !== 'speech'){
+    const busy = S && ['planning', 'running', 'loading'].includes(S.phase);
+    h += `<div class="row"><button type="button" class="pill white" data-k="start"${busy ? ' disabled' : ''}>${busy ? 'Running…' : 'Start: ' + esc(MODES[opMode].verb)}</button></div>`;
+  }
+  if (sort) h += `<div class="row"><button type="button" class="pill" data-k="separate"${clusters.length ? '' : ' disabled'}>Separate touching bricks</button></div>` +
+    `<p class="note">${clusters.length ? clusters.length + (clusters.length === 1 ? ' group' : ' groups') + ' of touching bricks: the closed gripper runs through them.' : 'No touching bricks on the table.'}</p>`;
+  if (live) h += '<h3>Camera</h3>' + `<div class="row"><button type="button" class="pill" data-k="recal"${recalBusy ? ' disabled' : ''}>${recalBusy ? 'Recalibrating…' : 'Recalibrate camera'}</button></div>` +
+    `<p class="note">${esc(recalMsg || 'Overhead camera knocked or moved? Re-base it on the live picture in a few seconds: arm still, no restart.')}</p>` +
+    (recalRev ? `<img alt="Camera recalibration: 5 cm table grid with the old map, then the re-based map" src="${API}frame/recal?r=${recalRev}" style="display:block;width:100%;border-radius:12px;margin-top:10px">` : '');
+  if (g.available){
+    h += '<h3>Try in the twin first</h3><div class="chips">' + Object.entries(GATE).map(([k, [t]]) => `<button type="button" data-k="gate:${k}" aria-pressed="${g.mode === k}">${esc(t)}</button>`).join('') + '</div>' +
+      `<p class="note">${esc((GATE[g.mode] || GATE.off)[1])}</p>` +
+      (g.mode && g.mode !== 'off' ? `<label class="fl">Rehearsals per task<input type="number" data-k="samples" min="1" max="5" value="${esc(g.samples ?? 1)}"></label>` : '');
+  }
+  if (stages.length){
+    h += '<h3>Methods</h3>' + stages.map((st) => `<label class="fl">${esc(STAGE_NAMES[st.id])}<select data-k="stage:${esc(st.id)}">` +
+      st.backends.map((b) => `<option value="${esc(b.id)}"${b.id === st.backend ? ' selected' : ''}${b.ready || b.id === st.backend ? '' : ' disabled'}>${esc(tidy(b.label))}</option>`).join('') + '</select></label>').join('');
+  }
+  if (sort){
+    const gain = c.residual_gain ?? 0.6;
+    h += '<h3>Grasp</h3>' + `<label class="fl">Pull to the brick centre<input type="range" data-k="residual" min="0" max="1" step="0.05" value="${esc(gain)}"></label>` +
+      `<p class="note">${Math.round(gain * 100)} % of the way to the centre the camera measured; 0 leaves the policy alone.</p>`;
+  }
+  h += '<h3>Speech</h3>' + `<label class="fl">Check the transcript before it is sent<input type="checkbox" data-k="review"${c.review_speech ? ' checked' : ''}></label>`;
+  h += `<details${pan.querySelector('details[open]') ? ' open' : ''}><summary>Advanced</summary>` +
+    `<label class="fl">Gemma server<input type="text" data-k="gemma" spellcheck="false" value="${esc(c.gemma_url || '')}"></label>` +
+    `<label class="fl">Pick budget, control steps<input type="number" data-k="budget" min="30" max="2000" step="10" value="${esc(((S && S.watchdog && S.watchdog.config) || {}).pick_budget_steps ?? '')}"></label></details>`;
+  pan.innerHTML = h;
+  if (keep){ const el = pan.querySelector(`[data-k="${cssq(keep)}"]`); if (el) el.focus(); }
+}
+async function startSort(){
+  const r = await post('autosort', {by: opMode});
+  if (r.ok){ toast(MODES[opMode].t + ': started.'); openSheet(false); }
+}
+// Recalibrate camera (chain POST /api/recalibrate, 2026-12-06): re-bases the overhead camera on the live picture and
+// hot-reloads the arm's map + tracker; the twin camera (brickd/top_camera_3d.json) is re-read for the Overlay.
+var recalBusy = false, recalMsg = '', recalRev = 0;
+async function recalibrate(){
+  if (recalBusy) return;
+  recalBusy = true; recalMsg = 'Measuring the live view against the reference…'; renderSheet();
+  const r = await post('recalibrate', {}), b = r.body || {};
+  recalBusy = false;
+  recalMsg = r.ok ? (b.message || 'Done.') : 'Not recalibrated: ' + (b.error || (r.status ? 'HTTP ' + r.status : 'no answer'));
+  if (b.frame) recalRev = Date.now();
+  if (r.ok && b.changed){
+    toast('Camera recalibrated.');
+    ovCal = null;
+    fetch('brickd/top_camera_3d.json', {cache:'no-store'}).then((x) => x.json()).then((c) => { ovCal = c; ovCam(); }).catch(() => {});
+  }
+  renderSheet();
+}
+function setMode(k){
+  opMode = k; try { localStorage.setItem('brickd.mode', k); } catch (err) { /* private mode */ }
+  renderSheet(); renderTop(); renderNow();
+}
+$('bSettings').onclick = () => openSheet(true);
+$('sheet').addEventListener('click', async (e) => {
+  if (e.target === $('sheet')){ openSheet(false); return; }
+  const b = e.target.closest('button[data-k]'); if (!b || b.disabled) return;
+  const k = b.dataset.k;
+  if (k === 'close') openSheet(false);
+  else if (k.startsWith('mode:')) setMode(k.slice(5));
+  else if (k === 'start') startSort();
+  else if (k === 'recal') recalibrate();
+  else if (k === 'separate'){ const r = await post('separate', {}); if (r.ok){ toast('Separating touching bricks.'); openSheet(false); } }
+  else if (k.startsWith('gate:')) post('config', {gate:{mode:k.slice(5)}});
+});
+$('sheet').addEventListener('change', async (e) => {
+  const t = e.target, k = t.dataset && t.dataset.k; if (!k) return;
+  if (k.startsWith('stage:')){
+    const id = k.slice(6), st = stageOf(id), r = await post('config', {stage:id, backend:t.value});
+    if (r.ok) toast(r.status === 202 ? 'Loading ' + (t.selectedOptions[0] || {}).textContent + '…' : 'Switched.');
+    else if (st) t.value = st.backend;
+  }
+  if (k === 'samples') post('config', {gate:{samples:Number(t.value)}});
+  if (k === 'residual') post('config', {residual:{gain:Number(t.value)}});
+  if (k === 'review') post('config', {review_speech:t.checked});
+  if (k === 'gemma') post('config', {gemma_url:t.value.trim()});
+  if (k === 'budget') post('config', {watchdog:{pick_budget_steps:Number(t.value)}});
+});
+
+// ---------- command: voice and text ----------
+async function send(text, source){
+  text = String(text || '').trim();
+  if (!text) return;
+  $('text').value = '';
+  if (!(S && S.phase !== 'idle' && S.phase !== 'asking')){ const ask = looksAsk(text); hold = {text, ask, until: performance.now() + (ask ? 20000 : 3000)}; renderNow(); renderTop(); }
+  const r = await post('say', {text, source});
+  if (!r.ok){ hold = null; renderNow(); renderTop(); }
+  if (r.status === 409) toast('Busy with the current instruction. Say stop, or press Stop, first.');
+}
+$('say').addEventListener('submit', (e) => { e.preventDefault(); if (!$('text').value.trim() && opMode !== 'speech' && canSort()) startSort(); else send($('text').value, 'typed'); });
+function renderMic(){
+  const be = speechBackend(), m = $('mic'), s = micState === 'idle' && be === 'typed' ? 'off' : micState;
+  if (m.dataset.s !== s) m.dataset.s = s;
+  const L = {rec:'Send (or let go of space)', busy:'Transcribing', off:'Voice is off: pick a speech method in Details, Methods'};
+  const l = L[s] || 'Talk (hold space)';
+  if (m.title !== l){ m.title = l; m.setAttribute('aria-label', l); }
+}
+function setMic(s){ micState = s; if (s !== 'rec') setLevel(0); try { renderNow(); renderTop(); } catch (e) { /* before the first state */ } }
+function setLevel(x){ $('mic').style.setProperty('--lv', clamp01(x).toFixed(2)); }
+function wav16k(chunks, rate){         // 16 kHz mono PCM, as the chain server's /api/audio expects
+  const n = chunks.reduce((a, c) => a + c.length, 0), all = new Float32Array(n);
+  let o = 0; for (const c of chunks){ all.set(c, o); o += c.length; }
+  const ratio = rate / 16000, m = Math.floor(n / ratio), out = new DataView(new ArrayBuffer(44 + m * 2));
+  const w = (p, s) => { for (let i = 0; i < s.length; i++) out.setUint8(p + i, s.charCodeAt(i)); };
+  w(0, 'RIFF'); out.setUint32(4, 36 + m * 2, true); w(8, 'WAVEfmt '); out.setUint32(16, 16, true); out.setUint16(20, 1, true);
+  out.setUint16(22, 1, true); out.setUint32(24, 16000, true); out.setUint32(28, 32000, true); out.setUint16(32, 2, true);
+  out.setUint16(34, 16, true); w(36, 'data'); out.setUint32(40, m * 2, true);
+  for (let i = 0; i < m; i++){
+    const a = Math.floor(i * ratio), b = Math.max(a + 1, Math.floor((i + 1) * ratio));
+    let s = 0; for (let k = a; k < b && k < n; k++) s += all[k];
+    out.setInt16(44 + i * 2, Math.max(-1, Math.min(1, s / (b - a))) * 32767, true);
+  }
+  return out.buffer;
+}
+async function micToggle(){
+  if (mode === 'demo'){ Demo.voice(); return; }
+  if (rec){ rec.stop(false); return; }
+  if (micState !== 'idle') return;
+  const be = speechBackend();
+  if (be === 'typed'){ toast('Voice is off. Pick a speech method in Details, Methods, or type.'); return; }
+  if (be === 'browser'){
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR){ toast('This browser has no speech API. Pick Parakeet in Details, Methods.'); return; }
+    const r = new SR(); let cancelled = false;
+    r.lang = 'en-US'; r.interimResults = true;
+    r.onresult = (e) => { const res = e.results[e.results.length - 1]; $('text').value = res[0].transcript; if (res.isFinal && !cancelled) send(res[0].transcript, 'browser speech'); };
+    r.onend = () => { rec = null; setMic('idle'); };
+    r.onerror = (e) => toast('Speech: ' + e.error);
+    rec = {stop:(cancel) => { cancelled = !!cancel; r.stop(); }};
+    setMic('rec'); r.start();
+    return;
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){ toast('No microphone here: browsers allow it only on localhost or HTTPS. Type instead, or open the console on the laptop.'); return; }
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({audio:{channelCount:1, echoCancellation:true, noiseSuppression:true}}); }
+  catch (err) { toast('Microphone refused: ' + err.message); return; }
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const src = ctx.createMediaStreamSource(stream), node = ctx.createScriptProcessor(4096, 1, 1), chunks = [];
+  node.onaudioprocess = (e) => {
+    const d = new Float32Array(e.inputBuffer.getChannelData(0)); chunks.push(d);
+    let s = 0; for (let i = 0; i < d.length; i += 4) s += d[i] * d[i];
+    setLevel(Math.sqrt(s / (d.length / 4)) * 9);
+  };
+  src.connect(node); node.connect(ctx.destination);
+  setMic('rec');
+  rec = {stop: async (cancel) => {
+    rec = null; node.disconnect(); src.disconnect(); stream.getTracks().forEach((t) => t.stop());
+    if (cancel){ ctx.close(); setMic('idle'); return; }
+    setMic('busy');
+    const wav = wav16k(chunks, ctx.sampleRate); ctx.close();
+    const r = await post('audio', wav, true);
+    setMic('idle');
+    const t = r.ok && r.body && r.body.text;
+    if (t){ $('text').value = t; if (!r.body.review) send(t, 'parakeet'); else $('text').focus(); }
+    else if (r.ok) toast('Nothing heard. Try again, closer to the microphone.');
+  }};
+}
+$('mic').onclick = () => micToggle();
+async function stopRun(){
+  if (rec) rec.stop(true);
+  const r = await post('stop', {});
+  if (r.ok) toast('Stop sent.');
+}
+$('bStop').onclick = stopRun;
+$('bEstop').onclick = async () => { const r = await post('estop', {}); if (r.ok) toast('E-stop sent: torque off.'); };
+// keys: esc closes Details, else stops; space is push-to-talk outside text fields. The scene forwards its keys here.
+const typing = (t) => !!t && (/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.isContentEditable);
+function onKey(kind, key, code, repeat, target){
+  if (key === 'Escape'){ if (kind === 'keydown'){ if (sheetOpen) openSheet(false); else if (drawerOpen) openDrawer(false); else stopRun(); } return true; }
+  if ((key === 'l' || key === 'L') && !typing(target)){ if (kind === 'keydown' && !repeat && S && S.layout) setPlanOn(!PL.on); return true; }
+  if (code === 'Space' && !typing(target)){
+    if (kind === 'keydown' && !repeat && !rec && micState === 'idle'){ ptt = true; micToggle(); }
+    if (kind === 'keyup' && ptt){ ptt = false; if (rec) rec.stop(false); }
+    return true;
+  }
+  return false;
+}
+addEventListener('keydown', (e) => { if (onKey('keydown', e.key, e.code, e.repeat, e.target) && e.code === 'Space') e.preventDefault(); });
+addEventListener('keyup', (e) => { if (onKey('keyup', e.key, e.code, false, e.target) && e.code === 'Space') e.preventDefault(); });
+addEventListener('message', (e) => { const d = e.data; if (e.source === sceneEl.contentWindow && d && d.type === 'brickd-key') onKey(d.kind, d.key, d.code, d.repeat, null); });
+
+// ---------- kinematics of the URDF, for the demo run only (the live chain sends joint angles) ----------
+const Kin = (() => {
+  let chain = null;
+  const lim = {};
+  const nums = (s) => String(s || '0 0 0').trim().split(/\s+/).map(Number);
+  const mul = (a, b) => { const o = new Array(16); for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++){ let s = 0; for (let k = 0; k < 4; k++) s += a[r * 4 + k] * b[k * 4 + c]; o[r * 4 + c] = s; } return o; };
+  const tr = (x, y, z) => [1,0,0,x, 0,1,0,y, 0,0,1,z, 0,0,0,1];
+  const rx = (a) => { const c = Math.cos(a), s = Math.sin(a); return [1,0,0,0, 0,c,-s,0, 0,s,c,0, 0,0,0,1]; };
+  const ry = (a) => { const c = Math.cos(a), s = Math.sin(a); return [c,0,s,0, 0,1,0,0, -s,0,c,0, 0,0,0,1]; };
+  const rz = (a) => { const c = Math.cos(a), s = Math.sin(a); return [c,-s,0,0, s,c,0,0, 0,0,1,0, 0,0,0,1]; };
+  const rot = (ax, a) => { const L = Math.hypot(...ax) || 1, x = ax[0] / L, y = ax[1] / L, z = ax[2] / L, c = Math.cos(a), s = Math.sin(a), t = 1 - c;
+    return [t*x*x + c, t*x*y - s*z, t*x*z + s*y, 0, t*x*y + s*z, t*y*y + c, t*y*z - s*x, 0, t*x*z - s*y, t*y*z + s*x, t*z*z + c, 0, 0, 0, 0, 1]; };
+  async function load(url){
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(url + ' ' + r.status);
+    const xml = new DOMParser().parseFromString(await r.text(), 'application/xml');
+    const joints = [...xml.querySelectorAll('robot > joint')].map((j) => {
+      const o = j.querySelector('origin'), l = j.querySelector('limit');
+      return {name:j.getAttribute('name'), type:j.getAttribute('type'), parent:j.querySelector('parent').getAttribute('link'), child:j.querySelector('child').getAttribute('link'),
+        xyz:nums(o && o.getAttribute('xyz')), rpy:nums(o && o.getAttribute('rpy')), axis:nums((j.querySelector('axis') && j.querySelector('axis').getAttribute('xyz')) || '0 0 1'),
+        lo:l ? +l.getAttribute('lower') : -Math.PI, hi:l ? +l.getAttribute('upper') : Math.PI};
+    });
+    const byChild = Object.fromEntries(joints.map((j) => [j.child, j])), path = [];
+    let link = 'gripper_frame_link';
+    while (byChild[link]){ path.unshift(byChild[link]); link = byChild[link].parent; }
+    if (!path.length) throw new Error('no gripper_frame_link in the URDF');
+    for (const j of path) j.fixed = mul(tr(...j.xyz), mul(rz(j.rpy[2]), mul(ry(j.rpy[1]), rx(j.rpy[0]))));
+    for (const j of joints) if (j.type === 'revolute') lim[j.name] = [j.lo, j.hi];
+    chain = path;
+  }
+  function fk(q){ let T = tr(0, 0, 0); for (const j of chain){ T = mul(T, j.fixed); if (j.type === 'revolute') T = mul(T, rot(j.axis, q[j.name] || 0)); } return T; }
+  const W = 0.04, IKJ = ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex'];
+  // position of gripper_frame_link, and its z axis pointing straight down (as the brickd intro does)
+  const err = (q, p, w) => { const T = fk(q); return [p[0] - T[3], p[1] - T[7], p[2] - T[11], w * (0 - T[2]), w * (0 - T[6]), w * (-1 - T[10])]; };
+  function solve(A, b){
+    const n = b.length, a = A.map((r, i) => [...r, b[i]]);
+    for (let i = 0; i < n; i++){ let m = i; for (let k = i + 1; k < n; k++) if (Math.abs(a[k][i]) > Math.abs(a[m][i])) m = k;
+      [a[i], a[m]] = [a[m], a[i]]; for (let k = i + 1; k < n; k++){ const f = a[k][i] / a[i][i]; for (let c = i; c <= n; c++) a[k][c] -= f * a[i][c]; } }
+    const x = new Array(n).fill(0);
+    for (let i = n - 1; i >= 0; i--){ let s = a[i][n]; for (let c = i + 1; c < n; c++) s -= a[i][c] * x[c]; x[i] = s / a[i][i]; }
+    return x;
+  }
+  function ik(p, seed, w = W){        // w: weight of 'pointing down'; small above the table, where the wrist runs out of range
+    const q = {...seed};
+    let best = Infinity, bp = 0;
+    for (let a = -2; a <= 2; a += 0.05){ q.shoulder_pan = a; const e = err(q, p, 0), d = e[0] * e[0] + e[1] * e[1]; if (d < best){ best = d; bp = a; } }
+    q.shoulder_pan = bp;
+    for (let it = 0; it < 300; it++){
+      const e = err(q, p, w);
+      if (Math.hypot(...e) < 2e-5) break;
+      const J = IKJ.map((n) => { const q2 = {...q}; q2[n] += 1e-4; const e2 = err(q2, p, w); return e.map((v, i) => (v - e2[i]) / 1e-4); });
+      const A = IKJ.map((_, i) => IKJ.map((__, k) => J[i].reduce((s, v, r) => s + v * J[k][r], 0) + (i === k ? 1e-4 : 0)));
+      const dq = solve(A, IKJ.map((_, i) => J[i].reduce((s, v, r) => s + v * e[r], 0)));
+      IKJ.forEach((n, i) => { const L = lim[n] || [-3, 3]; q[n] = Math.min(L[1], Math.max(L[0], q[n] + Math.max(-0.2, Math.min(0.2, dq[i])))); });
+    }
+    return q;
+  }
+  return {load, ready:() => !!chain, tcp:(q) => { const T = fk(q); return [T[3], T[7], T[11]]; }, frame:(q) => fk(q), ik};
+})();
+
+// ---------- demo run: plays the chain's state, so the console can be seen and tried without the rig ----------
+const Demo = (() => {
+  const STOP = new Error('stopped');
+  const REST = {shoulder_pan:0.05, shoulder_lift:-1.80, elbow_flex:1.54, wrist_flex:1.28, wrist_roll:-0.11, gripper:-0.10};   // today's rest pose (true angles)
+  const OPEN = 0.9, SHUT = -0.17, GRIP = 0.06, ZB = 0.01195, ZP = 0.015;    // gripper rad; brick centre on the table, on a plate
+  const B0 = [['B1','green','brick_2x4',0.255,0.060,0.35], ['B2','orange','brick_1x2',0.205,0.010,-0.45], ['B3','cyan','brick_2x2',0.310,-0.020,0.15],
+              ['B4','red','brick_2x2',0.165,0.105,0.80], ['B5','green','brick_2x2',0.290,0.130,-0.25]];
+  const GOALS = [{id:'G1', color:'pink', x:0.248, y:-0.122}, {id:'G2', color:'green', x:0.427, y:0.103}, {id:'G3', color:'blue', x:0.214, y:0.236}];
+  const SORT = {green:'G2', cyan:'G3', blue:'G3', red:'G1', orange:'G1', pink:'G1', yellow:'G1'};
+  const COLW = {green:'green', orange:'orange', cyan:'cyan', teal:'cyan', turquoise:'cyan', red:'red', blue:'blue', pink:'pink', yellow:'yellow'};
+  const VOICE = ['Put the orange brick on the blue plate', 'Put the green bricks on the green plate', 'Put B4 on the pink plate'];
+  const POL = [['ckpt:smolvla/twin_pick', 'VLA smolvla/twin_pick (sample)'], ['ckpt:pi05/twin_pick', 'VLA pi05/twin_pick (sample)'],
+               ['ik-teacher', 'IK teacher (real arm, scripted)'], ['hold', 'hold (no motion)']];
+  let st = null, bricks = [], q = {...REST}, motion = null, held = null, zGrasp = 0, stopFlag = false, busy = false, rev = 0, eid = 0;
+  let frame = 0, step = 0, timer = 0, voiceN = 0, auto = true, nextAuto = 0, pending = null, chunkAt = 0, chunkN = 0, policyOn = false;
+  const clock = () => new Date().toTimeString().slice(0, 8);
+  const ss = (x) => { x = Math.min(1, Math.max(0, x)); return x * x * x * (x * (x * 6 - 15) + 10); };
+  const be = (id, label, ready = true, needs = '') => ({id, label, ready, needs});
+  const stage = (id, label, backend, backends) => ({id, label, backend, status:'idle', detail:'', latency_ms:null, runs:0, backends});
+  function init(){
+    bricks = B0.map(([id, color, kind, x, y, yaw]) => ({id, color, kind, pos:[x, y, ZB], yaw, on:null}));
+    q = {...REST}; held = null; frame = 0; rev = 0; eid = 0;
+    st = {rev:0, phase:'idle', mode:'demo', session:'demo',
+      stages:[stage('speech', 'Speech', 'parakeet', [be('typed', 'typed text'), be('parakeet', 'Parakeet TDT 0.6B v3 (CPU, this machine)')]),
+        stage('plan', 'Plan', 'gemma', [be('rules', 'keyword rules (no model)'), be('gemma', 'Gemma 4 E4B (tool calls)'), be('auto', 'rules first, Gemma when unsure')]),
+        stage('world', 'World', 'top-camera', [be('top-camera', 'top camera + brick tracker')]),
+        stage('render', 'Render', 'twin-render', [be('twin-render', 'twin render + crosshair'), be('reprojection', 'top-down reprojection + marker')]),
+        stage('policy', 'Policy', POL[0][0], POL.map(([id, l]) => be(id, l))),
+        stage('watchdog', 'Watchdog', 'on', [be('on', 'pickup watchdog'), be('off', 'off')]),
+        stage('arm', 'Arm', 'arm', [be('arm', 'SO-101 follower (demo: drawn only)')])],
+      chat:[], chain:{instruction:'', planner:'', steps:[], status:''},
+      watchdog:{task:null, ladder:['policy', 'policy', 'scripted_ik'], picked:false, paused:false, attempts:[], last:{kind:'continue', reason:'', strategy:null}, config:{pick_budget_steps:250}},
+      live:{}, world:{}, scene:{}, frames:{}, arm:null, config:{realtime:true, review_speech:false, gemma_url:'http://127.0.0.1:18790/v1', faults:[]}, events:[]};
+    event('world', 'reset', 'scene: 5 bricks, 3 plates (demo)');
+    chat('system', 'Demo run: a sample of what the chain sends, played in this page. No robot moves.');
+  }
+  const S_ = (id) => st.stages.find((s) => s.id === id);
+  function stg(id, kw){ const s = S_(id); if (kw.status === 'active' && s.status !== 'active') s.runs++; Object.assign(s, kw); }
+  function event(stageId, kind, text, data){ st.events.push({id:++eid, t:Date.now() / 1000, clock:clock(), stage:stageId, kind, text, data:data ?? null}); if (st.events.length > 160) st.events.shift(); }
+  function chat(role, text, meta){ st.chat.push({clock:clock(), role, text, meta:meta ?? null}); if (st.chat.length > 80) st.chat.shift(); event('chat', role, text, meta); }
+  const backend = (id) => S_(id).backend;
+  const polLabel = () => (S_('policy').backends.find((b) => b.id === backend('policy')) || {}).label || 'policy';
+  function world(){
+    frame++;
+    const tcp = Kin.ready() ? Kin.tcp(q) : null;
+    return {type:'world', v:1, source:'demo', t:+(frame / 30).toFixed(3), frame, unit:'rad', joints:{...q},
+      bricks:bricks.map((b, i) => ({id:i + 1, name:'brick_' + (i + 1), chain_id:b.id, kind:b.kind, color_name:b.color, pos:b.pos.map((v) => +v.toFixed(4)),
+        quat:[Math.cos(b.yaw / 2), 0, 0, Math.sin(b.yaw / 2)], held:held === b, confidence:1})),
+      bins:GOALS.map((g, i) => ({id:i + 1, name:'plate_' + g.color, chain_id:g.id, kind:'plate_round', color_name:g.color, pos:[g.x, g.y, 0], radius:0.095, height:0.028, role:''})),
+      unknowns:[], table_z:0, ext:{gripper_open:+clamp01((q.gripper + 0.17) / 1.07).toFixed(3), age_s:0, tcp:tcp && tcp.map((v) => +v.toFixed(4))}};
+  }
+  function scene(){
+    return {bricks:bricks.map((b) => ({id:b.id, color:b.color, kind:b.kind, quadrant:'', in_goal:b.on, pickable:true})),
+      goals:GOALS.map((g) => ({id:g.id, color:g.color, kind:'plate', role:'', quadrant:''})), quadrants:[]};
+  }
+  function publish(){ st.rev = ++rev; st.world = world(); st.scene = scene(); st.frames = {top:rev, p_top:rev}; if (mode === 'demo') apply(st); }
+  function tick(){
+    const now = performance.now();
+    if (motion){
+      if (stopFlag){ const m = motion; motion = null; m.rej(STOP); }
+      else { const k = Math.min(1, (now - motion.t0) / motion.dur), e = ss(k);
+        for (const n of JN) q[n] = motion.from[n] + (motion.to[n] - motion.from[n]) * e;
+        if (k >= 1){ const m = motion; motion = null; m.res(); } }
+    }
+    if (held && Kin.ready()){ const p = Kin.tcp(q); held.pos = [p[0], p[1], Math.max(ZB, p[2] + 0.002)]; }
+    if (st.watchdog.task && st.phase === 'running'){
+      step++;
+      const g = st.watchdog.task.goal_xyz, tcp = Kin.ready() ? Kin.tcp(q) : null;
+      st.live = {step, gripper:+clamp01((q.gripper + 0.17) / 1.07).toFixed(3), held:!!held, lift_mm:held ? Math.max(0, Math.round((held.pos[2] - zGrasp) * 1000)) : 0,
+        goal_dist_mm:g && tcp ? Math.round(1000 * Math.hypot(tcp[0] - g[0], tcp[1] - g[1])) : null};
+      if (policyOn && now > chunkAt){ chunkAt = now + 820 + Math.random() * 120; chunkN++;
+        stg('policy', {latency_ms:Math.round(330 + Math.random() * 40), detail:`${polLabel()} · chunk ${chunkN}`}); }
+    }
+    if (auto && !busy && nextAuto && now > nextAuto){ nextAuto = 0; voice(true); }
+    publish();
+  }
+  const wait = async (ms) => { const end = performance.now() + ms; while (performance.now() < end){ if (stopFlag) throw STOP; await sleep(Math.min(100, end - performance.now())); } if (stopFlag) throw STOP; };
+  const move = (to, sec) => new Promise((res, rej) => { if (stopFlag){ rej(STOP); return; } motion = {from:{...q}, to:{...q, ...to}, t0:performance.now(), dur:sec * 1000, res, rej}; });
+  function poses(b, g){
+    const pick0 = {...REST, shoulder_lift:-0.3, elbow_flex:0.3, wrist_flex:1.2, wrist_roll:0};
+    if (!Kin.ready()){ const p = {...pick0, gripper:OPEN}; return {hover:p, pick:p, lift:p, over:{...p, shoulder_pan:-p.shoulder_pan}}; }
+    const [x, y] = b.pos, z = 0.0096;
+    const pick = {...Kin.ik([x, y, z], pick0), wrist_roll:0, gripper:OPEN};
+    const hover = {...Kin.ik([x, y, z + 0.07], pick, 0.006), wrist_roll:0, gripper:OPEN};
+    const lift = {...Kin.ik([x, y, z + 0.09], pick, 0.006), wrist_roll:0, gripper:GRIP};
+    let over = lift;
+    if (g){ const r = Math.hypot(g.x, g.y), k = Math.max(0, r - 0.05) / r; over = {...Kin.ik([g.x * k, g.y * k, 0.10], lift, 0.006), wrist_roll:0.3, gripper:GRIP}; }
+    return {hover, pick, lift, over};
+  }
+  function parse(text){
+    const t = ' ' + text.toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ') + ' ';
+    const free = bricks.filter((b) => !b.on), goal = (id) => GOALS.find((x) => x.id === id) || null;
+    if (/ (sort|all bricks|every brick|by colou?r) /.test(t)){
+      const pairs = free.map((b) => [b, goal(SORT[b.color])]).filter((p) => p[1]);
+      return {pairs, why:'Sort by colour: green to the green plate, cyan to the blue plate, warm colours to the pink plate.'};
+    }
+    const cut = t.search(/ (on|onto|into|in|to) /), head = cut >= 0 ? t.slice(0, cut + 1) : t, tail = cut >= 0 ? t.slice(cut) : '';
+    let list = [], g = null;
+    const bid = t.match(/ b ?(\d) /), gid = t.match(/ g ?(\d) /);
+    if (bid){ const b = bricks.find((x) => x.id === 'B' + bid[1]); if (b) list = [b]; }
+    if (gid) g = goal('G' + gid[1]);
+    if (!list.length){
+      const w = Object.keys(COLW).find((c) => head.includes(' ' + c + ' ')), size = (head.match(/ (\d) ?x ?(\d) /) || []).slice(1).join('x');
+      if (w){ const c = free.filter((b) => b.color === COLW[w] && (!size || b.kind.endsWith(size))); list = / bricks /.test(head) ? c : c.slice(0, 1); }
+    }
+    if (!g){ const w = Object.keys(COLW).find((c) => tail.includes(' ' + c + ' ')); if (w) g = GOALS.find((x) => x.color === COLW[w]) || null; }
+    if (pending){ if (!list.length && pending.list) list = pending.list; if (!g && pending.g) g = pending.g; }
+    if (list.length && g) return {pairs:list.map((b) => [b, g]), why:`Moving ${list.map((b) => b.id).join(' and ')} to ${g.id}, the ${g.color} plate.`};
+    const names = free.map((b) => `${b.id} ${b.color}`).join(', ');
+    const ask = list.length ? `Where should ${list.map((b) => b.id).join(' and ')} go: G1 pink, G2 green or G3 blue?`
+      : g ? `Which brick should go on ${g.id}? Free bricks: ${names}.` : `Which brick, and where to? I see ${names}, and the pink, green and blue plates G1 to G3.`;
+    return {pairs:[], ask, keep:{list:list.length ? list : null, g}};
+  }
+  async function run(text, source){
+    busy = true; stopFlag = false; auto = auto && source === 'auto voice';
+    try {
+      if (source !== 'typed'){
+        stg('speech', {status:'active', detail:'recording'}); setMic('rec');
+        for (let i = 0; i < 18; i++){ setLevel(0.25 + 0.75 * Math.abs(Math.sin(i * 1.7))); await wait(100); }
+        setLevel(0); setMic('busy'); stg('speech', {status:'active', detail:'transcribing 1.8 s'}); await wait(420);
+        hold = {text, until: performance.now() + 3000}; setMic('idle');
+      }
+      stg('speech', {status:'ok', detail:(source === 'typed' ? 'typed' : 'parakeet') + ': ' + text.slice(0, 60), latency_ms:source === 'typed' ? null : 412});
+      chat('operator', text, {source:source === 'typed' ? 'typed' : 'parakeet'});
+      if (/^\s*stop\b/i.test(text)){ event('chain', 'stop', 'stop word: bypasses the planner'); return; }
+      const rules = backend('plan') === 'rules';
+      st.phase = 'planning'; st.chain = {instruction:text, planner:rules ? 'rules' : 'gemma', steps:[], status:'planning'};
+      stg('plan', {status:'active', detail:rules ? 'keyword rules' : 'Gemma is thinking…'});
+      const p = parse(text);
+      await wait(rules ? 60 : 2270);
+      if (!p.pairs.length){
+        if (!rules) event('plan', 'tool_call', 'ask_operator (2084 ms, 29 tok at 28.9/s, 1289 cached)', {arguments:{question:p.ask}});
+        stg('plan', {status:'ok', latency_ms:rules ? 3 : 2084, detail:'clarify'});
+        st.chain.status = 'clarify'; pending = p.keep; chat('robot', p.ask, {ask:true}); st.phase = 'asking';
+        return;
+      }
+      pending = null;
+      const cmds = p.pairs.flatMap(([b, g]) => [`Pick up brick ${b.id}`, `Drop off at goal object ${g.id}`]);
+      if (!rules){
+        event('plan', 'tool_call', `choose_targets (2266 ms, ${20 + 13 * p.pairs.length} tok at 28.5/s, 2066 cached)`, {arguments:{pairs:p.pairs.map(([b, g]) => ({pick:b.id, drop:g.id})), reasoning:p.why}});
+        chat('planner', p.why, {tool:'choose_targets'});
+        await wait(1810);
+        event('plan', 'tool_call', `submit_command_chain (1810 ms, ${30 + 17 * p.pairs.length} tok at 28.0/s, 2728 cached)`, {arguments:{commands:cmds, explanation:p.why}});
+      } else event('plan', 'plan', 'rules: ok', {status:'ok', commands:cmds});
+      stg('plan', {status:'ok', latency_ms:rules ? 3 : 4076, detail:rules ? 'ok' : 'ok: 2 model turns, 4.1 s'});
+      chat('planner', 'Plan: ' + cmds.join('; '));
+      st.chain = {instruction:text, planner:rules ? 'rules' : 'gemma', status:'running', steps:cmds.map((c, i) => ({n:i + 1, text:c, status:'pending', detail:'', attempts:0}))};
+      st.phase = 'running';
+      for (let k = 0; k < p.pairs.length; k++){
+        const ok = await pickPlace(p.pairs[k][0], p.pairs[k][1], 2 * k, source === 'auto voice' && voiceN % VOICE.length === 1 && k === 0);
+        if (!ok) return;
+      }
+      await move(REST, 1.6);
+      chat('robot', 'Done: ' + p.pairs.map(([b, g]) => `${b.id} is on ${g.id}`).join(', ') + '.');
+      st.chain.status = 'done';
+    } catch (e) {
+      if (e !== STOP) throw e;
+      motion = null; setMic('idle'); setLevel(0);
+      if (held){ held.pos = [held.pos[0], held.pos[1], ZB]; held = null; }
+      for (const s of st.chain.steps) if (s.status === 'running'){ s.status = 'failed'; s.detail = 'stopped'; }
+      st.chain.status = 'stopped';
+      event('chain', 'stop', 'stop button');
+      chat('system', 'Stopped. The arm holds where it is; give a new instruction.');
+    } finally {
+      busy = false; stopFlag = false; policyOn = false;
+      if (st.phase !== 'asking') st.phase = 'idle';
+      st.watchdog.task = null; st.live = {}; step = 0;
+      for (const s of st.stages) if (s.status === 'active') s.status = 'idle';
+      if (auto) nextAuto = performance.now() + 9000;
+    }
+  }
+  async function pickPlace(b, g, si, miss){
+    const s1 = st.chain.steps[si], s2 = st.chain.steps[si + 1], wd = st.watchdog, on = backend('watchdog') === 'on';
+    s1.status = 'running';
+    stg('world', {status:'active', detail:'tracking'}); await wait(120);
+    stg('world', {status:'ok', latency_ms:23, detail:`${bricks.length} bricks, 3 plates`});
+    stg('render', {status:'active', detail:'crosshair on ' + b.id}); await wait(80);
+    stg('render', {status:'ok', latency_ms:27, detail:'crosshair on ' + b.id});
+    const task = {kind:'vla', skill:'pick', prompt:'pick up the brick at the green crosshair', brick:b.id, brick_source:'brick_' + b.id.slice(1), brick_xyz:[...b.pos], goal:null, goal_xyz:null};
+    wd.task = task; wd.attempts = []; wd.picked = false; wd.last = {kind:'continue', reason:'', strategy:null}; step = 0;
+    const ladder = on ? wd.ladder : wd.ladder.slice(0, 1);
+    for (let a = 0; a < ladder.length; a++){
+      const strat = ladder[a], att = {n:a + 1, strategy:strat, outcome:'running', reason:'', steps:0, picked_at:null};
+      wd.attempts.push(att); s1.attempts = a + 1; s1.detail = `attempt ${a + 1} · ${STRAT[strat] || strat}`;
+      event('policy', 'attempt', `attempt ${a + 1} (${strat}) on ${b.id}`, {task});
+      policyOn = strat !== 'scripted_ik'; chunkAt = 0; chunkN = 0;
+      stg('policy', {status:'active', detail:policyOn ? polLabel() : 'IK teacher'}); stg('watchdog', {status:on ? 'active' : 'idle', detail:on ? 'attempt ' + (a + 1) : 'off'});
+      stg('arm', {status:'active', detail:'following chunks, 30 Hz'});
+      if (backend('policy') === 'hold' && policyOn){ await wait(2500); att.outcome = 'failed'; att.reason = 'no motion (hold)'; }
+      else {
+        const P = poses(b, g);
+        await move(P.hover, 1.5); await move(P.pick, 1.0);
+        if (miss && a === 0){
+          await move({gripper:SHUT}, 0.5);
+          att.outcome = 'failed'; att.reason = 'jaws closed on nothing'; att.steps = step;
+          event('watchdog', 'abort', 'attempt 1 stopped: jaws closed on nothing', {steps:step});
+          b.pos = [b.pos[0] + 0.009, b.pos[1] - 0.008, ZB]; task.brick_xyz = [...b.pos];
+          event('watchdog', 'refreeze', `${b.id} moved 12 mm; crosshair re-frozen at its new position`);
+          await move({...P.hover, gripper:OPEN}, 0.8);
+        } else {
+          await move({gripper:GRIP}, 0.45);
+          held = b; zGrasp = Kin.ready() ? Kin.tcp(q)[2] + 0.002 : ZB;
+          await move(P.lift, 0.9);
+          att.outcome = 'ok'; att.picked_at = step; att.steps = step; wd.picked = true;
+          event('watchdog', 'picked', `pickup seen at step ${step} (lift ${st.live.lift_mm || 0} mm)`);
+          event('policy', 'picked', `${b.id} picked on attempt ${a + 1}`);
+        }
+      }
+      if (att.outcome === 'ok') break;
+      if (a + 1 < ladder.length){ wd.last = {kind:'next', reason:att.reason, strategy:ladder[a + 1]}; event('watchdog', 'next', `${att.reason} -> retry ${a + 2} with ${ladder[a + 1]}`, wd.last); }
+    }
+    policyOn = false;
+    if (!wd.picked){
+      s1.status = 'failed'; s1.detail = 'not picked';
+      stg('policy', {status:'error', detail:'no pickup'});
+      chat('robot', `${b.id} could not be picked up. Should I try again, or take another brick?`, {ask:true});
+      st.chain.status = 'clarify'; st.phase = 'asking'; await move(REST, 1.4);
+      return false;
+    }
+    s1.status = 'ok'; s1.detail = `picked on attempt ${wd.attempts.length}`; s2.status = 'running'; s2.detail = 'scripted transport';
+    stg('policy', {status:'ok'}); stg('watchdog', {status:on ? 'ok' : 'idle'});
+    wd.task = {...task, skill:'place', goal:g.id, goal_xyz:[g.x, g.y, 0]};
+    const P = poses(b, g);
+    await move(P.over, 1.6); await move({gripper:OPEN}, 0.4);
+    const r = Math.hypot(held.pos[0] - g.x, held.pos[1] - g.y);
+    held.pos = r < 0.08 ? [held.pos[0], held.pos[1], ZP] : [g.x, g.y, ZP]; held.on = g.id; held = null;
+    event('arm', 'release', `${b.id} released over ${g.id}`);
+    s2.status = 'ok'; s2.detail = 'on ' + g.id; stg('arm', {status:'ok', detail:'idle'});
+    return true;
+  }
+  function voice(fromAuto){
+    if (busy){ toast('Busy: the arm is working. Press Stop first.'); return; }
+    if (!fromAuto) auto = false;
+    if (bricks.every((b) => b.on) || (fromAuto && voiceN % VOICE.length === 0 && voiceN > 0)) resetScene();
+    const text = VOICE[voiceN++ % VOICE.length];
+    run(text, fromAuto ? 'auto voice' : 'voice');
+  }
+  function resetScene(){ bricks = B0.map(([id, color, kind, x, y, yaw]) => ({id, color, kind, pos:[x, y, ZB], yaw, on:null})); event('world', 'reset', 'scene: 5 bricks, 3 plates (demo)'); }
+  function post(path, body){
+    const ok = {ok:true, status:202, body:{}};
+    if (path === 'say'){ if (busy) return {ok:false, status:409, body:{error:'busy'}}; auto = false; run(String(body.text || ''), 'typed'); return ok; }
+    if (path === 'stop' || path === 'estop'){ if (busy) stopFlag = true; else event('chain', 'stop', path === 'estop' ? 'E-STOP (demo: no arm)' : 'stop button'); auto = false; return ok; }
+    if (path === 'config'){
+      if (body.stage){ const s = S_(body.stage); if (busy) return {ok:false, status:409, body:{error:'busy; press Stop first'}}; s.backend = body.backend; s.detail = (s.backends.find((b) => b.id === body.backend) || {}).label || ''; event(body.stage, 'backend', 'backend -> ' + body.backend); return {ok:true, status:200, body:{}}; }
+      Object.assign(st.config, body); return {ok:true, status:200, body:{}};
+    }
+    if (path === 'reset'){ if (busy) return {ok:false, status:409, body:{error:'busy'}}; resetScene(); return ok; }
+    toast('The demo has no arm: torque and teleop work on the rig.');
+    return {ok:false, status:400, body:{}};
+  }
+  // drawings for the camera and policy panes: top view, robot base at the bottom, x forward = up
+  function draw(cv, name){
+    const W = cv.clientWidth, H = cv.clientHeight;
+    if (W < 80 || H < 80) return;            // a pane still opening: nothing sensible to draw yet
+    const d = Math.min(2, devicePixelRatio || 1);
+    if (cv.width !== Math.round(W * d) || cv.height !== Math.round(H * d)){ cv.width = Math.round(W * d); cv.height = Math.round(H * d); }
+    const c = cv.getContext('2d'), pol = name.startsWith('p_');
+    c.setTransform(d, 0, 0, d, 0, 0);
+    c.fillStyle = pol ? '#1d1b18' : '#0c0c0c'; c.fillRect(0, 0, W, H);
+    const s = Math.min((W - 40) / 0.66, (H - 40) / 0.56), cx = W / 2 - s * 0.03, cy = H / 2 + s * 0.27;
+    const P = (x, y) => [cx - s * y, cy - s * x];
+    c.strokeStyle = '#2a2a2a'; c.setLineDash([4, 6]); c.beginPath(); c.arc(cx, cy, s * 0.4, Math.PI, 2 * Math.PI); c.stroke(); c.setLineDash([]);
+    for (const g of GOALS){ const [u, v] = P(g.x, g.y); c.beginPath(); c.arc(u, v, s * 0.095, 0, 2 * Math.PI); c.fillStyle = cssRgb(RGB[g.color]); c.globalAlpha = pol ? 0.55 : 0.3; c.fill(); c.globalAlpha = 1; c.strokeStyle = cssRgb(RGB[g.color]); c.lineWidth = 2; c.stroke(); }
+    c.fillStyle = '#e8e8e8'; c.fillRect(cx - s * 0.03, cy - s * 0.03, s * 0.06, s * 0.03);
+    for (const b of bricks){
+      const [u, v] = P(b.pos[0], b.pos[1]), m = b.kind.match(/(\d)x(\d)/) || [0, 2, 2], lx = (+m[1]) * 0.0159 * s, ly = (+m[2]) * 0.0159 * s;
+      c.save(); c.translate(u, v); c.rotate(-b.yaw); c.fillStyle = cssRgb(RGB[b.color] || [0.6, 0.6, 0.6]); c.fillRect(-ly / 2, -lx / 2, ly, lx);
+      if (held === b){ c.strokeStyle = '#fff'; c.lineWidth = 2; c.strokeRect(-ly / 2, -lx / 2, ly, lx); }
+      c.restore();
+    }
+    const tk = st.watchdog.task;
+    if (tk && tk.brick_xyz){ const [u, v] = P(tk.brick_xyz[0], tk.brick_xyz[1]), r = s * 0.022; c.strokeStyle = '#2bff5a'; c.lineWidth = pol ? 4 : 2.5;
+      c.beginPath(); c.moveTo(u - r, v - r); c.lineTo(u + r, v + r); c.moveTo(u + r, v - r); c.lineTo(u - r, v + r); c.stroke(); }
+    if (tk && tk.goal_xyz){ const [u, v] = P(tk.goal_xyz[0], tk.goal_xyz[1]); c.strokeStyle = '#3d7bff'; c.lineWidth = pol ? 4 : 2.5; c.beginPath(); c.arc(u, v, s * 0.04, 0, 2 * Math.PI); c.stroke(); }
+    if (Kin.ready()){ const t = Kin.tcp(q), [u, v] = P(t[0], t[1]); c.strokeStyle = '#fff'; c.lineWidth = 1.5; c.beginPath(); c.arc(u, v, 7, 0, 2 * Math.PI); c.stroke(); }
+    if (!pol){
+      c.font = '500 13px "Geist Mono", ui-monospace, monospace'; c.textAlign = 'center'; c.fillStyle = '#fff';
+      for (const b of bricks){ const [u, v] = P(b.pos[0], b.pos[1]); c.fillText(b.id, u, v - s * 0.032); }
+      for (const g of GOALS){ const [u, v] = P(g.x, g.y); c.fillText(g.id, u, v + s * 0.075); }
+    }
+  }
+  function start(){
+    init(); stopFlag = false; busy = false; auto = true; voiceN = 0; nextAuto = performance.now() + 2500;
+    clearInterval(timer); timer = setInterval(() => { try { tick(); } catch (e) { console.error('demo tick', e); } }, 33);
+    publish();
+  }
+  function halt(){ clearInterval(timer); timer = 0; stopFlag = true; motion = null; }
+  return {start, halt, post, draw, voice:() => voice(false)};
+})();
+
+// ---------- boot: live behind serve.py, demo anywhere else ----------
+function startDemo(){
+  mode = 'demo'; S = null; forget(); resetCounters(); session = null;
+  if (!Kin.ready()) Kin.load('brickd/so101/so101_new_calib.urdf').catch((e) => console.warn('brickd console: demo kinematics', e));
+  Demo.start();
+}
+function goLive(){
+  Demo.halt(); mode = 'live'; S = null; failures = 0; offline = false; forget(); resetCounters(); session = null;
+  if (!Kin.ready()) Kin.load('brickd/so101/so101_new_calib.urdf').catch((e) => console.warn('brickd console: kinematics', e));   // the carried brick
+  renderTop(); renderNow(); poll();
+}
+async function boot(){
+  if (location.hash === '#demo'){ startDemo(); return; }
+  try { const r = await fetch('brickd-bridge.json', {cache:'no-store'}); if (r.ok) bridge = await r.json(); } catch (e) { /* not behind serve.py */ }
+  if (!bridge){ startDemo(); return; }
+  goLive();
+}
+renderMic();
+renderStage();
+boot();
+}
+</script>
+</body>
+</html>
