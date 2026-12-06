@@ -55,7 +55,8 @@ POLICIES = {
     # put its command here (the brick's words are appended, so its prompt is the slot's, not the detection's).
     'Pi0.5': dict(cmd=None, how='Studio: model pi05_pathA_early_lora32, prompt "pick up the {brick} brick"; start with '
                                 'the leader 5.5 cm over the table, 1.3 cm further out than the brick, gripper closed; '
-                                'stop when it is lifted, at most 10 s'),
+                                'stop when it is lifted, at most 10 s (Studio needs we\'s Hugging Face token for '
+                                'the gated PaliGemma tokenizer; the script runner does not)'),
 }
 # spots (cm): x out from the base's turning axis, y to its left. Z = inside the zone where the sim policies grasped
 # (x 21-28, |y| <= 6.5), O = outside it
