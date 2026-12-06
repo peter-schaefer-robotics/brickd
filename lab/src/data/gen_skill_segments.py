@@ -332,7 +332,10 @@ REC_SKILLS = set(filter(None, os.environ.get("SO101_SKILLS", "").split(","))) or
 def grasp_point(p, top_z, kind):
     from src.sim.duplo import grasp_dz
     if GRASP_MODE == "low":
-        return np.r_[p[:2], max(top_z - .013, .0078)]
+        # top_z is the STUD top (body + 4.7 mm), so top - 13 mm closed at ~10.8 mm on a standard brick, about s4's own
+        # height (owner 2026-12-06 09:xx "s4-low doesn't grab low enough"). Env overrides for the deeper variant.
+        return np.r_[p[:2], max(top_z - float(os.environ.get("SO101_LOW_DZ", .013)),
+                                float(os.environ.get("SO101_LOW_FLOOR", .0078)))]
     return p + [0, 0, grasp_dz(kind)]
 
 
