@@ -16,7 +16,7 @@ Each entry gives the decision, the reason and the evidence. Numbers come from ru
    - Brick detector YOLO11n-seg (fine-tuned on auto-labelled real frames, F1 0.97) → **OpenVINO on the NPU: 2.24 ms vs 39.1 ms CPU**, identical detections (measured 2026-12-05).
    - PatchCore anomaly model → **OpenVINO on the NPU: 33 ms vs 96 ms CPU** (needed a static batch-1 reshape to compile).
    - SmolVLA grasp policy → iGPU (PyTorch XPU bf16 today; OpenVINO IR ready, see BENCHMARKS.md).
-   - Gemma 4 E4B planner → iGPU via llama.cpp Vulkan, **30 tok/s, 7–10 s per plan**; only plans while the arm is idle, so it never competes with the policy.
+   - Gemma 4 E4B planner → iGPU via llama.cpp Vulkan, **~21 tok/s, 8–10 s per plan**; only plans while the arm is idle, so it never competes with the policy. Also measured on OpenVINO Model Server (INT4): 6/6 valid plans, ~10 % faster decode, 8.2 vs 9.9 s per plan. We kept llama.cpp for the demo because it is the backend the whole chain was tested on, and Intel marks the INT4 build experimental ([experiment](experiments/2026-12-06-gemma-openvino-vs-llamacpp.md)).
    - Speech (Parakeet TDT 0.6B v3) → CPU.
 7. **One heavy model on the iGPU at a time; always-on perception on the NPU.** → Keeps the policy's latency stable and frees the iGPU.
 

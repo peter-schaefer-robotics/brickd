@@ -91,3 +91,5 @@ Same model size class (INT4 vs Q4_0), same laptop, arm idle, no other accelerato
 | Package energy per token (two runs, order swapped) | 1.63 / 1.26 J | 1.29 / 1.42 J (no clear difference) |
 
 OpenVINO is about 10 % faster at decoding and 14 % faster at prefill. Quirks seen with OpenVINO Model Server: after a tool result the model often returns an empty turn, so the planner sends its "respond with a tool call" nudge (costs ~0.4 s, more calls per plan: 4.2 vs 2.5); `<eos>` is left in the content next to tool calls; once the model asked a question in text before calling a tool. All plans still validated.
+
+**Decision:** the demo keeps llama.cpp. The OpenVINO backend works and is a little faster, but the switch would come hours before judging, with an INT4 build Intel marks experimental and turn quirks the live chain has never seen. Full write-up: [`experiments/2026-12-06-gemma-openvino-vs-llamacpp.md`](experiments/2026-12-06-gemma-openvino-vs-llamacpp.md).
