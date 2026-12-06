@@ -6,7 +6,7 @@ import pytest
 
 from src.common import PROMPT_COMBINED, PROMPT_PICK, PROMPT_PLACE
 from src.orchestrator.commands import ChainError, compile_chain, parse_chain, parse_line, validate
-from src.orchestrator.gemma import Orchestrator, text_tool_calls
+from src.orchestrator.gemma import Orchestrator, Plan, text_tool_calls
 from src.orchestrator.scene import Brick, Goal, QuadrantGrid, SceneIds, normalize_id
 
 
@@ -161,8 +161,11 @@ def test_agent_loop_fixes_errors_and_compiles():
 
 
 def test_agent_loop_ask_operator_and_plain_text_chain():
-    plan = Orchestrator(ScriptedChat([call("ask_operator", question="Which blue brick, B2 or B5?")])).plan("blue", scene())
+    # 2026-12-06: the first question of a run is sent back ("do not ask, try"); a second one reaches the operator
+    plan = Orchestrator(ScriptedChat([call("ask_operator", question="Which blue brick, B2 or B5?"),
+                                      call("ask_operator", question="Which blue brick, B2 or B5?")])).plan("blue", scene())
     assert plan.status == "clarify" and "B2" in plan.question
+    assert any(t.get("name") == "ask_operator" and "Do not ask" in str(t.get("result")) for t in plan.trace)
     text = {"role": "assistant", "content": "Pick up brick B3\nDrop off at quadrant Q11"}
     plan = Orchestrator(ScriptedChat([text])).plan("move green far left", scene())
     assert plan.status == "ok" and plan.commands[-1] == "Drop off at quadrant Q11"
@@ -374,6 +377,7 @@ def test_brick_lost_during_rerun_is_reported_and_clears_holding():
         call("rerun_inspection", version=2),
         call("submit_command_chain", commands=["Drop off at goal object G2"]),     # invalid now: nothing is held
         call("ask_operator", question="B1 fell, retry?"),
+        call("ask_operator", question="B1 fell, retry?"),          # the first question is sent back (2026-12-06)
     ])
     plan = Orchestrator(chat).run("sort the red brick", scene(), executor=ex)
     rerun = [t for t in plan.trace if t.get("name") == "rerun_inspection"][0]["result"]
@@ -432,9 +436,13 @@ def test_layout_rejects_unsafe_crowded_or_blocked_places():
     assert any("lands on G1" in e for e in err)
     _, err, _ = _arrange(ids, "arc", 8, [("B1", 1)], radius_cm=25, start_deg=10, end_deg=-10)
     assert any("too close for the gripper" in e for e in err)
-    _, err, _ = _arrange(ids, "arc", 3, [("B1", 4), ("B4", 1), ("B2", 2), ("B2", 3)], radius_cm=30, start_deg=20, end_deg=-20)
-    assert any("not 1..3" in e for e in err) and any("B4 is not pickable" in e for e in err)
+    _, err, warn = _arrange(ids, "arc", 3, [("B1", 4), ("B4", 1), ("B2", 2), ("B2", 3)], radius_cm=30, start_deg=20, end_deg=-20)
+    assert any("not 1..3" in e for e in err)
+    # 2026-12-06: B4 lies in G1 and may be arranged (picked out of it); a hidden brick is left out with a warning
+    assert not any("B4" in e for e in err)
     assert any("B2 is assigned twice" in e for e in err)
+    _, err, warn = _arrange(ids, "arc", 3, [("B5", 1), ("B2", 2)], radius_cm=30, start_deg=20, end_deg=-20)
+    assert not any("B5" in e for e in err) and any("B5 left out" in w for w in warn)
     _, err, _ = _arrange(ids, "grid", 1, [("B1", 1)], center="B5")          # B5 (hidden) stays on the table there
     assert any("occupied by B5" in e for e in err)
     _, err, _ = _arrange(ids, "pentagon", 3, [("B1", 1)])
@@ -521,9 +529,10 @@ def test_fit_layout_searches_size_and_angles_instead_of_gemma():
     layout, err, _, adjusted = fit_layout(ids, "arc", 3, assign, radius_cm=30, start_deg=30, end_deg=-30)
     assert layout is not None and not err and adjusted
     assert [p.brick for p in layout.places] == ["B1", None, "B3"]           # Gemma's assignment is kept
-    # Assignment mistakes are never "fixed" by geometry.
-    _, err, _, adjusted = fit_layout(ids, "arc", 3, [{"brick": "B4", "place": 1}], radius_cm=30)
-    assert any("not pickable" in e for e in err) and not adjusted
+    # Assignment mistakes are never "fixed" by geometry; an unpickable brick is left out (2026-12-06) -> nothing left
+    ids_h = scene()                                          # B5 is hidden: left out -> nothing to arrange
+    _, err, _, adjusted = fit_layout(ids_h, "arc", 3, [{"brick": "B5", "place": 1}], radius_cm=30)
+    assert any("assignments is empty" in e for e in err) and not adjusted
     # A request that fits is left alone.
     _, err, _, adjusted = fit_layout(ids, "arc", 3, assign, radius_cm=30, start_deg=15, end_deg=-15)
     assert not err and adjusted == {}
@@ -612,3 +621,71 @@ def test_sim_vla_skills_condition_on_brick_and_place():
         assert np.allclose(cond.bin_node["pos_3d"][:2], ids.layout.get("P1").xyz[:2], atol=1e-3)
     finally:
         env.close()
+
+
+def test_fit_layout_drops_bricks_before_giving_up():
+    """Owner 2026-12-06: "use fewer bricks, just do something": too many places for any size -> fewer, said so."""
+    from src.orchestrator.layout import fit_layout
+    ids = scene()
+    ids.bricks = [b for b in ids.bricks if b.id != "B5"]
+    assign = [{"brick": "B1", "place": 1}, {"brick": "B2", "place": 2}, {"brick": "B3", "place": 3}]
+    layout, err, warn, adjusted = fit_layout(ids, "circle", 3, assign, center="G1", radius_cm=2)
+    assert layout is not None or err      # either a fit (maybe with fewer places) or a clear error, never a crash
+    if layout is not None and adjusted.get("places"):
+        assert adjusted["places"] < 3 and any("of 3 places fit" in w for w in warn)
+
+
+def test_arrange_by_hue_takes_every_brick_in_hue_order():
+    """2026-12-06: "sort all bricks by hue in a half circle" moved 2 bricks; order 'hue' assigns them all in code."""
+    ids = scene()
+    ids.bricks = [b for b in ids.bricks if b.id != "B5"]
+    orch = Orchestrator(ScriptedChat([]))
+    orch._reset_run()
+    out = orch.tool_arrange(ids, Plan("x"), shape="arc", order="hue", center="robot")
+    assert out["ok"], out
+    placed = [p["brick"] for p in out["places"] if p["brick"] != "(empty)"]
+    cols = {b.id: b.color for b in ids.bricks}
+    order = [orch.HUE_ORDER.index(cols[b]) for b in placed]
+    assert len(placed) == len([b for b in ids.bricks if b.can_pick]) and order == sorted(order)
+
+
+def test_arrange_reports_its_geometry_to_the_console():
+    """2026-12-06 10:40 owner: "a proper visualiser for our geometric planning": every arrange call hands the chain a
+    JSON view (limits, goals, bricks, fitted places with keep-outs, the request when adjusted/failed)."""
+    import json as _json
+    ids = scene()
+    ids.bricks = [b for b in ids.bricks if b.id != "B5"]
+    views = []
+    orch = Orchestrator(ScriptedChat([]), on_layout=views.append)
+    orch._reset_run()
+    out = orch.tool_arrange(ids, Plan("x"), shape="arc", places=3, radius_cm=30, start_deg=30, end_deg=-30,
+                            assignments=[{"brick": "B1", "place": 1}, {"brick": "B3", "place": 3}])
+    assert out["ok"] and len(views) == 1
+    v = _json.loads(_json.dumps(views[0], default=str))
+    assert v["ok"] and v["adjusted"] and v["requested"] and len(v["places"]) == 3
+    p1 = v["places"][0]
+    assert p1["brick"] == "B1" and len(p1["foot"]) == 4 and len(p1["keepout"]) == 4 and p1["step"] in (1, 2)
+    assert v["guide"]["shape"] == "arc" and v["guide"]["center"] == [0.0, 0.0]
+    assert {g["id"] for g in v["goals"]} == {g.id for g in ids.goals}
+    assert next(b for b in v["bricks"] if b["id"] == "B1")["place"] == "P1"
+    # a request that cannot fit still shows what was asked and why
+    views.clear()
+    out = orch.tool_arrange(ids, Plan("x"), shape="circle", places=3, center="nope",
+                            assignments=[{"brick": "B1", "place": 1}])
+    assert not out["ok"] and views and not views[0]["ok"] and views[0]["errors"]
+
+
+def test_failed_brick_is_skipped_by_code_not_gemma():
+    """2026-12-06 owner: "can't we just deterministically skip it and not ask gemma to correct"."""
+    ids = scene()
+    ids.bricks = [b for b in ids.bricks if b.id != "B5"]
+    orch = Orchestrator(ScriptedChat([]))
+    orch._reset_run()
+    plan = Plan("x")
+    orch.batch_cmds = ["Pick up brick B1", "Drop off at goal object G1", "Pick up brick B2", "Drop off at goal object G2",
+                       "Pick up brick B3", "Drop off at goal object G1"]
+    orch.moved = ["B1 -> G1"]
+    res = orch._continue_without(ids, plan, "B2")
+    assert res["ok"] and res["commands"] == ["Pick up brick B3", "Drop off at goal object G1"]
+    orch.moved = ["B1 -> G1", "B3 -> G1"]
+    assert orch._continue_without(ids, plan, "B2") is None          # nothing left: the run ends as done
