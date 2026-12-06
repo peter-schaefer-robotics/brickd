@@ -1,0 +1,221 @@
+#!~/so101-vla-env/bin/python
+"""GRAB+, s4 and Pi0.5 on the real arm, with a human in the loop: the same bricks on the same fixed spots, every
+spot grasped by all three policies one after the other, in an order that rotates through all six permutations.
+
+    ~/so101-vla-env/bin/python ~/compare/policy_compare.py warmup     # one uncounted run per policy (check it all works)
+    ~/so101-vla-env/bin/python ~/compare/policy_compare.py            # main block: 12 slots x 3 policies = 36 runs
+    ~/so101-vla-env/bin/python ~/compare/policy_compare.py onebytwo   # 3 slots with the blue 1x2 (9 runs), if there is time
+    ~/so101-vla-env/bin/python ~/compare/policy_compare.py --from 7   # resume a block at slot 7
+    ~/so101-vla-env/bin/python ~/compare/policy_compare.py --round 2  # the main block again
+    ~/so101-vla-env/bin/python ~/compare/policy_compare.py --spots    # only draw the spots onto the reference top picture
+
+Per run you lay the named brick on its spot (studs up, edges square to the table's front edge, a 2x4 with its long
+side left-right), hands out, Enter. The policy grasps it: one run of ~/grasp --trials 1 (from the rest pose: survey,
+detect, IK start, the policy's chunks, hold-still close, the script's verdict, a held brick set down near its spot,
+park); the slot's brick is named on the command line, so a real-data policy gets a fixed prompt. A policy without a
+script runner (cmd None: Pi0.5 for now) is run by hand from Studio, as the operator sheet says. After each run you
+answer: held? (y = lifted clear, >= 2.5 cm, and held until it was set down, or 3 s by hand; n; f = held, then fell),
+and did you intervene during the run? (Enter = no; s = stopped it by a stop rule; p = moved or held the brick;
+a = helped the arm or gripper; d = detection or prompt wrong: the run is repeated once and the spoiled one does not
+count; or a few words). Re-laying the brick between runs is not an intervention.
+
+Success, the same for every policy: your "held" and no intervention. The script's own verdict is kept next to it.
+Stop a run (Ctrl+C) only by the stop rules: the arm presses on the table, the gripper leaves the brick by more than
+about 5 cm, it heads for a bowl, the station or a person, or nothing happens for 10 s.
+Fixed beforehand: a challenger replaces the policy the demo uses only if it wins the slots where the two differ by at
+least 4:0; Pi0.5 joins only with >= 7 of 8 in the zone, no intervention and a script runner; Pi0.5 is left out after
+0 of its first 4.
+
+Order: each slot runs all three policies back to back; every one of the six orders is used twice in the main block,
+so every policy is first, second and third 4 times and follows each other policy equally often (also about balanced
+inside and outside the zone and per brick size; --round 2 reverses every order). All script runs are without the
+emergency close (--no-rescue-close).
+Log: ~/so101-data/grasp_tests/policy_compare_<date>.csv; evaluate with policy_compare_report.py.
+"""
+import argparse
+import csv
+import itertools
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+H = Path.home()
+GRASP = H / 'grasp'
+COMMON = ['--go', '--trials', '1', '--no-rescue-close']
+# name -> how to run one grasp; cmd None = run by hand (the operator types the result)
+POLICIES = {
+    'GRAB+': dict(cmd=[str(GRASP), '-c', str(H / 'so101-models/grabplus_latest'), *COMMON]),
+    's4': dict(cmd=[str(GRASP), '-c', 's4', *COMMON]),
+    # Pi0.5 has no script runner yet: it is run by hand from Physical AI Studio (model pi05_pathA_early_lora32,
+    # start pose and stop as fixed in the operator sheet) and the operator types the result. Once a runner exists,
+    # put its command here (the brick's words are appended, so its prompt is the slot's, not the detection's).
+    'Pi0.5': dict(cmd=None, how='Studio: model pi05_pathA_early_lora32, prompt "pick up the {brick} brick"; start pose '
+                                'and stop as in the operator sheet; at most 10 s'),
+}
+# spots (cm): x out from the base's turning axis, y to its left. Z = inside the zone where the sim policies grasped
+# (x 21-28, |y| <= 6.5), O = outside it
+SPOTS = {'Z1': (22.0, 0.0), 'Z2': (25.0, 0.0), 'Z3': (28.0, 0.0), 'Z4': (23.5, 4.0), 'Z5': (26.5, 4.0),
+         'Z6': (23.5, -4.0), 'Z7': (26.5, -4.0), 'Z8': (25.0, -6.0),
+         'O1': (30.5, 0.0), 'O2': (19.5, -7.5), 'O3': (25.0, -8.5), 'O4': (29.0, 3.5)}
+# O2 is off the parked gripper (the rest pose's gripper frame lies at x 18.3, y -0.5, 2.9 cm high); O4 is the routing
+# boundary (x 29). The real-data range (the operators' grasps, x 24.8-31.7, |y| <= ~4.5) covers Z2 Z3 Z5 Z7 O1 O4.
+REAL_RANGE = {'Z2', 'Z3', 'Z5', 'Z7', 'O1', 'O4'}
+# the five bricks of the real recordings (Pi0.5's prompts name them): orange, red, green 2x2, green 2x4, blue 1x2
+NAMES = list(POLICIES)
+PERMS = [list(p) for p in itertools.permutations(NAMES)]  # 0 G-s4-P, 1 G-P-s4, 2 s4-G-P, 3 s4-P-G, 4 P-G-s4, 5 P-s4-G
+# (spot, brick, order): every order twice in the main block; inside and outside the zone and per brick size each
+# policy goes first about equally often (a second round reverses every order)
+BLOCKS = {
+    'main': [('Z2', 'orange 2x2', 0), ('Z1', 'green 2x4', 3), ('O1', 'red 2x2', 4), ('Z5', 'green 2x4', 1),
+             ('Z6', 'green 2x2', 2), ('O3', 'green 2x4', 5), ('Z3', 'orange 2x2', 3), ('Z8', 'green 2x4', 0),
+             ('O2', 'green 2x4', 1), ('Z7', 'red 2x2', 4), ('Z4', 'green 2x4', 5), ('O4', 'orange 2x2', 2)],
+    'onebytwo': [('Z2', 'blue 1x2', 0), ('Z5', 'blue 1x2', 3), ('Z7', 'blue 1x2', 4)],
+    'warmup': [('Z2', 'orange 2x2', 0)],
+}
+DROP_AFTER = {'Pi0.5': 4}  # fixed beforehand: a challenger with 0 of its first 4 held is left out
+INTERVENTIONS = {'s': 'stopped the run', 'p': 'moved or held the brick', 'a': 'helped the arm or gripper',
+                 'd': 'detection or prompt wrong'}
+
+
+def order(perm, round_no=1):
+    o = PERMS[perm]
+    return o if round_no % 2 else o[::-1]
+
+
+def arm_free():
+    out = subprocess.run('fuser /dev/ttyACM* /dev/video* 2>/dev/null', shell=True, capture_output=True, text=True)
+    return not out.stdout.strip()
+
+
+def draw_spots(out=H / 'compare/spots.jpg', zoom=3):
+    """The spots (a 2x2's outline each) on the reference top picture, cut out around them and enlarged."""
+    import cv2
+    import numpy as np
+    sys.path.insert(0, str(H / 'ik_teacher'))
+    from ik_teacher_lib import TopMap
+    m = TopMap(H / 'ik_teacher/ik_teacher_calib.json')
+    img = cv2.imread(str(H / 'ik_teacher/ref_top.jpg'))
+    corners = m.px(np.array([[x / 100, y / 100] for x in (17, 33) for y in (-11, 11)]))
+    u0, v0 = np.maximum(np.floor(corners.min(0)).astype(int) - 30, 0)
+    u1, v1 = np.ceil(corners.max(0)).astype(int) + 30
+    crop = cv2.resize(img[v0:v1, u0:u1], None, fx=zoom, fy=zoom, interpolation=cv2.INTER_CUBIC)
+    px = lambda x, y: tuple(int(round(v)) for v in (m.px(np.array([x / 100, y / 100])) - [u0, v0]) * zoom)
+
+    def poly(pts, colour, width=2):
+        cv2.polylines(crop, [np.array([px(x, y) for x, y in pts], np.int32)], True, colour, width)
+    poly([(21, -6.5), (28, -6.5), (28, 6.5), (21, 6.5)], (255, 200, 0))
+    for x in (20, 25, 30):
+        cv2.line(crop, px(x, -10), px(x, 10), (150, 150, 150), 1)
+        cv2.putText(crop, f'x {x}', px(x, -11), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (90, 90, 90), 2)
+    cv2.line(crop, px(17, 0), px(33, 0), (150, 150, 150), 1)
+    for name, (x, y) in SPOTS.items():
+        h, col = 1.59, (0, 0, 255) if name[0] == 'Z' else (200, 0, 200)
+        poly([(x - h, y - h), (x + h, y - h), (x + h, y + h), (x - h, y + h)], col, 2)
+        u, v = px(x, y)
+        cv2.putText(crop, name, (u - 12, v + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 3)
+        cv2.putText(crop, name, (u - 12, v + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 1)
+    cv2.putText(crop, 'blue frame: zone x 21-28, |y| <= 6.5   red: Z spots   magenta: O spots (outside)', (10, 22),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (40, 40, 40), 2)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out), crop)
+    print(f'saved {out} ({crop.shape[1]}x{crop.shape[0]})')
+
+
+def run_policy(name, brick):
+    """One grasp by the policy; returns (exit code or None, stopped by Ctrl+C, result typed by hand or None)."""
+    pol = POLICIES[name]
+    if pol['cmd'] is None:
+        print(f'  {name} has no script runner here: {pol["how"].format(brick=brick)}')
+        input(f'  Run {name} now by hand (Studio), then Enter here: ')
+        return None, False, None
+    proc = subprocess.Popen(pol['cmd'] + brick.split())  # a fixed prompt for real-data policies
+    stopped = False
+    while True:  # never kill ~/grasp: on Ctrl+C it gets the same signal and parks the arm itself
+        try:
+            return proc.wait(), stopped, None
+        except KeyboardInterrupt:
+            stopped = True
+            print('  (Ctrl+C: ~/grasp parks the arm, waiting for it)', flush=True)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('block', nargs='?', default='main', choices=list(BLOCKS))
+    p.add_argument('--round', type=int, default=1)
+    p.add_argument('--from', dest='first', type=int, default=1, help='first slot of the block')
+    p.add_argument('--without', nargs='*', default=[], help='leave these policies out (e.g. Pi0.5)')
+    p.add_argument('--spots', action='store_true', help='only draw the spots onto the reference top picture')
+    a = p.parse_args()
+    if a.spots:
+        draw_spots()
+        return
+    log = H / f'so101-data/grasp_tests/policy_compare_{datetime.now():%Y-%m-%d}.csv'
+    new = [not log.exists()]
+    left_out = set(a.without)
+    tally = {n: [0, 0] for n in NAMES}  # counted runs, held, this session (for the drop rule)
+
+    def write(row):
+        with open(log, 'a', newline='') as f:
+            w = csv.writer(f)
+            if new[0]:
+                w.writerow(['block', 'round', 'slot', 'spot', 'x_cm', 'y_cm', 'brick', 'policy', 'turn', 'start', 'end',
+                            'exit', 'run', 'operator', 'intervention'])
+                new[0] = False
+            w.writerow(row)
+
+    print(__doc__.split('\n\n')[2])
+    slots = BLOCKS[a.block]
+    for k in range(a.first, len(slots) + 1):
+        spot, brick, perm = slots[k - 1]
+        x, y = SPOTS[spot]
+        for i, name in enumerate(order(perm, a.round)):
+            if name in left_out:
+                continue
+            for attempt in (1, 2):  # a run spoiled by a wrong detection or prompt is repeated once
+                ans = input(f'\n[{a.block} {a.round}, slot {k}/{len(slots)}, run {i + 1}/3: {name}] Lay the {brick} '
+                            f'{"again " if i or attempt > 1 else ""}on {spot} (x {x:g}, y {y:+g} cm), studs up, hands out; '
+                            'Enter = go, s = skip, q = quit: ').strip().lower()
+                if ans == 'q':
+                    return
+                if ans == 's':
+                    break
+                if POLICIES[name]['cmd'] is not None and not arm_free():
+                    print('  the arm or a camera is in use by another program: nothing started (resume with --from)')
+                    return
+                t0 = datetime.now()
+                rc, stopped, _ = run_policy(name, brick)
+                t1 = datetime.now()
+                held = ''
+                while held not in ('y', 'n', 'f'):
+                    held = input('  Held? y = lifted clear (>= 2.5 cm) and held until it was set down (or 3 s by hand), '
+                                 'n = not, f = held, then fell: ').strip().lower()
+                iv = input('  Intervened during the run? Enter = no, s = stopped it (stop rule), p = moved/held the '
+                           'brick, a = helped the arm/gripper, d = detection/prompt wrong (run repeated once), or words: ').strip()
+                if stopped and not iv:
+                    iv = 's'
+                repeat = iv.lower() == 'd' and attempt == 1
+                iv_text = INTERVENTIONS.get(iv.lower(), iv) + (' (repeated)' if repeat else '')
+                write([a.block, a.round, k, spot, x, y, brick, name, i + 1, t0.isoformat(timespec='seconds'),
+                       t1.isoformat(timespec='seconds'), '' if rc is None else rc,
+                       'manual' if POLICIES[name]['cmd'] is None else 'script',
+                       {'y': 'held', 'n': 'missed', 'f': 'fell'}[held], iv_text])
+                if stopped:
+                    print(f'  stopped by Ctrl+C; resume with --from {k}')
+                    return
+                if not repeat:
+                    if a.block != 'warmup':
+                        tally[name][0] += 1
+                        tally[name][1] += held == 'y' and not iv
+                    break
+            n_runs, n_held = tally[name]
+            if name in DROP_AFTER and n_runs == DROP_AFTER[name] and n_held == 0 and name not in left_out:
+                if input(f'  {name}: 0 of {n_runs} held (the drop rule). Enter = leave {name} out from now on, '
+                         'k = keep it: ').strip().lower() != 'k':
+                    left_out.add(name)
+                    print(f'  {name} left out; resume later with --without {name} if you restart')
+    print(f'\nBlock {a.block} done. Log: {log}\nEvaluate: ~/so101-vla-env/bin/python ~/compare/policy_compare_report.py')
+
+
+if __name__ == '__main__':
+    main()
