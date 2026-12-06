@@ -97,6 +97,9 @@ def analyse(tdir, kind, kin):
     first = next((i for i, g in enumerate(pg) if g < thr), None)
     full = next((i for i, g in enumerate(sg) if g <= 3.0), None)
     lo = int(np.argmin(z))
+    ts = np.array([float(x['t']) for x in rows])
+    lift = None if full is None else next((i for i in range(full, len(z)) if z[i] >= z[full] + 2.0), None)
+    r.update(t_close=None if full is None else round(float(ts[full]), 1), t_lift=None if lift is None else round(float(ts[lift]), 1))
     r.update(z_low=round(float(z[lo]), 1), z_ask=None if first is None else round(float(z[first]), 1),
              z_shut=None if full is None else round(float(z[full]), 1), jaw_end=round(float(meas[-1, 5]), 1),
              miss_cm=None if np.isnan(r['xy'][0]) else round(float(np.hypot(*(kin.xyz(meas[lo])[:2] - r['xy']))), 1))
@@ -137,7 +140,8 @@ def main():
             verdicts = [x for x in csv.reader(open(G / f'{day}.csv')) if x and x[0][:4].isdigit()
                         and t0 <= x[0][11:19].replace(':', '') <= t1]
             r['auto'] = bool(verdicts) and verdicts[-1][4] == 'True'
-            r.update(analyse(dirs[-1], r['kind'], kin) if dirs else dict(cls='not run'))
+            r['latency'] = float(verdicts[-1][7]) if verdicts and len(verdicts[-1]) > 7 and verdicts[-1][7] else None
+            r.update(analyse(dirs[-1], r['kind'], kin) if dirs else dict(cls='brick not found / not reached'))
             if r['auto']:
                 r['cls'] = 'auto: held'
         iv = row['intervention'].strip()
@@ -157,11 +161,12 @@ def main():
         runs.append(r)
 
     print(f"\n{'block':<9} {'slot':>4} {'spot':>4} {'policy':>6} {'brick':<11} {'hand px':<11} {'z low':>5} {'ask':>5} "
-          f"{'shut':>5} {'jaw':>5}  operator / script")
+          f"{'shut':>5} {'jaw':>5} {'close s':>7} {'lift s':>6} {'chunk s':>7}  operator / script")
     for r in runs:
         print(f"{r['block'] + r['round']:<9} {r['slot']:>4} {r['spot']:>4} {r['policy']:>6} {r['brick']:<11} "
               f"{str(r.get('hand_px', '-')):<11} {r.get('z_low', '-')!s:>5} {r.get('z_ask', '-')!s:>5} "
-              f"{r.get('z_shut', '-')!s:>5} {r.get('jaw_end', '-')!s:>5}  {r['result']} / {r['cls']}"
+              f"{r.get('z_shut', '-')!s:>5} {r.get('jaw_end', '-')!s:>5} {r.get('t_close', '-')!s:>7} {r.get('t_lift', '-')!s:>6} "
+              f"{r.get('latency', '-')!s:>7}  {r['result']} / {r['cls']}"
               f"{' (' + '; '.join(r['flags']) + ')' if r['flags'] else ''}")
     counted = [r for r in runs if r['block'] != 'warmup' and not r['repeated']]
     policies = list(dict.fromkeys(r['policy'] for r in counted))
@@ -174,12 +179,29 @@ def main():
         auto = [r for r in rs if r['auto'] is not None]
         agree = sum(r['auto'] == r['operator'].startswith('held') for r in auto)
         part = lambda f: f"{sum(r['ok'] for r in rs if f(r))}/{sum(1 for r in rs if f(r))}"
-        print(f"{pol:>6}: {sum(r['ok'] for r in rs)}/{len(rs)}   zone {part(lambda r: r['spot'][0] == 'Z')}, outside "
-              f"{part(lambda r: r['spot'][0] == 'O')}; 2x2 {part(lambda r: '2x2' in r['brick'])}, 2x4 "
+        inz = lambda r: 21 <= float(r['x_cm']) <= 28 and abs(float(r['y_cm'])) <= 6.5  # the sim policies' zone, by position
+        print(f"{pol:>6}: {sum(r['ok'] for r in rs)}/{len(rs)}   zone {part(inz)}, outside "
+              f"{part(lambda r: not inz(r))}; 2x2 {part(lambda r: '2x2' in r['brick'])}, 2x4 "
               f"{part(lambda r: '2x4' in r['brick'])}, 1x2 {part(lambda r: '1x2' in r['brick'])}; real-data range "
               f"{part(lambda r: r['spot'] in REAL_RANGE)}; interventions {sum(bool(r['intervention']) for r in rs)}\n"
               f"        script classes: {', '.join(f'{k} {v}' for k, v in sorted(kinds.items()))}; script verdict agrees "
               f"with the operator in {agree} of {len(auto)}")
+    for pol in policies:
+        rs = [r for r in counted if r['policy'] == pol]
+        mean = lambda k: np.mean([r[k] for r in rs if r.get(k) is not None]) if any(r.get(k) is not None for r in rs) else float('nan')
+        print(f'{pol:>6}: time to close {mean("t_close"):.1f} s, to lift {mean("t_lift"):.1f} s, chunk {mean("latency"):.2f} s '
+              f'(means over the runs that got there)')
+    out = log.with_name(log.stem + '_runs.csv')
+    with open(out, 'w', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(['block', 'slot', 'spot', 'brick', 'policy', 'start', 'end', 'run_s', 't_close_s', 't_lift_s', 'chunk_s',
+                    'script_verdict', 'operator', 'success', 'class', 'z_low_cm', 'jaw_end'])
+        for r in runs:
+            run_s = (datetime.fromisoformat(r['end']) - datetime.fromisoformat(r['start'])).total_seconds()
+            w.writerow([r['block'], r['slot'], r['spot'], r['brick'], r['policy'], r['start'], r['end'], round(run_s),
+                        r.get('t_close'), r.get('t_lift'), r.get('latency'), r.get('auto'), r['operator'], r['ok'],
+                        r['cls'], r.get('z_low'), r.get('jaw_end')])
+    print(f'per-run table for the presentation: {out}')
     slots = {}
     for r in counted:
         slots.setdefault((r['block'], r['round'], r['slot']), {})[r['policy']] = r['ok']

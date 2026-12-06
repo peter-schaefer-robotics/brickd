@@ -18,6 +18,7 @@ import numpy as np
 HOME = Path.home()
 sys.path.insert(0, str(HOME))
 RADIUS = 0.04
+COLOURS = {'orange': 'orange', 'red': 'red', 'green': 'green', 'blue': 'blue', 'cyan': 'blue', 'yellow': 'yellow'}
 
 
 def main():
@@ -28,18 +29,22 @@ def main():
     pi05 = '--pi05' in args
     if pi05:
         args.remove('--pi05')
+    # the brick's colour from its words (the detector calls cyan blue): found by colour wherever it lies now (the grasp
+    # test sets a held brick down up to 1.5 cm off and clips far ones inwards), else the nearest within RADIUS
+    want = next((COLOURS[w] for w in args if w in COLOURS), None)
     import ik_start as iks  # the module the grasp test uses; patched before it runs
     find = iks.find_bricks
 
     def nearest(*a, **k):
         bricks, td, mask = find(*a, **k)
-        near = sorted((b for b in bricks if np.linalg.norm(np.asarray(b['xy'], float) - at) < RADIUS),
-                      key=lambda b: np.linalg.norm(np.asarray(b['xy'], float) - at))
+        dist = lambda b: np.linalg.norm(np.asarray(b['xy'], float) - at)
+        near = sorted((b for b in bricks if b['colour'] == want), key=dist) if want else []
+        if not near:
+            near = sorted((b for b in bricks if dist(b) < RADIUS), key=dist)
         return near[:1], td, mask
     iks.find_bricks = nearest
     script = HOME / ('grasp_pi05.py' if pi05 else 'smolvla_grasp_test.py')
-    print(f'grasp_at: only the brick within {RADIUS * 100:.0f} cm of ({at[0] * 100:.1f}, {at[1] * 100:.1f}) cm; {script.name}',
-          flush=True)
+    print(f'grasp_at: the {want or "any"} brick nearest ({at[0] * 100:.1f}, {at[1] * 100:.1f}) cm; {script.name}', flush=True)
     sys.argv = [str(script), *args]
     runpy.run_path(str(script), run_name='__main__')
 
