@@ -259,6 +259,41 @@ class BrickDetector:
         return out
 
 
+PLATE_R_RANGE = (0.085, 0.105)          # KALAS rim radius 95 mm: fits outside this are not a whole plate's rim
+RIM_TOL = 0.004                          # m: an outline point this close to the circle is on the rim
+
+
+def _rim_ransac(pts: np.ndarray, iters: int = 300, seed: int = 0):
+    """Circle through the outline points that lie on the rim, when the plate is partly hidden (the arm in front):
+    the edge where the arm cuts the plate lies INSIDE the true circle, so circles are scored by the points on them
+    minus those clearly outside them (a circle may not cut through the visible plate). -> (centre, r) or None."""
+    if len(pts) < 30:
+        return None
+    rng = np.random.default_rng(seed)
+    best, best_score = None, -1e9
+    for _ in range(iters):
+        a, b, c = pts[rng.choice(len(pts), 3, replace=False)]
+        A = np.array([b - a, c - a]) * 2
+        if abs(np.linalg.det(A)) < 1e-9:
+            continue
+        ctr = np.linalg.solve(A, np.array([b @ b - a @ a, c @ c - a @ a]))
+        r = np.linalg.norm(a - ctr)
+        if not PLATE_R_RANGE[0] <= r <= PLATE_R_RANGE[1]:
+            continue
+        d = np.linalg.norm(pts - ctr, axis=1)
+        score = np.sum(np.abs(d - r) < RIM_TOL) - 4 * np.sum(d > r + 2 * RIM_TOL)
+        if score > best_score:
+            best, best_score = (ctr, r), score
+    if best is None or best_score < 0.25 * len(pts):
+        return None
+    ctr, r = best
+    on = pts[np.abs(np.linalg.norm(pts - ctr, axis=1) - r) < RIM_TOL]
+    Am = np.c_[2 * on, np.ones(len(on))]                 # least squares on the rim points only
+    sol, *_ = np.linalg.lstsq(Am, (on ** 2).sum(1), rcond=None)
+    c2, r2 = sol[:2], float(np.sqrt(max(sol[2] + sol[:2] @ sol[:2], 1e-6)))
+    return (c2, r2) if PLATE_R_RANGE[0] - 0.005 <= r2 <= PLATE_R_RANGE[1] + 0.005 else (ctr, float(r))
+
+
 def plate_fit(mask: np.ndarray, cam, z: float = PLATE_RIM_Z, res: float = 0.002):
     """Plate mask -> (centre xy, radius) of its rim. The mask is warped through the rim plane onto a metric grid and the
     outline is fitted with a circle (least squares on the boundary points nearest to the camera, where no outer wall
@@ -277,6 +312,9 @@ def plate_fit(mask: np.ndarray, cam, z: float = PLATE_RIM_Z, res: float = 0.002)
     if not cs:
         return None
     pts = max(cs, key=cv2.contourArea)[:, 0, :].astype(float) * res + [x0, y0]
+    robust = _rim_ransac(pts)
+    if robust is not None:
+        return robust
     c0 = pts.mean(0)
     to_cam = cam.C[:2] - c0
     near = pts[(pts - c0) @ to_cam >= 0]            # the half of the outline facing the camera: the rim edge itself
@@ -558,52 +596,152 @@ FIT_COLOURS = {"red": (230, 40, 40), "orange": (255, 140, 0), "green": (40, 200,
                "cyan": (0, 200, 220), "yellow": (240, 210, 0), "pink": (255, 120, 190)}
 
 
+BRICK_L_MAX, BRICK_W_MAX, BRICK_MIN = 0.085, 0.048, 0.012   # m: a DUPLO 2x4 is 64 x 32; larger fits are no brick
+STEADY_XY, STEADY_YAW, STEADY_SIZE = 0.008, np.radians(15), 0.010   # a new fit this close to the shown box is noise
+STEADY_ALPHA = 0.15                      # ... and is averaged in this much
+STEADY_SHOW = 2                          # views of a track before its box is drawn
+
+
+def fit_is_brick(box, colour: str, bins: list) -> bool:
+    """A fitted top face that can be a brick: brick-sized, and not a piece of a plate of the same colour (the arm
+    cuts a plate; YOLO then calls the visible part a brick: 04:40 'T48 green 132x67mm' on the green plate)."""
+    if not (BRICK_MIN <= box.W <= BRICK_W_MAX and box.L <= BRICK_L_MAX):
+        return False
+    for p in bins or []:
+        same = (p.get("color_name") or p.get("color") or "") in (colour, {"cyan": "blue", "blue": "cyan"}.get(colour, colour))
+        if same and np.hypot(*(np.asarray(p["pos"][:2]) - box.xy)) < float(p.get("radius", 0.09)) - 0.01:
+            return False
+    return True
+
+
+def steady_box(prev, box):
+    """Hold a track's drawn box steady: a fit near the shown one is averaged in (slowly), one far from it replaces
+    it only when the next fit agrees. -> (box to show, views that agreed so far)."""
+    import dataclasses
+    if prev is None:
+        return box, 1
+    shown, n = prev
+    d = float(np.hypot(*(box.xy - shown.xy)))
+    dyaw = float((box.yaw - shown.yaw + np.pi / 2) % np.pi - np.pi / 2)        # a box's long side: 180 deg period
+    if d < STEADY_XY and abs(dyaw) < STEADY_YAW and abs(box.L - shown.L) < STEADY_SIZE:
+        a = STEADY_ALPHA
+        return dataclasses.replace(shown, xy=shown.xy + a * (box.xy - shown.xy), yaw=shown.yaw + a * dyaw,
+                                   L=shown.L + a * (box.L - shown.L), W=shown.W + a * (box.W - shown.W)), n + 1
+    pend = getattr(shown, "_pending", None)
+    if pend is not None and np.hypot(*(box.xy - pend.xy)) < STEADY_XY:
+        return box, max(n, STEADY_SHOW)                                           # it really moved: take the new one
+    shown = dataclasses.replace(shown)
+    object.__setattr__(shown, "_pending", box)
+    return shown, n
+
+
+BRICK_TOP = 0.0192                       # m: a DUPLO brick's top on the table (fit_top_face's default plane)
+
+
+class ScaledCamera:
+    """A camera on a picture `s` times larger (same field of view): pixels scale, rays stay."""
+
+    def __init__(self, base, s: float):
+        self.base, self.s = base, float(s)
+        self.K, self.R, self.t = base.K, base.R, base.t
+
+    @property
+    def C(self):
+        return self.base.C
+
+    def project(self, X):
+        return self.base.project(X) * self.s
+
+    def deproject(self, uv, z: float = 0.0):
+        return self.base.deproject(np.asarray(uv, float) / self.s, z)
+
+
 class FitsView:
     """Runs the tracker on raw top frames and draws what it sees: every brick's fitted 3D box (top face through the
     physical camera), the plate rims, track IDs, the camera drift; keeps a texture bank per track for a sheet."""
 
     def __init__(self, geom: "TopGeometry", detector: "BrickDetector"):
         self.geom, self.per = geom, TopPerception(geom, detector)
+        self.heights = None                  # topcam_hires.HeightMap, made with the first depth frame
         self.banks: dict = {}
         self.info: dict = {}
         self.last_fits: list = []            # [(raw uv, colour, L m, W m)] of the latest pass
         self.t0 = time.monotonic()
+        self.smooth: dict = {}               # track id -> (BoxFit shown, views agreeing): what is drawn is held steady
+        self.last_boxes: list = []           # [{uv, colour, corners_uv (4x2 raw top face), L, W}] of the latest pass
 
-    def update(self, raw_rgb: np.ndarray) -> np.ndarray:
+    def update(self, raw_rgb: np.ndarray, hires: np.ndarray | None = None, depth: np.ndarray | None = None) -> np.ndarray:
+        """raw_rgb: the 1280x720 top frame; hires: the same view at full resolution (textures); depth: metres aligned to
+        the colour camera (heights: the brick's measured top for its 3D box)."""
         from src.perception.brick_tex3d import TextureBank, fit_top_face, rectify
+        if depth is not None and self.heights is None:
+            from src.chain.topcam_hires import HeightMap
+            try:
+                self.heights = HeightMap(self.geom._cam3d)
+            except Exception:
+                log.exception("height map")
+                depth = None
         g = self.geom
         g.align(raw_rgb)
         world = self.per.update(raw_rgb, time.monotonic() - self.t0, {}, {})
         cam = g.cam3d
         ov = raw_rgb.copy()
         tracks = {b["id"]: b for b in world["bricks"]}
-        fits = []
+        fits, boxes = [], []
         for d in self.per.last_dets:
             if d["kind"] != "brick" or d.get("mask") is None:
                 continue
             box = fit_top_face(d["mask"], cam)
-            if box is None:
+            top_z = None
+            if box is not None and depth is not None and self.heights is not None:
+                # depth: the brick's measured top (in a plate, stacked) instead of the table + one brick height
+                top_z = self.heights.top_height(depth, d["mask"], g.drift)
+                if top_z is not None and 0.008 < top_z < 0.09 and abs(top_z - BRICK_TOP) > 0.003:
+                    box = fit_top_face(d["mask"], cam, h=top_z) or box
+                elif top_z is not None and not 0.008 < top_z < 0.09:
+                    top_z = None
+            if box is None or not fit_is_brick(box, d["color"], world.get("bins", [])):
                 continue
             fits.append((tuple(d["uv"]), d["color"], float(box.L), float(box.W)))
+            boxes.append({"uv": tuple(d["uv"]), "colour": d["color"], "corners_uv": cam.project(box.corners()),
+                          "L": float(box.L), "W": float(box.W), "top_z": top_z})
             tid = min(tracks, key=lambda i: np.hypot(*(np.asarray(tracks[i]["pos"][:2]) - box.xy)), default=None)
+            if tid is not None and np.hypot(*(np.asarray(tracks[tid]["pos"][:2]) - box.xy)) >= 0.04:
+                tid = None
+            if tid is not None:
+                box, n = steady_box(self.smooth.get(tid), box)
+                self.smooth[tid] = (box, n)
+                if n < STEADY_SHOW:
+                    continue                                   # seen too few times yet: not drawn
             if tid is not None and np.hypot(*(np.asarray(tracks[tid]["pos"][:2]) - box.xy)) < 0.04:
                 bank = self.banks.setdefault(tid, TextureBank())
-                for v in rectify(raw_rgb, d["mask"], cam, box):
+                if hires is not None:                          # textures from the full-resolution frame
+                    s = hires.shape[1] / raw_rgb.shape[1]
+                    mk = cv2.resize(d["mask"].astype(np.uint8), hires.shape[1::-1], interpolation=cv2.INTER_NEAREST) > 0
+                    views = rectify(hires, mk, ScaledCamera(cam, s), box)
+                else:
+                    views = rectify(raw_rgb, d["mask"], cam, box)
+                for v in views:
                     bank.add(v)
                 self.info[tid] = {"colour": d["color"], "size_mm": [round(1000 * box.L), round(1000 * box.W)],
                                   "xy_mm": [round(1000 * box.xy[0]), round(1000 * box.xy[1])]}
             col = FIT_COLOURS.get(d["color"], (255, 255, 255))
-            top, bot = box.corners(), box.corners(0.0)
+            top, bot = box.corners(), box.corners(max(0.0, (top_z or BRICK_TOP) - BRICK_TOP))
             pt, pb = cam.project(top).astype(int), cam.project(bot).astype(int)
             for k in range(4):
                 cv2.line(ov, tuple(pb[k]), tuple(pb[(k + 1) % 4]), col, 1, cv2.LINE_AA)
                 cv2.line(ov, tuple(pb[k]), tuple(pt[k]), col, 1, cv2.LINE_AA)
             cv2.polylines(ov, [pt.reshape(-1, 1, 2)], True, col, 2, cv2.LINE_AA)
-            label = (f"B{tid} " if tid is not None else "") + f"{d['color']} {1000 * box.L:.0f}x{1000 * box.W:.0f}mm"
+            # the planner's ID when the rig can name it (namer: raw pixel, colour -> "B8"), else the tracker's own
+            name = self.namer(d["uv"], d["color"]) if getattr(self, "namer", None) else None
+            if tid is not None and tid in self.info:
+                self.info[tid]["name"] = name or f"T{tid}"
+            label = (f"{name} " if name else (f"T{tid} " if tid is not None else "")) + \
+                f"{d['color']} {1000 * box.L:.0f}x{1000 * box.W:.0f}mm" + (f" h{1000 * top_z:.0f}" if top_z else "")
             x, y = pt.min(0)
             cv2.putText(ov, label, (int(x), int(y) - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3, cv2.LINE_AA)
             cv2.putText(ov, label, (int(x), int(y) - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 1, cv2.LINE_AA)
-        self.last_fits = fits
+        self.last_fits, self.last_boxes = fits, boxes
         a = np.linspace(0, 2 * np.pi, 48)
         for p in world["bins"]:
             rim = np.c_[p["pos"][0] + p["radius"] * np.cos(a), p["pos"][1] + p["radius"] * np.sin(a), np.full(48, PLATE_RIM_Z)]
@@ -632,7 +770,7 @@ class FitsView:
                 tiles.append(canvas)
             head = np.full((180, 170, 3), 255, np.uint8)
             m = self.info.get(tid, {})
-            for i, line in enumerate([f"B{tid}", m.get("colour", ""), f"{m.get('size_mm', ['?', '?'])[0]} x {m.get('size_mm', ['?', '?'])[1]} mm",
+            for i, line in enumerate([m.get("name", f"T{tid}"), m.get("colour", ""), f"{m.get('size_mm', ['?', '?'])[0]} x {m.get('size_mm', ['?', '?'])[1]} mm",
                                       f"xy {m.get('xy_mm', ['?', '?'])[0]}, {m.get('xy_mm', ['?', '?'])[1]} mm"]):
                 cv2.putText(head, str(line), (8, 30 + 26 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (20, 20, 20), 1, cv2.LINE_AA)
             rows.append(np.hstack([head] + tiles))

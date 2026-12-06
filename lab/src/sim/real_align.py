@@ -102,13 +102,22 @@ def _load_cal():
 CAL_MIN, CAL_MAX, GRIP_MIN_TICKS, GRIP_MAX_TICKS = _load_cal()
 
 
-def m100_from_rad(q_rad) -> np.ndarray:
-    """Convert MuJoCo joint radians (6,) -> Physical AI Studio RANGE_M100_100 (6,)."""
+def m100_from_rad(q_rad, cal_path: str | Path | None = None) -> np.ndarray:
+    """Convert MuJoCo joint radians (6,) -> Physical AI Studio RANGE_M100_100 (6,).
+
+    cal_path: as in rad_from_m100 (default CALIB_PATH, the 01:52 calibration). A checkpoint trained on recordings
+    after the 14:12 recalibration (real v3) must get its state through the 14:12 file, or state and actions disagree."""
     deg = np.rad2deg(np.asarray(q_rad, dtype=np.float64))
+    cmin, cmax, gmin, gmax = CAL_MIN, CAL_MAX, GRIP_MIN_TICKS, GRIP_MAX_TICKS
+    if cal_path is not None:
+        cal = json.loads(Path(cal_path).read_text())
+        cmin = np.array([cal[j]["range_min"] for j in JOINTS_SHORT[:5]], dtype=np.float64)
+        cmax = np.array([cal[j]["range_max"] for j in JOINTS_SHORT[:5]], dtype=np.float64)
+        gmin, gmax = float(cal["gripper"]["range_min"]), float(cal["gripper"]["range_max"])
     ticks_b = deg[..., :5] * 4096.0 / 360.0 + 2047.0
-    body = (ticks_b - CAL_MIN) / (CAL_MAX - CAL_MIN) * 200.0 - 100.0
+    body = (ticks_b - cmin) / (cmax - cmin) * 200.0 - 100.0
     ticks_g = deg[..., 5:6] * 4096.0 / 360.0 + 2047.0
-    grip = (ticks_g - GRIP_MIN_TICKS) / (GRIP_MAX_TICKS - GRIP_MIN_TICKS) * 100.0
+    grip = (ticks_g - gmin) / (gmax - gmin) * 100.0
     return np.concatenate([body, grip], axis=-1).astype(np.float32)
 
 

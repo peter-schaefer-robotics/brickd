@@ -3,7 +3,10 @@ classifier do not learn the jaw, the arm and the clutter behind it. Used by scri
 src/chain/inspect_auto.py for models whose calibration.json says "mask": "station"."""
 import cv2, numpy as np
 
-def station_mask(bgr: np.ndarray) -> np.ndarray:
+HUE_OF = {"red": 2, "orange": 13, "yellow": 27, "green": 62, "blue": 105, "cyan": 100, "purple": 145}
+
+
+def station_mask(bgr: np.ndarray, colour: str | None = None) -> np.ndarray:
     """The held brick's silhouette in a station crop (side_crop centres the brick): its own hue from the crop's centre,
     saturated pixels of that hue (dark faces included), the component at the centre, filled to its convex hull (marks,
     tube openings and shadowed faces inside stay), dilated a little."""
@@ -12,12 +15,21 @@ def station_mask(bgr: np.ndarray) -> np.ndarray:
     H, S, V = (hsv[..., i].astype(np.int32) for i in range(3))
     c = (slice(int(h * 0.3), int(h * 0.7)), slice(int(w * 0.3), int(w * 0.7)))
     sat = (S[c] >= 90) & (V[c] >= 30)
-    if sat.sum() < 50:
-        return np.ones((h, w), bool)
-    # dominant hue in the centre (circular histogram, 180 bins)
-    hist = np.bincount(H[c][sat], minlength=180).astype(float)
-    hist = np.convolve(np.r_[hist[-8:], hist, hist[:8]], np.ones(9), "same")[8:-8]
-    hue = int(np.argmax(hist))
+    if colour in HUE_OF:
+        # the brick's known colour (the chain knows it): the crop centre may show the jaw or a plate behind instead
+        # (05:20: the held brick sat low in the chain's crops and the mask took the green plate behind it)
+        hue = HUE_OF[colour]
+        sat = (S >= 90) & (V >= 30)
+        c = (slice(None), slice(None))
+        if (sat & (np.minimum(abs(H - hue), 180 - abs(H - hue)) <= 10)).sum() < 50:
+            return np.ones((h, w), bool)
+    else:
+        if sat.sum() < 50:
+            return np.ones((h, w), bool)
+        # dominant hue in the centre (circular histogram, 180 bins)
+        hist = np.bincount(H[c][sat], minlength=180).astype(float)
+        hist = np.convolve(np.r_[hist[-8:], hist, hist[:8]], np.ones(9), "same")[8:-8]
+        hue = int(np.argmax(hist))
     s_ref = float(np.median(S[c][sat & (np.minimum(abs(H[c] - hue), 180 - abs(H[c] - hue)) <= 10)]))
     dh = np.minimum(abs(H - hue), 180 - abs(H - hue))
     m = ((dh <= 12) & (S >= max(70, 0.55 * s_ref)) & (V >= 20)).astype(np.uint8)

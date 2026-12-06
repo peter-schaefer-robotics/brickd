@@ -201,6 +201,8 @@ th{color:var(--muted);font-weight:500}
         <h2>What the tracker sees <span class="r muted">3D box fits, plate rims, drift · about 1/s</span></h2>
         <div class="views">
           <div class="view"><span class="cap">top camera: fitted 3D bricks (physical camera), plate rims, track IDs</span><img data-frame="fits" alt="tracker 3D fits" hidden><div class="ph">appears once the tracker has seen the table</div></div>
+          <div class="view"><span class="cap">depth: height above the table (overhead D415)</span><img data-frame="depth" alt="height map" hidden><div class="ph">appears when the overhead camera runs with depth</div></div>
+          <div class="view"><span class="cap">last inspection: what the models saw, per view</span><img data-frame="inspect_sheet" alt="inspection evidence" hidden><div class="ph">appears after the first inspection</div></div>
         </div>
         <h2 style="margin-top:10px">Brick textures <span class="r muted">top / long / short face per tracked brick</span></h2>
         <div class="views">

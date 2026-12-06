@@ -106,13 +106,13 @@ class AutoInspector:
         key = next((o for o in self.pc.outputs if "score" in o.get_any_name()), self.pc.outputs[0])
         return float(np.asarray(out[key]).ravel()[0])
 
-    def inspect(self, crop_rgb: np.ndarray) -> dict:
+    def inspect(self, crop_rgb: np.ndarray, colour: str | None = None) -> dict:
         t0 = time.perf_counter()
         masked = crop_rgb.copy()
         st = None
         if self.pc_station_mask or self.cls_station_mask:
             from src.perception.station_mask import station_mask
-            st = station_mask(cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2BGR))
+            st = station_mask(cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2BGR), colour)
         if self.pc_station_mask:
             masked[~st] = 0
         elif self.mask:
@@ -138,9 +138,26 @@ class AutoInspector:
             label = "clean"
         else:
             label = "uncertain"
+        self.last_mask = st
         return {"label": label, "mark": mark if mark_p >= clean_p else "clean", "mark_p": round(mark_p, 3),
                 "clean_p": round(clean_p, 3), "anomaly": round(anomaly, 3), "pc_verdict": pc,
                 "ms": round(1000 * (time.perf_counter() - t0))}
+
+    def classify_face(self, face_rgb: np.ndarray) -> dict:
+        """The mark classifier alone on one face texture from the overhead camera (rectified, brick colour only): the
+        face centred on black like the masked training crops. -> {mark, mark_p, clean_p}."""
+        h, w = face_rgb.shape[:2]
+        side = int(max(h, w) / 0.7)
+        canvas = np.zeros((side, side, 3), np.uint8)
+        y0, x0 = (side - h) // 2, (side - w) // 2
+        canvas[y0:y0 + h, x0:x0 + w] = face_rgb
+        bgr = cv2.cvtColor(cv2.resize(canvas, (224, 224), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2BGR)
+        res = self.cls.predict(bgr, verbose=False, device=self.cls_device)[0]
+        probs = np.asarray(res.probs.data.cpu().numpy() if hasattr(res.probs.data, "cpu") else res.probs.data, float)
+        clean_p = float(sum(p for i, p in enumerate(probs) if res.names[i].lower() in CLEAN_NAMES))
+        marks = [(res.names[i].lower(), float(p)) for i, p in enumerate(probs) if res.names[i].lower() not in CLEAN_NAMES]
+        mark, mark_p = max(marks, key=lambda m: m[1]) if marks else ("clean", 0.0)
+        return {"mark": mark, "mark_p": round(mark_p, 3), "clean_p": round(clean_p, 3)}
 
     @staticmethod
     def summary(r: dict | None) -> str:
@@ -151,7 +168,7 @@ class AutoInspector:
         return f"auto-inspection: {what} (classifier {r['mark']} {max(r['mark_p'], r['clean_p']):.2f}, PatchCore {r['anomaly']:.2f})"
 
 
-def report(inspector: AutoInspector, brick_id: str, views: list, routine: str = "inspect_v1") -> dict:
+def report(inspector: AutoInspector, brick_id: str, views: list, routine: str = "inspect_v1", decide: str = "combined") -> dict:
     """The IK investigate report from crops per view [(view name, [crop, ...]), ...], as the orchestrator hands it to
     Gemma: verdict clean / defect / uncertain (PatchCore, median of a view's frames, the worst view decides, as
     patchcore_v1's card prescribes) and the label the classifier names (circle / cross / clean, or "defect" for an
@@ -176,6 +193,18 @@ def report(inspector: AutoInspector, brick_id: str, views: list, routine: str = 
                 "faces": faces, "reason": "the brick was not found in any inspection frame"}
     score = worst[1]
     pc = "defect" if score >= inspector.defect_min else "clean" if score <= inspector.clean_max else "uncertain"
+    if decide == "yolo":                                  # the 3-class demo: the classifier alone decides
+        mark = max(marks, key=lambda m: (len(marks[m]), max(marks[m])), default=None)
+        if mark and (len(marks[mark]) >= 2 or max(marks[mark]) >= 0.9):
+            label = mark
+        else:
+            label = "clean"
+        return {"brick": brick_id, "routine": routine, "verdict": "clean" if label == "clean" else "defect",
+                "label": label, "score": round(score, 3), "decide": "yolo (classifier only; PatchCore shown)",
+                "thresholds": {"clean_max": inspector.clean_max, "defect_min": inspector.defect_min},
+                "faces": faces, "decided_by": "classifier",
+                "reason": (f"classifier saw a {mark} in {len(marks[mark])} frame(s)" if label != "clean" else
+                           "no confirmed circle or cross in any view") + f"; PatchCore worst {score:.2f} at {worst[0]} (not deciding)"}
     # a mark seen in at least two frames (or one very sure) names the brick; otherwise PatchCore's verdict
     mark = max(marks, key=lambda m: (len(marks[m]), max(marks[m])), default=None)
     if mark and (len(marks[mark]) >= 2 or max(marks[mark]) >= 0.9):

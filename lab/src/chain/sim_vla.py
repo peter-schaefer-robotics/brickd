@@ -63,6 +63,10 @@ def drive_of(ckpt: str | None, policy) -> tuple[str, str, str]:
     known = POLICY_DRIVE.get(ckpt or "")
     if known:
         return known
+    if "grabplus" in (ckpt or ""):                       # GRAB+: s4 trained on, same inputs, outputs and prompts
+        return POLICY_DRIVE["smolvla/peter_smolvla_sim_grasp_release_v4"]
+    if getattr(policy, "prompts", "combined") == "split":   # real v3 deploy contract: PICK prompt, crosshair only
+        return ("real", "aligned", "v3_pick")
     slots = {k.split(".")[-1] for k in policy.keys}
     kind = "peter_pick" if "peter" in (ckpt or "") else "combined"
     return ("real", "aligned", kind) if {"side", "hand"} <= slots else ("m100", "raw", kind)
@@ -75,12 +79,50 @@ def calib_of(ckpt: str | None, policy):
     return policy.calib
 
 
+def _grip_units(calib):
+    """Real m100 in `calib` <-> the training (01:52) gripper the sim's jaw angles follow, or None when `calib` is
+    that file. The 14:12 recalibration moved the gripper zero ~560 ticks: 14:12 radians put the sim's closed jaws at
+    m100 ~32 (rig_real.RealRig._grip_units); through raw encoder counts closed -> ~0, grasp-open -> ~21."""
+    from src.chain.rig_real import CALIB_OLD
+    if Path(calib).resolve() == Path(CALIB_OLD).resolve():
+        return None
+    from src.chain.follower import Calibration, Units
+    return Units(Calibration.load(calib), Calibration.load(CALIB_OLD))
+
+
+def real_to_q(m100, calib) -> np.ndarray:
+    """Real m100 (rows of 6) in the follower calibration `calib` -> sim joint radians, as the chain's twin does:
+    arm joints through `calib`, gripper through raw encoder counts to the training file."""
+    from src.chain.rig_real import CALIB_OLD
+    from src.sim.real_align import rad_from_m100
+    m = np.asarray(m100, np.float64)
+    q = rad_from_m100(m, calib)
+    u = _grip_units(calib)
+    if u is not None:
+        rows = np.atleast_2d(m)
+        g = np.array([rad_from_m100(u.to_policy(r.astype(np.float32)), CALIB_OLD)[5] for r in rows])
+        q[..., 5] = g if m.ndim > 1 else g[0]
+    return q
+
+
+def q_to_real(q, calib) -> np.ndarray:
+    """Inverse of real_to_q for one joint vector."""
+    from src.sim.real_align import m100_from_rad
+    m = np.asarray(m100_from_rad(q, calib), np.float64)
+    u = _grip_units(calib)
+    if u is not None:
+        m[5] = float(u.to_arm(m100_from_rad(np.asarray(q, float)).astype(np.float32))[5])
+    return m.astype(np.float32)
+
+
 def horizon_of(policy, override: int = 0) -> int:
     return int(override) or int(getattr(policy.cfg, "n_action_steps", 0) or 50)
 
 
 def prompt_for(env, name: str, kind: str) -> str:
-    from src.common import PROMPT_COMBINED
+    from src.common import PROMPT_COMBINED, PROMPT_PICK
+    if kind == "v3_pick":
+        return PROMPT_PICK
     if kind == "peter_grasp":
         return "grasp the brick below the gripper"
     if kind == "peter_pick":
@@ -111,7 +153,6 @@ def rollout(env, policy, ckpt: str | None, name: str, dst_xy, budget: int, held,
     `budget` control steps pass. `held(name)` says whether the jaws hold it; `step(action)` steps the env (default
     env.step(action, observe=False)). -> {ok, detail, steps, chunks, horizon, prompt, lift_mm, min_dist_mm}."""
     from src.control.lerobot_units import to_model, to_sim
-    from src.sim.real_align import m100_from_rad, rad_from_m100
     step = step or (lambda a: env.step(a, observe=False))
     conv, views, prompt_kind = drive_of(ckpt, policy)
     calib = calib_of(ckpt, policy)
@@ -122,13 +163,18 @@ def rollout(env, policy, ckpt: str | None, name: str, dst_xy, budget: int, held,
              ckpt, conv, views, horizon, prompt, Path(calib).name)
     steps = chunks = 0
     best, lift = np.inf, 0.0
+    v3 = prompt_kind == "v3_pick"
+    if v3:
+        dst_xy = None                                    # v3 PICK frames show only the crosshair
+    src0 = np.asarray(env.brick_position(name)[:2], float).copy()
     while steps < budget:
-        # The crosshair marks where the brick is NOW (the real rig re-detects it before every inference).
-        src_xy = np.asarray(env.brick_position(name)[:2], float).copy()
+        # The crosshair marks where the brick is NOW (the real rig re-detects it before every inference); the v3
+        # contract freezes it at task start (the arm hides the brick from the top camera during the grasp).
+        src_xy = src0 if v3 else np.asarray(env.brick_position(name)[:2], float).copy()
         imgs = observe(env, policy, views, src_xy, dst_xy)
-        state = m100_from_rad(env.q) if conv == "real" else to_model(env.q, conv)
+        state = q_to_real(env.q, calib) if conv == "real" else to_model(env.q, conv)
         chunk = policy.predict_chunk(imgs, prompt, state)
-        joints = rad_from_m100(chunk, calib) if conv == "real" else to_sim(chunk, conv)
+        joints = real_to_q(chunk, calib) if conv == "real" else to_sim(chunk, conv)
         target = np.clip(joints, *env.limits.T)
         chunks += 1
         for a in target[:horizon]:

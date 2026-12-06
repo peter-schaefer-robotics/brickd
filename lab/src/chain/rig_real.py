@@ -1228,7 +1228,9 @@ def find_checkpoints(roots=(Path.home() / "so101-models",), limit: int = 30) -> 
     for root in roots:
         if not root.is_dir():
             continue
-        for cfg in sorted(root.glob("**/config.json")):
+        # ** does not descend into symlinked folders: add top-level links (grabplus_latest -> the newest step)
+        links = [d / "config.json" for d in sorted(root.iterdir()) if d.is_symlink() and (d / "config.json").is_file()]
+        for cfg in links + sorted(root.glob("**/config.json")):
             if len(out) >= limit or ".cache" in cfg.parts:
                 continue
             try:

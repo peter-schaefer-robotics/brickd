@@ -169,6 +169,9 @@ class SimRig:
             opts.append((f"ckpt:{name}", f"VLA {name}", True, ""))
         if S4 in self.checkpoints:
             opts.append((f"peter:{S4}", "Peter: IK -> s4 grasp -> IK carry -> s4 release", True, ""))
+        for name in self.checkpoints:            # GRAB+ (s4 trained on; same inputs and prompts) in Peter's pipeline
+            if "grabplus" in name:
+                opts.append((f"peter:{name}", f"Peter: IK -> GRAB+ grasp -> IK carry -> GRAB+ release ({name})", True, ""))
         return opts
 
     def set_policy(self, pid: str) -> str:
@@ -371,7 +374,7 @@ class Chain:
                                top_still=args.sort_top, hand_still=args.sort_hand,
                                inspect_cls=args.inspect_cls, inspect_patchcore=args.inspect_patchcore,
                                detector_device=args.detector_device, inspect_device=args.inspect_device,
-                               residual_gain=args.residual_gain)
+                               residual_gain=args.residual_gain, checkpoint=args.sort_policy)
         else:                            # replay | dry | live: the real-rig path (src/chain/rig_real.py)
             from src.chain.rig_real import RealRig
             self.rig = RealRig(self._on_step, source=kind, session=args.session, episode=args.episode,
@@ -429,7 +432,8 @@ class Chain:
                      "record": []},
             "config": {"realtime": True, "seed": args.seed if kind == "sim" else args.episode, "count": args.count,
                        "mixed": False, "shapes": "box", "colors": "train", "faults": [],
-                       "gemma_url": args.gemma_url, "publish_every": 3, "review_speech": False},
+                       "gemma_url": args.gemma_url, "publish_every": int(getattr(self.rig, "publish_every", 3)),
+                       "review_speech": False},
         }
 
     # ---- state ------------------------------------------------------------------------------------------
@@ -528,15 +532,20 @@ class Chain:
             return None
         from src.chain.fusion import Stop
         try:
-            if self._gate_worker is None:
+            want = getattr(self.rig, "gate_checkpoint", lambda: None)()
+            if self._gate_worker is None or (want and str(want) != getattr(self._gate_worker, "checkpoint", None)):
                 from src.chain.peter import S4, Peter
                 from src.chain.rig_real import find_checkpoints
-                # the same checkpoint the real worker loads (the sort script's own lookup), else ~/so101-models
-                path = (getattr(self.rig, "gate_checkpoint", lambda: None)() or find_checkpoints().get(S4))
+                # the same checkpoint the real worker loads (the sort script's own lookup), else ~/so101-models;
+                # reloaded when the page switches the worker's checkpoint (s4 <-> GRAB+)
+                path = want or find_checkpoints().get(S4)
                 if path is None:
                     raise RuntimeError(f"no {S4} checkpoint under ~/so101-models")
-                self.stage("policy", status="active", detail="loading the sim twin of the worker (s4) for the gate…")
+                self._gate_worker = None
+                self.stage("policy", status="active",
+                           detail=f"loading the sim twin of the worker ({Path(str(path)).name}) for the gate…")
                 self._gate_worker = Peter(str(path), getattr(self.args, "gate_device", "cpu"))
+                self._gate_worker.checkpoint = str(path)
             world, q = self.rig.gate_state()
             sub = dict(task)
             if not any(b.get("name") == task.get("brick_source") for b in world.get("bricks", [])):
@@ -971,7 +980,7 @@ class Chain:
             self.warm_gemma()
         while True:
             try:
-                cmd, arg = self.cmds.get(timeout=1.0)
+                cmd, arg = self.cmds.get(timeout=0.3)
             except Empty:                    # idle: keep the live cameras and the tracker view current on the page
                 if getattr(self.rig, "live_frames", False) and self.state["phase"] in ("idle", "asking"):
                     try:
@@ -1022,7 +1031,8 @@ class Chain:
                 self.publish(phase="idle")
 
     # ---- auto-sort: no text, no planner, every free brick into its plate as fast as the worker goes ---------
-    AUTOSORT_CLASS = {"clean": "green", "circle": "cyan", "cross": "pink", "defect": "pink", "uncertain": "pink"}
+    # owner 05:05: clean -> green, circle -> pink, cross -> the third plate (cyan); anything else -> pink
+    AUTOSORT_CLASS = {"clean": "green", "circle": "pink", "cross": "cyan", "defect": "pink", "uncertain": "pink"}
     AUTOSORT_COLOUR = {"green": "green", "blue": "cyan"}            # the sort demo's own rule; the rest -> pink
 
     def _goal_for(self, want: str):
@@ -1039,7 +1049,7 @@ class Chain:
         by = cfg.get("by", "class")
         cmap = {**self.AUTOSORT_CLASS, **(cfg.get("map") or {})}
         self.pending, t0, done, failed, tried = None, time.time(), [], [], {}
-        sweeps = 0
+        sweeps, waiting = 0, False
         self.set_chain(instruction=f"auto-sort all bricks by {by}", planner="auto-sort", status="running", steps=[])
         self.chat("system", f"Auto-sort by {by}: " + (", ".join(f"{k} -> {v}" for k, v in cmap.items()) if by == "class"
                   else "green -> green, blue -> cyan, the rest -> pink") + ". STOP ends it.")
@@ -1057,14 +1067,41 @@ class Chain:
                 time.sleep(3.0)
                 continue
             if not free:
+                if cfg.get("keep") and not self.stop_flag:
+                    # keep running (owner 04:50): wait for bricks laid on the table; a brick that left the free set
+                    # (sorted, or picked up by hand) may come back and is then sorted again
+                    if not waiting:
+                        self.chat("robot", "Table sorted; waiting for more bricks (STOP ends auto-sort).")
+                        self.publish(phase="running")
+                    waiting = True
+                    names = {x.source_id for x in ids.bricks if x.pickable}
+                    tried = {k: v for k, v in tried.items() if k in names}
+                    time.sleep(2.0)
+                    continue
                 break
+            waiting = False
             b = min(free, key=lambda x: float(np.hypot(x.xyz[0] - 0.28, x.xyz[1])))
+            pre = None
             if by == "colour":
                 g = self._goal_for(self.AUTOSORT_COLOUR.get((b.color or "").lower(), "pink"))
                 texts = [f"Pick up brick {b.id}", f"Drop off at goal object {g.id if g else '?'}"]
             else:
                 g = None
                 texts = [f"Pick up brick {b.id}", "IK investigate", "Drop off at goal object (by the inspection)"]
+                pre = None
+                try:
+                    pre = getattr(self.rig, "pre_inspect", lambda _b: None)(b.id)
+                except Exception:
+                    log.exception("pre-inspection")
+                if pre and not pre.get("label"):
+                    self.event("policy", "pre_inspection", f"{b.id}: overhead faces " + ", ".join(
+                        f"{k} " + (f"{v['mark']} {v['mark_p']:.2f}" if v['mark_p'] > v['clean_p'] else f"clean {v['clean_p']:.2f}")
+                        for k, v in pre["faces"].items()), pre)
+                    pre = None
+                if pre:                                     # decided from above: pick straight to its plate
+                    g = self._goal_for(cmap.get(pre["label"], cmap.get("defect", "pink")))
+                    self.event("policy", "inspection", f"{b.id}: {pre['label']} (overhead) {pre['reason']}", pre)
+                    texts = [f"Pick up brick {b.id}", f"Drop off at goal object {g.id if g else '?'} ({pre['label']}, seen from above)"]
             self._batch_base = 0
             self.set_chain(steps=[{"n": i + 1, "text": t, "status": "pending", "detail": "", "attempts": 0}
                                   for i, t in enumerate(texts)])
@@ -1079,11 +1116,13 @@ class Chain:
                 continue
             r = self.pick(task)
             if not r["ok"]:
-                tried[b.source_id] = tried.get(b.source_id, 0) + 1
+                # out of the worker's reach: a second pass can't help (04:30: B1 was tried twice in a row, 4 s each)
+                reach = any(w in r["detail"] for w in ("out of the arm's reach", "unreachable"))
+                tried[b.source_id] = 2 if reach else tried.get(b.source_id, 0) + 1
                 failed.append(f"{b.id}: {r['detail'][:80]}")
                 continue
-            label = ""
-            if by == "class":
+            label = pre["label"] if pre else ""
+            if by == "class" and not pre:
                 rep = self.investigate(b.id, b.source_id, version=0)
                 label = rep.get("label") or rep.get("verdict") or "uncertain"
                 g = self._goal_for(cmap.get(label, cmap.get("defect", "pink")))
@@ -1319,7 +1358,8 @@ class Handler(BaseHTTPRequestHandler):
             if req.get("by", "class") not in ("class", "colour"):
                 return self.send(400, {"error": "by: class or colour"})
             ch.stop_flag = False
-            ch.cmds.put(("autosort", {"by": req.get("by", "class"), "map": req.get("map") or {}}))
+            ch.cmds.put(("autosort", {"by": req.get("by", "class"), "map": req.get("map") or {},
+                                      "keep": bool(req.get("keep", True))}))
             return self.send(202, {})
         if self.path == "/api/say":
             return self.send(*ch.say(req.get("text", ""), req.get("source", "typed")))
@@ -1401,6 +1441,9 @@ def main():
     ap.add_argument("--residual-gain", type=float, default=0.6,
                     help="--rig sort: pull s4's grasp descent toward the brick centre (0 = off; real s4 grasps closed "
                          "12 mm short in x on average, centred in sim)")
+    ap.add_argument("--sort-policy", default="s4",
+                    help="--rig sort: the script's grasp/release checkpoint: s4, grabplus (~/so101-models/"
+                         "grabplus_latest, scripts/pull_grabplus.sh --intel) or a checkpoint folder; switchable on the page")
     ap.add_argument("--sort-dir", default=None,
                     help="--rig sort: folder with smolvla_grasp_test.py and its helpers (default: home, as ~/sort_demo)")
     ap.add_argument("--sort-top", default=None, help="--rig sort-fake: the still top picture (1280x720)")

@@ -123,9 +123,75 @@ def run_release(env, t, pol, K, T, dst):
     return steps, False
 
 
-def eval_trial(env, pol, seed, scene, mode):
+GRID_KINDS = ("brick_2x2", "brick_2x4", "brick_1x2", "brick_1x4", "brick_1x2_tall", "plate_2x4", "plate_2x2",
+              "curved_2x3")
+
+
+def grid_cells(step=.04, reach=(.14, .40), y_max=.24, x_min=.08, reps=2, shift=0.0):
+    """Brick positions on a regular grid over the reachable table; each cell gets `reps` trials with different
+    kinds (cycled) and yaws. shift (m, e.g. .02): the grid moved by half a cell in x and y with its own seeds
+    (9,950,000+): a held-out grid for policies post-trained on the failed cells of the plain one."""
+    cells, k = [], 0
+    seed0 = 9_950_000 if shift else 9_900_000
+    for x in np.arange(x_min + shift, reach[1] + 1e-9, step):
+        for y in np.arange(-y_max + shift, y_max + 1e-9, step):
+            if reach[0] <= np.hypot(x, y) <= reach[1]:
+                for r_ in range(reps):
+                    cells.append((round(float(x), 3), round(float(y), 3), GRID_KINDS[k % len(GRID_KINDS)], seed0 + k))
+                    k += 1
+    return cells
+
+
+def prepare_grid(env, x, y, kind, seed, plates_on=True):
+    """Real-rig look, one upright target brick at (x, y), the three real plates at today's spots (pink pulled 3 cm
+    inward onto the sim table); release target = the nearest reachable plate. plates_on=False: the plates are
+    'invisible' drop spots (no geometry, not drawn), so cells under a plate are evaluated too."""
+    from src.sim.geometry import footprint
+    from src.sim.ik_teacher import Teacher
+    from src.sim.real_align import paint_real_appearance
+    from src.sim.twin_render import TRAIN_COLORS, twin_cfg
+    r = np.random.default_rng(seed)
+    cfg = twin_cfg(seed, cam_mode="wide")
+    cfg["table_markers"] = True
+    cfg["background"] = {"random": True, "wall_probability": 0.7}
+    cfg["bins"]["prefill_probability"] = 0.0
+    plates = [((.236, -.246), (.93, .47, .66)), ((.40, -.029), (.25, .72, .85)), ((.246, .219), (.35, .74, .36))]
+    bins = [{"kind": "plate" if plates_on else "invisible", "xy": list(xy), "radius": .09, "rim": .024, "color": list(c)}
+            for xy, c in plates]
+    col = list(TRAIN_COLORS)[int(r.integers(len(TRAIN_COLORS)))]
+    cfg["scene_spec"] = {"bricks": [{"kind": kind, "color": list(TRAIN_COLORS[col]), "xy": [x, y],
+                                     "yaw": float(r.uniform(-np.pi, np.pi))}], "bins": bins}
+    env.cfg = cfg
+    env.reset(seed=seed, options={"task": 4})
+    paint_real_appearance(env, seed)
+    t = Teacher(env)
+    t.record = False
+    info = {"seed": seed, "kind": kind, "pose": "upright", "x": x, "y": y}
+    ctx = dict(r=r, real={"bins": ["kalas"] * 3}, poses={}, t=t, brick=None, info=info)
+    b = env.rnd.bricks[0]
+    pb = env.brick_position(b.name)
+    if plates_on and any(np.linalg.norm(pb[:2] - np.asarray(xy)) < .09 + .03 for xy, _ in plates):
+        info["fail"] = "under a plate"
+        return ctx
+    tz = float(pb[2] + footprint(env, b)["vertical_extent"])
+    yw = jaw_yaw(env, t, b)
+    g = G._hover_goal(t, pb, tz, yw)
+    if g is None:
+        info["fail"] = "hover unreachable"
+        return ctx
+    dest = min(sorted(env.rnd.bins), key=lambda n: np.linalg.norm(env.rnd.bins[n][:2] - pb[:2]))
+    ctx.update(brick=b, p=pb, top_z=tz, yaw=yw, goal=g, dest=dest)
+    info["dest"] = dest
+    return ctx
+
+
+def jaw_yaw(env, t, b):
+    return G.jaw_yaw(env, t, b)
+
+
+def eval_trial(env, pol, seed, scene, mode, ctx=None):
     from src.sim.ik_teacher import min_jerk
-    ctx = G.prepare_trial(env, seed, scene)
+    ctx = ctx or G.prepare_trial(env, seed, scene)
     out = dict(ctx["info"], mode=mode, scene=scene)
     if ctx["brick"] is None:
         out["skip"] = True
@@ -234,6 +300,23 @@ def evaluate(ckpt, mode, scene, first_seed, trials, device="cpu", log=print):
             x = rows[-1]
             log(f"seed {first_seed + k} {x.get('kind')}/{x.get('pose')}: grasp {x.get('grasp_ok')} placed {x.get('placed')} "
                 f"nav {x.get('nav_pick_err_mm')}/{x.get('nav_place_err_mm')} mm {x.get('error', '')}")
+    finally:
+        env.close()
+    s = summarize(rows)
+    s["ms_per_chunk_median"] = float(np.median(pol.ms)) if pol.ms else None
+    return rows, s
+
+
+def evaluate_grid(ckpt, mode, cells, device="cpu", log=print, plates_on=True):
+    env = G.make_env()
+    pol = SkillPolicy(ckpt, device)
+    rows = []
+    try:
+        for x, y, kind, seed in cells:
+            ctx = prepare_grid(env, x, y, kind, seed, plates_on=plates_on)
+            rows.append(eval_trial(env, pol, seed, "grid", mode, ctx=ctx))
+            r_ = rows[-1]
+            log(f"grid ({x:.2f},{y:+.2f}) {kind}: grasp {r_.get('grasp_ok')} placed {r_.get('placed')} {r_.get('fail', '')}{r_.get('error', '')}")
     finally:
         env.close()
     s = summarize(rows)

@@ -117,10 +117,13 @@ def _shard(args):
 
 
 @app.function(image=gpu_render_image, gpu='L4', cpu=8.0, memory=16384, volumes={'/vol': vol}, timeout=3 * 3600, retries=1)
-def record_gpu(tag: str, shards: list, scene: str = 'lab', procs: int = 8):
+def record_gpu(tag: str, shards: list, scene: str = 'lab', procs: int = 8, grasp_mode: str = 'teacher', calm: bool = False):
     """Several shards on one L4: `procs` worker processes, each with its own MuJoCo EGL context."""
     import multiprocessing as mp
     print('EGL driver:', _egl_icd(), flush=True)
+    os.environ['SO101_GRASP_MODE'] = grasp_mode          # read by gen_skill_segments at import in the workers
+    if calm:                                             # calm teacher, grasp + release pieces only
+        os.environ.update(SO101_CALM='1', SO101_SKILLS='grasp,release')
     vol.reload()
     todo, out = [], []
     for fs, n in shards:
@@ -141,14 +144,16 @@ def record_gpu(tag: str, shards: list, scene: str = 'lab', procs: int = 8):
 
 @app.local_entrypoint()
 def record_main(trials: int = 6000, per_worker: int = 20, tag: str = 'segs6k', first_seed: int = 7_100_000,
-                tiny: bool = False, backend: str = 'gpu', scene: str = 'lab', procs: int = 8):
+                tiny: bool = False, backend: str = 'gpu', scene: str = 'lab', procs: int = 8, grasp_mode: str = 'teacher',
+                calm: bool = False):
     from collections import Counter
     if tiny:
         trials, per_worker, tag = 16, 2, tag + '_tiny'
     shards = [(first_seed + i * per_worker, per_worker) for i in range(trials // per_worker)]
     if backend == 'gpu':   # procs shards per L4 container
         groups = [shards[i:i + procs] for i in range(0, len(shards), procs)]
-        calls = record_gpu.starmap([(tag, g, scene, procs) for g in groups], order_outputs=False, return_exceptions=True)
+        calls = record_gpu.starmap([(tag, g, scene, procs, grasp_mode, calm) for g in groups], order_outputs=False,
+                                   return_exceptions=True)
         results = (r for batch in calls for r in (batch if isinstance(batch, list) else [batch]))
     else:
         results = record.starmap([(tag, fs, n, scene) for fs, n in shards], order_outputs=False, return_exceptions=True)
@@ -267,7 +272,8 @@ def prune_cameras(ckpt: Path):
     (ckpt / 'policy_preprocessor.json').write_text(json.dumps(pre, indent=2))
 
 
-def train_args(root: Path, out: str, variant: str, steps: int, batch: int, init: str, workers: int, save_every: int):
+def train_args(root: Path, out: str, variant: str, steps: int, batch: int, init: str, workers: int, save_every: int,
+               lr: float = 1e-4):
     _, cams = VARIANTS[variant]
     feats = json.loads((root / 'meta/info.json').read_text())['features']
     keys = {f'observation.images.{c}': f'observation.images.{slot}' for c, slot in cams.items()}
@@ -275,7 +281,7 @@ def train_args(root: Path, out: str, variant: str, steps: int, batch: int, init:
     ins.update({v: {'type': 'VISUAL', 'shape': feats[k]['shape']} for k, v in keys.items()})
     args = {'policy.path': init, 'policy.chunk_size': 50, 'policy.n_action_steps': 20, 'policy.max_state_dim': 32,
             'policy.max_action_dim': 32, 'policy.train_expert_only': True, 'policy.train_state_proj': True,
-            'policy.freeze_vision_encoder': True, 'policy.optimizer_lr': 1e-4, 'policy.use_amp': True,
+            'policy.freeze_vision_encoder': True, 'policy.optimizer_lr': lr, 'policy.use_amp': True,
             'policy.scheduler_decay_steps': steps, 'policy.scheduler_warmup_steps': min(500, steps),
             'policy.input_features': ins, 'rename_map': keys, 'policy.device': 'cuda', 'policy.push_to_hub': False,
             'dataset.repo_id': f'local/{root.name}', 'dataset.root': str(root), 'dataset.video_backend': 'pyav',
@@ -295,7 +301,7 @@ def fetch_s4() -> str:
 @app.function(image=train_image, gpu='H100', cpu=16.0, memory=65536, volumes={'/vol': vol}, timeout=8 * 3600,
               secrets=secrets, retries=modal.Retries(max_retries=2, initial_delay=10.0))
 def train(name: str, variant: str, steps: int, batch: int, save_every: int, run: str, workers: int = 12,
-          push: bool = True, hf_every: int = 10000):
+          push: bool = True, hf_every: int = 10000, init: str = '', lr: float = 1e-4):
     """Fine-tune from s4. Every save_every steps: the policy to /vol/runs/<run>/step_<n>/ and the full checkpoint
     (with optimizer state) to /vol/runs/<run>/resume/, so a preempted container resumes where it stopped (retries).
     HF gets every hf_every-th checkpoint and the last one (the org's storage cap, mistake 18)."""
@@ -306,10 +312,10 @@ def train(name: str, variant: str, steps: int, batch: int, save_every: int, run:
     root = Path(f'/vol/ds/{name}')
     local = Path(f'/tmp/ds/{root.name}')
     shutil.copytree(root, local, dirs_exist_ok=True)       # local disk: the volume is slow for video decoding
-    init = fetch_s4()
+    init = init or fetch_s4()          # post-train: a policy dir on the volume, e.g. /vol/runs/<run>/step_<n>
     out = f'/tmp/out_{run}'
     shutil.rmtree(out, ignore_errors=True)
-    args = train_args(local, out, variant, steps, batch, init, workers, save_every)
+    args = train_args(local, out, variant, steps, batch, init, workers, save_every, lr)
     dest = Path(f'/vol/runs/{run}')
     dest.mkdir(parents=True, exist_ok=True)
     resume = sorted((dest / 'resume').glob('[0-9]*')) if (dest / 'resume').is_dir() else []
@@ -426,6 +432,20 @@ def coverage_main(tags: str = 'sk1_real,sk1_real2,sk1_lab', per: int = 8):
     print(f'COVERAGE DONE {len(rows)} rows -> {out}', flush=True)
 
 
+@app.function(image=render_image, cpu=1.0, memory=8192, volumes={'/vol': vol}, timeout=1800)
+def trial_infos(tag: str):
+    vol.reload()
+    return [i for f in sorted(Path(f'/vol/pkl/{tag}').glob('*.pkl')) for i in pickle.loads(f.read_bytes())['infos']]
+
+
+@app.local_entrypoint()
+def infos_main(tags: str = 'ab_teacher,ab_low'):
+    out = {t: trial_infos.remote(t) for t in tags.split(',')}
+    p = LAB / 'runs' / 'skill_segments' / f'infos_{"_".join(tags.split(","))}.json'
+    p.write_text(json.dumps(out, default=str))
+    print('INFOS DONE', p, {t: len(v) for t, v in out.items()}, flush=True)
+
+
 # --------------------------------------------------------------------------------------------------------- eval
 @app.function(image=eval_image, gpu='L4', cpu=4.0, memory=16384, volumes={'/vol': vol}, timeout=3 * 3600, secrets=secrets,
               retries=1)
@@ -445,6 +465,48 @@ def evaluate(ckpt: str, mode: str, scene: str, first_seed: int, trials: int, tag
     out.write_text(json.dumps({'summary': summ, 'rows': rows}, default=str))
     vol.commit()
     return {'summary': summ, 'rows': rows}
+
+
+@app.function(image=eval_image, gpu='L4', cpu=4.0, memory=16384, volumes={'/vol': vol}, timeout=3 * 3600, secrets=secrets,
+              retries=1)
+def evaluate_grid(ckpt: str, mode: str, cells: list, tag: str, k: int, plates: bool = True):
+    import sys
+    sys.path.insert(0, R)
+    os.chdir(R)
+    _egl_icd()
+    from src.data.skill_eval import evaluate_grid as run_grid
+    out = Path(f'/vol/evals/{tag}/grid_{k:02d}.json')
+    if out.exists():
+        return json.loads(out.read_text())
+    rows, summ = run_grid(fetch_s4() if ckpt == 's4' else ckpt, mode, [tuple(c) for c in cells], device='cuda',
+                          log=lambda m: print(m, flush=True), plates_on=plates)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps({'summary': summ, 'rows': rows}, default=str))
+    vol.commit()
+    return {'summary': summ, 'rows': rows}
+
+
+@app.local_entrypoint()
+def grid_main(ckpt: str = 's4', mode: str = 'ik', shards: int = 8, tag: str = '', reps: int = 2, no_plates: bool = False,
+              shift: float = 0.0, every: int = 1):
+    """Brick-position grid eval (src/data/skill_eval.py grid_cells / prepare_grid): one upright brick per trial.
+    --no-plates: plates become invisible drop spots, so the cells under them are evaluated too.
+    Eval Budget Ban (AGENTS.md): > ~$0.50 or > 2 containers needs the owner's OK; the cheap form is
+    --shards 2 --every 2 (93 trials of which ~54 run, ~$0.45 on 2 L4s, ~15 min), comparable trial-for-trial with
+    the even-indexed trials of the existing full-grid results."""
+    import sys
+    sys.path.insert(0, str(LAB))
+    from src.data.skill_eval import grid_cells, summarize
+    cells = grid_cells(reps=reps, shift=shift)[::every]   # --every 2: half the trials, identical to the full grid's
+    tag = tag or ('s4' if ckpt == 's4' else f'{Path(ckpt).parent.name}_{Path(ckpt).name}') + f'_grid_{mode}' + \
+        ('_noplates' if no_plates else '') + (f'_shift{round(shift * 100)}' if shift else '') + (f'_every{every}' if every > 1 else '')
+    rows = []
+    for res in evaluate_grid.starmap([(ckpt, mode, cells[i::shards], tag, i, not no_plates) for i in range(shards)], order_outputs=False):
+        rows += res['rows']
+    out = LAB / 'runs' / 'skill_segments' / 'evals' / f'{tag}.json'
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps({'ckpt': ckpt, 'mode': mode, 'summary': summarize(rows), 'rows': rows}, indent=1, default=str))
+    print('GRID DONE', tag, json.dumps(summarize(rows)), flush=True)
 
 
 @app.local_entrypoint()
@@ -568,8 +630,11 @@ def pipeline_main(name: str = 'sk1', real_trials: int = 2750, lab_trials: int = 
 
 @app.local_entrypoint()
 def train_main(name: str = '', variant: str = 'hand_gr', steps: int = 20000, batch: int = 64,
-               save_every: int = 2000, tiny: bool = False, run: str = '', push: bool = True):
+               save_every: int = 2000, tiny: bool = False, run: str = '', push: bool = True, init: str = '',
+               lr: float = 1e-4):
+    """--init /vol/runs/<run>/step_<n>: post-train from that policy instead of s4 (e.g. --lr 3e-5)."""
     if tiny:
         steps, batch, save_every = 4, 4, 2
-    run = run or f'{name}_s4init_{steps // 1000}k' + ('_tiny' if tiny else '')
-    print(train.remote(name, variant, steps, batch, save_every, run, push=push and not tiny), flush=True)
+    tag = 's4init' if not init else f'from_{Path(init).parent.name}_{Path(init).name}'
+    run = run or f'{name}_{tag}_{steps // 1000}k' + ('_tiny' if tiny else '')
+    print(train.remote(name, variant, steps, batch, save_every, run, push=push and not tiny, init=init, lr=lr), flush=True)

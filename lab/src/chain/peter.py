@@ -59,7 +59,9 @@ class Peter:
             log.warning("s4 on %s failed (%s); loading on the CPU", device, exc)
             self.runner = PolicyRunner(str(checkpoint), device="cpu")
         self.horizon = int(getattr(self.runner.cfg, "n_action_steps", 20) or 20)
-        self.label = f"Peter IK -> s4 grasp -> IK carry -> s4 release ({self.horizon}/chunk)"
+        self.checkpoint = str(checkpoint)
+        self.name = m = "GRAB+" if "grabplus" in self.checkpoint else "s4"
+        self.label = f"Peter IK -> {m} grasp -> IK carry -> {m} release ({self.horizon}/chunk)"
         self.last_ms = 0
         self.calib = None
         self.release_mode, self.release_fails = "policy", 0        # the script's release_state                        # radians in and out: no follower calibration involved
@@ -179,12 +181,12 @@ class Peter:
             got = closed_at is not None and HOLD_RANGE[0] <= g <= HOLD_RANGE[1] and z > LIFTED_Z
             lift = 1000 * (float(env.brick_position(name)[2]) - z0)
             truth = held(name) if held else None
-            detail = (f"IK start {100 * self.start_height:.1f} cm over the top ({100 * start_z:.1f} cm up), s4 grasp: {'closed at %.1f cm' % (100 * z_close) if z_close is not None else 'never closed low enough'}"
+            detail = (f"IK start {100 * self.start_height:.1f} cm over the top ({100 * start_z:.1f} cm up), {self.name} grasp: {'closed at %.1f cm' % (100 * z_close) if z_close is not None else 'never closed low enough'}"
                       f", jaws {g:+.2f} rad, gripper {100 * z:.1f} cm up, brick lifted {lift:.0f} mm"
                       f" ({chunks} chunks, {self.last_ms} ms each)"
                       + ("; rescue close by script" if rescued else "") + ("; lifted by script" if lifted_by_script else ""))
             ok = got and (truth is None or truth) and lift > 15
-            return {"ok": bool(ok), "detail": ("s4 got it: " if ok else "s4 missed: ") + detail, "steps": steps,
+            return {"ok": bool(ok), "detail": (f"{self.name} got it: " if ok else f"{self.name} missed: ") + detail, "steps": steps,
                     "lift_mm": round(lift, 1), "close_err_m": getattr(self, "close_err", None) if closed_at else None,
                     "yaw": float(node["yaw"])}
         finally:
@@ -253,7 +255,7 @@ class Peter:
                 off = float(np.linalg.norm(env.brick_position(name)[:2] - plate_xy))
                 ok = off < .06
                 where = f"{1000 * off:.0f} mm from the plate centre"
-            return {"ok": ok, "detail": f"IK carry at {100 * carry:.0f} cm, released by {'s4' if how == 'policy' else 'script'}"
+            return {"ok": ok, "detail": f"IK carry at {100 * carry:.0f} cm, released by {self.name if how == 'policy' else 'script'}"
                                         f" after {steps} steps: {where}", "steps": steps}
         finally:
             t.record, t.watchdog = record, guard

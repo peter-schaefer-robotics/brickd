@@ -124,6 +124,9 @@ class Recorder:
         self.seg["actions"].append(self.t.last_command.astype(np.float32).copy())
 
     def start(self, skill):
+        if REC_SKILLS is not None and skill not in REC_SKILLS:
+            self.seg = None
+            return
         self.seg = {"skill": skill, "prompt": PROMPTS[skill], "frames": [], "actions": []}
 
     def stop(self, ok, **meta):
@@ -182,8 +185,20 @@ REACH = (0.13, 0.41)                            # m from the base: bricks and re
 TABLE = ((0.0, 0.53), (-0.27, 0.27))            # table top (sim_env table box), keep everything on it
 
 
-def real_scene(seed):
-    """(cfg, scene_spec, meta): the real rig's look with receptacles and bricks everywhere the arm reaches."""
+def load_focus(scene):
+    """scene 'focus' or 'focus:<name>' -> configs/skill_focus/<name>.json (scripts/make_skill_focus.py), else None."""
+    if not scene.startswith("focus"):
+        return None
+    import json
+    name = scene.split(":", 1)[1] if ":" in scene else "grabplus_v1"
+    return json.loads((Path(__file__).resolve().parents[2] / "configs" / "skill_focus" / f"{name}.json").read_text())
+
+
+def real_scene(seed, focus=None):
+    """(cfg, scene_spec, meta): the real rig's look with receptacles and bricks everywhere the arm reaches.
+    focus (load_focus): the first target brick is a post-train focus brick, its kind drawn from focus['kinds'] and its
+    spot near a failed grid cell (p_hot, N(0, sigma)) or anywhere in reach (p_far of it at r = focus['far']); the rest
+    of the scene as usual. Without focus the random stream is untouched (scenes stay seed-identical)."""
     from src.sim.twin_render import TRAIN_COLORS, twin_cfg
     r = np.random.default_rng([seed, 4242])
     cfg = twin_cfg(seed, cam_mode="wide")
@@ -215,14 +230,26 @@ def real_scene(seed):
     ks, ps = zip(*TARGET_KINDS)
     bricks, targets = [], []
 
-    def put(lo, hi, gap, target):
-        kind = str(r.choice(ks, p=np.asarray(ps) / sum(ps)))
+    def focus_xy():
+        hot = focus["hot_cells"]
+        if r.random() < focus["p_hot"]:
+            w = np.asarray([h[2] for h in hot], float)
+            h = hot[int(r.choice(len(hot), p=w / w.sum()))]
+            return np.asarray(h[:2], float) + r.normal(0, focus["sigma"], 2)
+        return polar(*focus["far"]) if r.random() < focus["p_far"] else polar(*REACH)
+
+    def put(lo, hi, gap, target, focused=False):
+        if focused:
+            fk, fw = zip(*focus["kinds"].items())
+            kind = str(r.choice(fk, p=np.asarray(fw) / sum(fw)))
+        else:
+            kind = str(r.choice(ks, p=np.asarray(ps) / sum(ps)))
         from src.sim.duplo import SHAPES
         half = float(np.linalg.norm(SHAPES[kind].size[:2]) / 2)
-        tight = r.random() < .35                  # owner: close to the boxes / other bricks / obstacles
+        tight = r.random() < (focus["p_tight"] if focused else .35)   # owner: close to the boxes / other bricks / obstacles
         gap = float(r.uniform(.004, .012)) if tight else gap
         for _try in range(150 if tight else 80):
-            xy = polar(lo, hi)
+            xy = focus_xy() if focused else polar(lo, hi)
             if tight and discs:                   # right next to a random receptacle or brick
                 c, cr = discs[int(r.integers(len(discs)))]
                 ang = r.uniform(0, 2 * np.pi)
@@ -236,7 +263,11 @@ def real_scene(seed):
                 bricks.append({"kind": kind, "color": list(TRAIN_COLORS[col]), "color_name": col, "xy": xy.tolist(),
                                "yaw": float(r.uniform(-np.pi, np.pi)), "tight": bool(tight)})
                 discs.append((xy, half))
-                return
+                return True
+        return False
+    focus_idx = None
+    if focus is not None:                        # the post-train target first, so it gets its spot
+        focus_idx = 0 if put(*REACH, .02, True, focused=True) else None
     for _ in range(int(r.integers(2, 9))):       # bricks everywhere in reach
         put(*REACH, .02, True)
     for _ in range(int(r.integers(0, 5))):       # and some lying around beyond it
@@ -251,7 +282,7 @@ def real_scene(seed):
     spec = {"bricks": [{k: b[k] for k in ("kind", "color", "xy", "yaw")} for b in bricks],
             "bins": [{k: b[k] for k in ("kind", "xy", "radius", "rim", "color")} for b in bins]}
     return cfg, spec, {"targets": targets, "colors": [b["color_name"] for b in bricks], "bins": [b["type"] for b in bins],
-                       "tight": [b["tight"] for b in bricks], "fills": fills}
+                       "tight": [b["tight"] for b in bricks], "fills": fills, "focus": focus_idx}
 
 
 
@@ -282,6 +313,27 @@ def fill_receptacles(env, r, real, prefer=None):
     for _ in range(15):
         env.step(env.q, observe=False)
     return len(real["fills"])
+
+
+# Grasp height. 'teacher' = the lab teacher's (TCP grasp_dz above the bounding-box centre: 17.5 mm on an upright
+# 2x2, 6 mm under its top; GRAB+ trained on it closed ever higher and the bricks slipped out after the lift).
+# 'low' (owner 2026-12-06) = like Peter's s4 demos: TCP 13 mm under the brick's top (s4 closes at ~11 mm on a 2x2),
+# never below 7.8 mm (the teacher's plate height, jaws clear of the table).
+GRASP_MODE = os.environ.get("SO101_GRASP_MODE", "teacher")
+# 'calm' teacher (owner 2026-12-06, after GRAB+ on the real arm was "aggressive / fast / random moves in between",
+# dropped "too low"): no 2 cm retry starts, the sag aim measured by an UNRECORDED probe so the recorded descent is one
+# straight line at 0.10 m/s (no corrective hops), jaws closed on a 15-frame ramp, lift at 0.10 m/s, release at rim + 8 cm
+# (was 4.5). SO101_SKILLS
+# limits which pieces are recorded (the others still run, unrecorded and unrendered).
+CALM = os.environ.get("SO101_CALM") == "1"
+REC_SKILLS = set(filter(None, os.environ.get("SO101_SKILLS", "").split(","))) or None
+
+
+def grasp_point(p, top_z, kind):
+    from src.sim.duplo import grasp_dz
+    if GRASP_MODE == "low":
+        return np.r_[p[:2], max(top_z - .013, .0078)]
+    return p + [0, 0, grasp_dz(kind)]
 
 
 P_SIDE, P_FLIP = .25, .08                       # owner 2026-12-06: bricks lying on their side (and upside down)
@@ -339,9 +391,10 @@ def prepare_trial(env, seed, scene="lab"):
 
     r = np.random.default_rng(seed + 7_000_001)
     real = None
-    if scene == "real":
+    focus = load_focus(scene)
+    if scene == "real" or focus is not None:
         from src.sim.real_align import paint_real_appearance
-        cfg, spec, real = real_scene(seed)
+        cfg, spec, real = real_scene(seed, focus)
         cfg["scene_spec"] = spec
         env.cfg = cfg
         env.reset(seed=seed, options={"task": 4})
@@ -363,7 +416,10 @@ def prepare_trial(env, seed, scene="lab"):
         if not cands:
             info["fail"] = "no target in the grasp area"
             return ctx
-    for b in [cands[k] for k in r.permutation(len(cands))]:   # the first target whose s4 start the arm can reach
+    order = [cands[k] for k in r.permutation(len(cands))]
+    if real is not None and real.get("focus") is not None:     # post-train scenes: the focus brick first
+        order.sort(key=lambda b: int(b.name.split("_")[-1]) != real["focus"])
+    for b in order:   # the first target whose s4 start the arm can reach
         pb = env.brick_position(b.name)
         tz = float(pb[2] + footprint(env, b)["vertical_extent"])
         yw = jaw_yaw(env, t, b)
@@ -381,6 +437,8 @@ def prepare_trial(env, seed, scene="lab"):
         info["filled"] = fill_receptacles(env, r, real, prefer=dest)
         info["bin_type"] = real["bins"][int(dest.split("_")[-1])]
         info["tight"] = real["tight"][int(brick.name.split("_")[-1])]
+    if real is not None and real.get("focus") is not None:
+        info["focus_target"] = int(brick.name.split("_")[-1]) == real["focus"]
     info.update(kind=brick.kind, pose=poses.get(brick.name, "upright"), dest=dest,
                 spec=env.rnd.bin_specs.get(dest, {}).get("kind"))
     return ctx
@@ -419,7 +477,7 @@ def record_trial(env, seed, *, inspect=True, scene="lab"):
             t.move(goal, yaw, grasp_open, vertical_weight=.025)
 
         # ---- grasp: Peter's recipe -----------------------------------------------------------------------------
-        if r.random() < P_WIDE_START:              # owner 2026-12-06: retry/correction demos, starts up to ~2 cm off
+        if not CALM and r.random() < P_WIDE_START:   # owner 2026-12-06: retry/correction demos, starts up to ~2 cm off
             off = np.r_[np.clip(r.normal(0, .012, 2), -.02, .02), r.uniform(-.004, .010)]
             info["wide_start"] = True
         else:                                      # Peter's s4 starts
@@ -428,15 +486,23 @@ def record_trial(env, seed, *, inspect=True, scene="lab"):
         if np.linalg.norm(env.xyz - goal) > .03:
             info["fail"] = f"start: hand {1000 * np.linalg.norm(env.xyz - goal):.0f} mm from the hover"
             return segs, info
-        rec.start("grasp")
-        t.move(goal, yaw, grasp_open, vertical_weight=.025)                                 # correct
-        gp = p + [0, 0, grasp_dz(brick.kind)]
+        gp = grasp_point(p, top_z, brick.kind)
         weight = .055
         for w in (.055, .035, .020):
             q, _ = t.solve(gp, yaw, vertical_weight=w, iterations=50)
             if t.position_error(q, gp) < .006 and not t.arm_collides(q, env.model.body(brick.name).id):
                 weight = w
                 break
+        if CALM:                                   # unrecorded probe: the loaded arm's sag 3 cm above the grasp point
+            start_xyz = env.xyz.copy()
+            pre = gp + [0, 0, .03]
+            t.follow_line(pre, yaw, grasp_open, vertical_weight=weight, speed=.1, tolerance=.012)
+            sag = env.xyz[:2] - pre[:2]
+            if np.linalg.norm(sag) > .012:
+                sag = sag / np.linalg.norm(sag) * .012
+            t.follow_line(start_xyz, yaw + 0., grasp_open, vertical_weight=.025, speed=.1, tolerance=.012)
+        rec.start("grasp")
+        t.move(goal, yaw, grasp_open, vertical_weight=.025)                                 # correct
         # Sag servo (as Peter's sorter): 3 cm above the grasp point and again at it, aim past it by the remaining
         # horizontal error (the loaded arm hangs up to ~1 cm short far out, which closed the jaws beside the brick).
         # Each correction is capped; the sag shrinks lower down, so the offset found above is halved for the descent.
@@ -450,22 +516,32 @@ def record_trial(env, seed, *, inspect=True, scene="lab"):
                 aim[:2] += step
                 t.follow_line(aim, yaw, grasp_open, vertical_weight=weight, speed=.1, tolerance=.012)
             return aim
-        pre = gp + [0, 0, .03]
-        t.follow_line(pre, yaw, grasp_open, vertical_weight=weight, speed=tc.get("descent_speed"), tolerance=.012)
-        aim = servo(pre, .012)
-        low = gp.copy()
-        low[:2] += (aim[:2] - pre[:2]) * .5
-        ok = t.follow_line(low, yaw, grasp_open, vertical_weight=weight, speed=tc.get("descent_speed"), tolerance=.012)
-        low = servo(np.r_[gp[:2], low[2]], .006)
+        if CALM:                                   # one straight recorded descent to the sag-corrected grasp point
+            low = gp.copy()
+            low[:2] -= sag * .5
+            ok = t.follow_line(low, yaw, grasp_open, vertical_weight=weight, speed=.10, tolerance=.012)
+        else:
+            pre = gp + [0, 0, .03]
+            t.follow_line(pre, yaw, grasp_open, vertical_weight=weight, speed=tc.get("descent_speed"), tolerance=.012)
+            aim = servo(pre, .012)
+            low = gp.copy()
+            low[:2] += (aim[:2] - pre[:2]) * .5
+            ok = t.follow_line(low, yaw, grasp_open, vertical_weight=weight, speed=tc.get("descent_speed"), tolerance=.012)
+            low = servo(np.r_[gp[:2], low[2]], .006)
         ok = ok or float(np.linalg.norm(env.xyz - gp)) < .012
         info["descent"] = bool(ok)
         info["sag_mm"] = round(1000 * float(np.linalg.norm(low[:2] - gp[:2])), 1)
         if ok:
+            if CALM:                               # ramped close over 15 frames (0.5 s) instead of one step to `closed`
+                q = t.command(); g0 = float(q[5])  # (a learned one-frame close made the real STS3215 slam shut)
+                for k in range(1, 16):
+                    q[5] = g0 + (closed - g0) * k / 15
+                    t.tick(q)
             t.close_on(brick, closed)
             ok = len(t.contacts(brick.name)) == 2
         z0 = float(env.brick_position(brick.name)[2])
         if ok:
-            t.follow_line(env.xyz + [0, 0, .056], None, closed, vertical_weight=.012)
+            t.follow_line(env.xyz + [0, 0, .056], None, closed, vertical_weight=.012, speed=.10 if CALM else None)
             q = t.command(); q[5] = closed
             t.hold(q, 6)
             ok = len(t.contacts(brick.name)) == 2 and env.brick_position(brick.name)[2] > z0 + .04
@@ -479,7 +555,7 @@ def record_trial(env, seed, *, inspect=True, scene="lab"):
             return segs, info
 
         # ---- scripted inspection, unrecorded --------------------------------------------------------------------
-        if inspect:
+        if inspect and not CALM:                   # calm data: grasp + release only, no station (it only drops bricks)
             insp = np.asarray(REAL_STATION if real is not None else tc.get("inspection_point", [.346, .025, .108]), float) + \
                 r.uniform(-1, 1, 3) * np.asarray(tc.get("inspection_jitter_m", [.02, .02, .008]))
             from src.sim.ik_teacher import min_jerk
@@ -525,8 +601,15 @@ def record_trial(env, seed, *, inspect=True, scene="lab"):
         # ---- release: Peter's recipe ----------------------------------------------------------------------------
         rim = float(env.rnd.bin_specs.get(dest, {}).get("rim", .014))
         rec.start("release")
-        ok = t.follow_line([*bxy, rim + .045], None, closed, vertical_weight=.008)
-        q = t.command(); q[5] = grasp_open
+        ok = t.follow_line([*bxy, rim + (.08 if CALM else .045)], None, closed, vertical_weight=.008,
+                           speed=.10 if CALM else None)
+        q = t.command()
+        if CALM:                                   # open on a 10-frame ramp, then hold
+            g0 = float(q[5])
+            for k in range(1, 11):
+                q[5] = g0 + (grasp_open - g0) * k / 10
+                t.tick(q)
+        q[5] = grasp_open
         t.hold(q, 15)
         t.follow_line([*bxy, carry], None, grasp_open, vertical_weight=.008)
         t.hold(t.command(), 10)
@@ -608,7 +691,7 @@ def main():
     ap.add_argument("--to-lerobot", nargs=2, metavar=("PICKLES", "ROOT"))
     ap.add_argument("--skills", default=",".join(SKILLS), help="skills to convert (--to-lerobot)")
     ap.add_argument("--cameras", default="wrist,top")
-    ap.add_argument("--scene", choices=("lab", "real"), default="lab")
+    ap.add_argument("--scene", default="lab", help="lab | real | focus[:<name>] (configs/skill_focus/<name>.json)")
     a = ap.parse_args()
     if a.to_lerobot:
         keep = set(a.skills.split(","))

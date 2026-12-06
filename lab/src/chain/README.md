@@ -146,7 +146,7 @@ ik_fallback, table_z_mm, twin_profile}`, `residual: {gain}`.
 
 `--rig`, `--planner rules|gemma|auto`, `--gemma-url`, `--speech`, `--bind`, `--port`, `--device` (VLA), `--detector-device`
 (YOLO: auto/cpu/npu), `--gate off|advisory|gate|approve`, `--gate-device`, `--residual-gain 0.6`, `--inspect-cls`,
-`--inspect-patchcore`, `--inspect-device`, `--sort-dir`, `--sort-top/--sort-hand` (fake stills), `--checkpoint`,
+`--inspect-patchcore`, `--inspect-device`, `--sort-policy s4|grabplus|<folder>`, `--sort-dir`, `--sort-top/--sort-hand` (fake stills), `--checkpoint`,
 `--policy`, `--fusion-samples`, `--fusion-mode`, `--armed`, `--max-step-deg 3`, `--torque-pct 50`, `--pick-budget`.
 
 ---
@@ -170,6 +170,17 @@ improving on `peter-dev`, and a fork would drift. The chain steers it from outsi
 Pick and place are **fused** into one task on this rig: the script carries right after its grasp, so it needs the
 plate with the brick. For an **inspection** or a **layout place**, the script grasps and then **pauses holding the
 brick** (inside its "GOT THE BRICK" print) until the chain has inspected it or placed it itself.
+
+**Grasp/release checkpoint: s4 or GRAB+.** The script's `-c` is chosen by the chain: `--sort-policy s4` (default),
+`grabplus` or any checkpoint folder, switchable on the page (`sort:s4`, `sort:grabplus`, each also with a scripted
+release). GRAB+ is s4 trained on (Modal run `sk1_grabplus_all_s4init_26k`: 1x2, 1x4, plates, bricks on their side,
+the whole reachable table, tight spots) with the same inputs, outputs and prompts, so the script runs it unchanged;
+sim grid eval on the same 108 trials: grasp 78 % (step 10000) vs s4 43 %. `bash scripts/pull_grabplus.sh --intel`
+pulls the newest saved step from the Modal Volume and points `~/so101-models/grabplus_latest` at it on the Intel
+laptop. The twin gate and the sim rig (`peter:smolvla/grabplus_latest`) follow the same checkpoint. Caveats: no
+OpenVINO IR for GRAB+ yet (the script falls back to PyTorch XPU, ~143 ms/chunk instead of ~51 ms); the script still
+closes only below 2 cm absolute, so tall bricks that GRAB+ grips at 2–3 cm get the rescue close; the grasp residual
+was measured on s4; not yet tried on the real arm.
 
 ### 5.2 Gemma plans, the operator decides the rules
 - Gemma sees IDs, sizes as footprints (from our 3D fits; the script's own sizes mistake 2x2 for 2x4), plates,
@@ -291,6 +302,25 @@ attempt subclass `rig_real.RigError`.
 | Inspection loop | 18 views ~34 s (fake arm); early exit on the first confirmed hit |
 
 ---
+
+## 7b. Added on the real arm, night of 2026-12-06 (GRAB+ 10k, auto-sort by class)
+
+- **Start / restart on the Intel laptop:** `bash ~/chain_grabplus10k.sh` (refuses while the arm port is held), `bash ~/chain_restart.sh`
+  (STOP, park at rest with station_shots if needed, start again; a STOP while the script waits at its loading pose does not park).
+- **Worker:** `--sort-policy s4|grabplus|<folder>`; `scripts/pull_grabplus.sh [step] --intel`. Grasp residual `/api/config {"residual":{"gain":g}}`.
+- **Plates:** one survey-pose look at the start (`SortRig._scan_once`), plate outlines remembered and persisted
+  (`~/.cache/so101-chain/plates.json`), RANSAC rim fit for half-hidden plates (`perception._rim_ransac`).
+- **Bricks:** every brick gets a planner ID: the script's finds, plus the tracker's bricks in plates and touching bricks the script
+  skips (graspable by ID: a script brick dict is injected for that task). Positions smoothed per name; 3D fits held steady per track.
+  Clusters larger than ~4 bricks are never run through.
+- **Overhead camera:** colour 1920x1080 + depth via `topcam_hires.py` (the script still gets 1280x720). Depth heights
+  (`HeightMap`) refit each brick at its measured top; textures from the full-res frame; page card "depth".
+- **Inspection:** station_capture's sag correction in the sweep; YOLO-only 3-class decision by default (`SO101_INSPECT_DECIDE=combined`
+  for PatchCore + classifier); station mask keyed on the brick's known colour; evidence per brick in
+  `~/so101-data/chain_inspections/<date>/<time>_<B#>/` (masked crops, side pictures with the crop box, frames.json, report, sheet) and
+  page card "inspect_sheet". Early decision from the overhead face textures (`pre_inspect`, >= 0.9 circle/cross skips the station).
+- **Auto-sort:** `POST /api/autosort {"by":"class","keep":true}` keeps waiting for new bricks until STOP; class map
+  clean -> green, circle -> pink, cross -> cyan, rest -> pink; lost-brick clock 5 s from the miss; unreachable bricks not retried.
 
 ## 8. Known limits
 
