@@ -54,10 +54,11 @@ TRK_CONFIRM = 3          # a new brick shows after this many sightings ...
 TRK_CONFIRM_S = 2.0      # ... within this long (a passing arm / held brick never gets there)
 TRK_KEEP_S = 8.0         # a confirmed brick not seen stays this long (a hand took it away: gone after 8 s)
 TRK_KEEP_PLATE_S = 30.0  # bricks in a plate (seen by the tracker, piled, colour flickers) stay longer
-TRK_ARM_R = 0.11         # (owner 13:30 "shows extra bricks": arm parts / cables at the gripper read as bricks)
-TRK_CONFIRM_WEAK = 6     # bricks only the chain's tracker sees (not the script's finder) or in a plate: more sightings
-TRK_CONFIRM_WEAK_S = 3.0
-TRK_SAME_M = 0.03        # same-colour match radius (was 4 cm: neighbours swapped IDs, owner 13:31)         # m: around the gripper (arm busy) nothing is created or moved; bricks there stay put (occluded)                                                               # world refresh while idle
+TRK_ARM_R = 0.10         # (owner 13:30 "shows extra bricks": arm parts / cables at the gripper read as bricks)
+TRK_CONFIRM_WEAK = 4     # bricks only the chain's tracker sees (not the script's finder) or in a plate: more sightings
+TRK_CONFIRM_WEAK_S = 2.5   # owner 13:41 "more aggressive at startup, middle between before and now" (was 6 in 3 s)
+TRK_START_S = 4.0          # the first seconds after a (re)start: every brick seen twice shows at once
+TRK_SAME_M = 0.035       # same-colour match radius (was 4 cm: neighbours swapped IDs, owner 13:31)         # m: around the gripper (arm busy) nothing is created or moved; bricks there stay put (occluded)                                                               # world refresh while idle
 
 
 def _rig_error_base():
@@ -150,6 +151,7 @@ class StableBricks:
 
     def __init__(self):
         self.tracks: list[dict] = []
+        self.t0 = None
 
     def drop_near(self, xy, r=0.05):
         if xy is not None:
@@ -159,6 +161,9 @@ class StableBricks:
     def update(self, dets: list, now: float, arm_xy=None) -> list:
         """dets: [(brick dict with xy/colour, size)] -> the same shape, stable."""
         arm_xy = None if arm_xy is None else np.asarray(arm_xy, float)[:2]
+        if self.t0 is None:
+            self.t0 = now
+        start = now - self.t0 < TRK_START_S
         near_arm = lambda xy: arm_xy is not None and np.hypot(*(np.asarray(xy, float) - arm_xy)) < TRK_ARM_R
         dets = [d for d in dets if not near_arm(d[0]["xy"])]
         used_t, used_d = set(), set()
@@ -176,7 +181,7 @@ class StableBricks:
                 t["b"], t["size"], t["last"] = {**b, "xy": t["xy"]}, size or t["size"], now
                 t["hits"] += 1
                 t["weak"] = t["weak"] and bool(b.get("tracker") or b.get("in_plate"))
-                if t["hits"] >= (TRK_CONFIRM_WEAK if t["weak"] else TRK_CONFIRM):
+                if t["hits"] >= (2 if start else TRK_CONFIRM_WEAK if t["weak"] else TRK_CONFIRM):
                     t["ok"] = True
                 used_t.add(ti)
                 used_d.add(di)
