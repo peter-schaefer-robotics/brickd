@@ -160,6 +160,9 @@ th{color:var(--muted);font-weight:500}
     <span class="spacer"></span>
     <button id="newscene" title="New random scene with the shapes and colours set in the Debug card">↻ New scene</button>
     <button id="samescene" title="Rebuild the current scene (same seed)">Reset scene</button>
+    <button id="sortclass" title="No text: pick every free brick, inspect it (PatchCore + mark classifier) and drop it by class: clean -> green, circle -> cyan, cross / other defect -> pink">Sort all: class</button>
+    <button id="separate" title="Run the closed gripper through touching bricks (clusters, outlined orange on the planner picture) so they can be picked one by one">Separate clusters</button>
+    <button id="sortcolour" title="No text, fastest: every free brick into the plate of its colour (green -> green, blue -> cyan, the rest -> pink), no inspection">Sort all: colour</button>
     <a class="muted" href="/api/session.jsonl" target="_blank" rel="noopener">session log</a>
     <button id="teleop" hidden title="Manual takeover: the leader arm drives the follower (live rig)">Teleop</button>
     <button id="torque" hidden title="Servo torque of the real follower (live rig only, owner present)">Torque OFF</button>
@@ -192,6 +195,20 @@ th{color:var(--muted);font-weight:500}
         <h2>What the planner sees <span class="r muted" id="worldinfo"></span></h2>
         <div class="views">
           <div class="view"><span class="cap">overhead view with IDs (planner input)</span><img data-frame="overlay" alt="overhead view with brick and goal IDs"></div>
+        </div>
+      </div>
+      <div class="card">
+        <h2>What the tracker sees <span class="r muted">3D box fits, plate rims, drift · about 1/s</span></h2>
+        <div class="views">
+          <div class="view"><span class="cap">top camera: fitted 3D bricks (physical camera), plate rims, track IDs</span><img data-frame="fits" alt="tracker 3D fits" hidden><div class="ph">appears once the tracker has seen the table</div></div>
+        </div>
+        <h2 style="margin-top:10px">Brick textures <span class="r muted">top / long / short face per tracked brick</span></h2>
+        <div class="views">
+          <div class="view"><span class="cap">unwrapped faces (median of the best views)</span><img data-frame="textures" alt="brick textures" hidden><div class="ph">fills in as bricks are seen from enough angles</div></div>
+        </div>
+        <div class="thumbs" style="margin-top:10px">
+          <div class="view"><span class="cap">twin rehearsal (try in sim)</span><img data-frame="twin" alt="twin rehearsal" hidden><div class="ph">appears with the first rehearsal</div></div>
+          <div class="view"><span class="cap">inspection crop (side camera)</span><img data-frame="p_inspect" alt="inspection crop" hidden><div class="ph">appears with the first IK investigate</div></div>
         </div>
       </div>
       <div class="card">
@@ -490,6 +507,13 @@ async function resetScene(seed) {
   toast("Could not reset: the chain is still busy.");
 }
 $("newscene").onclick = () => resetScene("");
+async function autosort(by) {
+  const r = await post("/api/autosort", {by});
+  if (!r.ok) toast(r.body.error || "busy");
+}
+$("sortclass").onclick = () => autosort("class");
+$("sortcolour").onclick = () => autosort("colour");
+$("separate").onclick = async () => { const r = await post("/api/separate", {}); if (!r.ok) toast(r.body.error || "busy"); };
 $("samescene").onclick = () => resetScene(S ? S.config.seed : "");
 $("reset").onclick = async () => {
   const r = await post("/api/reset", {seed: $("seed").value, count: $("count").value || 4, shapes: $("shapes").value, colors: $("colors").value});

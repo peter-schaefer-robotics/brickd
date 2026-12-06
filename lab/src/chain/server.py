@@ -20,7 +20,7 @@ import traceback
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from queue import Queue
+from queue import Empty, Queue
 
 import cv2
 import numpy as np
@@ -68,6 +68,10 @@ try:                                   # the real rig's halt counts as a stop
 except Exception:                      # pragma: no cover
     class _Halted(Exception):
         pass
+
+
+class _GateVeto(Exception):
+    """The twin rehearsal did not finish the task and the gate is in 'gate' mode: the real worker does not run."""
 
 
 class AttemptAborted(Exception):
@@ -123,11 +127,25 @@ class SimRig:
     fuse_pick_place = True           # the sim policy was trained on the combined prompt
     fps = 30
 
-    def __init__(self, on_step):
+    def __init__(self, on_step, args=None):
         self.on_step = on_step
         self.env = self.ex = self.view = self.ids = None
         self.z0: dict[str, float] = {}
         self.target: str | None = None        # simulator name of the brick the current task is about
+        # A VLA can drive the sim scene as well: any LeRobot checkpoint under ~/so101-models, switched on the page.
+        from src.chain.rig_real import find_checkpoints
+        self.device = getattr(args, "device", None) or "xpu"
+        self.replan = int(getattr(args, "vla_replan", 0) or 0)    # 0 = the checkpoint's own n_action_steps
+        self.checkpoints = find_checkpoints()
+        self.policy, self._ckpt = None, None              # policy None = the scripted IK stand-in
+        self.peter = None                                 # Peter's IK -> s4 grasp -> IK -> s4 release (src/chain/peter.py)
+        self.stage_backends = {"policy": ("ik-standin", "scripted IK (stand-in)")}
+        ck = getattr(args, "checkpoint", None)
+        if ck:
+            p = Path(ck)
+            self.checkpoints = {p.parent.name: p, **self.checkpoints}
+            if getattr(args, "policy", "auto") != "ik":
+                self.set_policy(f"ckpt:{p.parent.name}")
 
     @staticmethod
     def random_seed() -> int:
@@ -141,6 +159,60 @@ class SimRig:
     COLORS = {"train": None,                                   # red, blue, yellow, green (sim_env.yaml)
               "all": [[0.8, 0.07, 0.07], [0.06, 0.38, 0.85], [0.95, 0.75, 0.06], [0.07, 0.65, 0.2], [0.95, 0.5, 0.1],
                       [0.5, 0.2, 0.6], [0.95, 0.5, 0.7], [0.1, 0.7, 0.85], [0.9, 0.9, 0.9], [0.45, 0.3, 0.15]]}
+
+    # ---- VLA on the sim scene ---------------------------------------------------------------------------
+    def policy_options(self) -> list[tuple[str, str, bool, str]]:
+        """(id, label, ready, what is missing) for the page's Policy card."""
+        from src.chain.peter import S4
+        opts = [("ik-standin", "scripted IK (stand-in)", True, "")]
+        for name in self.checkpoints:
+            opts.append((f"ckpt:{name}", f"VLA {name}", True, ""))
+        if S4 in self.checkpoints:
+            opts.append((f"peter:{S4}", "Peter: IK -> s4 grasp -> IK carry -> s4 release", True, ""))
+        return opts
+
+    def set_policy(self, pid: str) -> str:
+        """Switch the sim policy. One model in memory at a time; loading a checkpoint can take a minute."""
+        from src.chain.rig_real import LeRobotChunkPolicy, RigError
+        self.peter = None
+        if pid.startswith("peter:") and pid[6:] in self.checkpoints:
+            from src.chain.peter import Peter
+            self.policy, self._ckpt = None, None
+            self.peter = Peter(str(self.checkpoints[pid[6:]]), self.device)
+            self.stage_backends["policy"] = (pid, self.peter.label)
+            return self.peter.label
+        if pid == "ik-standin":
+            self.policy, self._ckpt = None, None
+            self.stage_backends["policy"] = ("ik-standin", "scripted IK (stand-in)")
+            return "scripted IK (stand-in)"
+        if pid.startswith("ckpt:") and pid[5:] in self.checkpoints:
+            self.policy = None                           # free the old model before loading the next
+            self._ckpt = None                            # a failed load must not leave the old label on the card
+            self.stage_backends["policy"] = ("ik-standin", "scripted IK (stand-in)")
+            import gc
+            gc.collect()
+            name = pid[5:]
+            self.policy = LeRobotChunkPolicy(str(self.checkpoints[name]), self.device)
+            self._ckpt = name
+            self.stage_backends["policy"] = (f"ckpt:{name}", self.policy.label)
+            return self.policy.label
+        raise RigError(f"unknown policy {pid}")
+
+    def _vla_pick(self, task, budget: int) -> dict:
+        """Closed loop in the MuJoCo scene through the shared src/chain/sim_vla.py (views, joint units, prompt and
+        horizon per checkpoint; the twin rehearsal of the real rig uses the same code)."""
+        from src.chain.sim_vla import rollout
+        e, name = self.env, task["brick_source"]
+        dst_xy = None
+        g = next((x for x in self.ids.goals if x.id == task.get("goal")), None)
+        if g is not None:
+            try:
+                dst_xy = np.asarray(e.bin_position(g.name)[:2], float).copy()
+            except Exception:                            # a goal without a sim body: run without the circle
+                dst_xy = None
+        r = rollout(e, self.policy, self._ckpt, name, dst_xy, budget, self.held,
+                    z0=self.z0.get(name, float(e.brick_position(name)[2])), replan=self.replan)
+        return {"ok": r["ok"], "detail": r["detail"]}
 
     def reset(self, seed: int, count: int, shapes="box", colors="train"):
         from src.orchestrator.executor import SimIKExecutor
@@ -230,6 +302,15 @@ class SimRig:
             return {"ok": False, "detail": "policy did not move (injected stall)"}
         if fault == "miss" and strategy != "scripted_ik":
             return self._miss(task)
+        if self.peter is not None and strategy != "scripted_ik":
+            name = task["brick_source"]
+            z0 = self.z0.get(name, float(self.env.brick_position(name)[2]))
+            r = self.peter.grasp(self.env, self.ex.t, name, self.held, z0)
+            if r["ok"]:
+                self.ex.held, self.ex.lift_ref[name] = name, z0
+            return {"ok": r["ok"], "detail": r["detail"]}
+        if self.policy is not None and strategy != "scripted_ik":
+            return self._vla_pick(task, budget)
         return self.ex.pick(task)
 
     def _miss(self, task) -> dict:
@@ -247,6 +328,14 @@ class SimRig:
         return {"ok": False, "detail": "jaws closed above the brick (injected miss)"}
 
     def place(self, task) -> dict:
+        if self.peter is not None and self.ex.held == task["brick_source"]:
+            g = next((x for x in self.ids.goals if x.id == task.get("goal")), None)
+            src = getattr(g, "source_id", None) if g is not None else None          # the sim body (bin_good, ...)
+            name = src if src in self.env.rnd.bins else None
+            xy = self.env.bin_position(name)[:2] if name else np.asarray(task["goal_xyz"][:2], float)
+            r = self.peter.carry_release(self.env, self.ex.t, task["brick_source"], xy, name)
+            self.ex.held = None
+            return {"ok": r["ok"], "detail": r["detail"]}
         return self.ex.place(task)
 
     def investigate(self, *a, **k) -> dict:
@@ -275,7 +364,14 @@ class Chain:
         self.wd = PickWatchdog(WatchdogConfig(pick_budget_steps=args.pick_budget))
         kind = getattr(args, "rig", "sim")
         if kind == "sim":
-            self.rig = SimRig(self._on_step)
+            self.rig = SimRig(self._on_step, args)
+        elif kind in ("sort", "sort-fake"):  # Peter's sort demo script as the worker (src/chain/rig_sort.py)
+            from src.chain.rig_sort import SortRig
+            self.rig = SortRig(self._on_step, script_dir=args.sort_dir, fake=kind == "sort-fake", device=args.device,
+                               top_still=args.sort_top, hand_still=args.sort_hand,
+                               inspect_cls=args.inspect_cls, inspect_patchcore=args.inspect_patchcore,
+                               detector_device=args.detector_device, inspect_device=args.inspect_device,
+                               residual_gain=args.residual_gain)
         else:                            # replay | dry | live: the real-rig path (src/chain/rig_real.py)
             from src.chain.rig_real import RealRig
             self.rig = RealRig(self._on_step, source=kind, session=args.session, episode=args.episode,
@@ -284,9 +380,22 @@ class Chain:
                                side_cutout=not args.no_side_cutout, armed=args.armed, max_step_deg=args.max_step_deg,
                                torque_pct=args.torque_pct, force_calib=args.force_calib)
         self.wd.cfg.ladder = tuple(self.rig.ladder)
+        self.fusion = None
+        self._gate_worker = None
+        if hasattr(self.rig, "fusion") or hasattr(self.rig, "gate_state"):
+            # IK + VLA fusion (moves rehearsed in a physics twin, src/chain/fusion.py) and the generic
+            # "try in sim, run in real" gate in front of any worker that reports gate_state()
+            from src.chain.fusion import Fusion
+            self.fusion = Fusion(self._twin_frame, self._twin_report, lambda: self.stop_flag,
+                                 samples=getattr(args, "fusion_samples", 3), mode=getattr(args, "fusion_mode", "auto"))
+            if hasattr(self.rig, "fusion"):
+                self.rig.fusion = self.fusion
         self._arm_status = self.rig.arm_status() if hasattr(self.rig, "arm_status") else None
         if self.rig.pick_budget and args.pick_budget == 250:
             self.wd.cfg.pick_budget_steps = self.rig.pick_budget
+        if kind in ("sort", "sort-fake"):
+            self.wd.cfg.attempt_limit_steps = 10 ** 6
+        self._wd_base = (self.wd.cfg.pick_budget_steps, self.wd.cfg.attempt_limit_steps)
         self.task = None                 # task the watchdog is watching
         self.steps_in_attempt = 0
         self.faults: list[str] = []
@@ -314,6 +423,10 @@ class Chain:
                        for s, label, bs in stages],
             "chat": [], "chain": {"instruction": "", "planner": "", "steps": [], "status": ""}, "watchdog": self.wd.to_json(),
             "live": {}, "world": {}, "scene": {}, "frames": {}, "arm": self._arm_status,
+            "rehearsal": self.fusion.to_json() if self.fusion else None,
+            "gate": {"mode": getattr(args, "gate", "advisory") if hasattr(self.rig, "gate_state") else "off",
+                     "samples": 1, "available": hasattr(self.rig, "gate_state"), "worker": "sort demo in the twin (peter.py s4)",
+                     "record": []},
             "config": {"realtime": True, "seed": args.seed if kind == "sim" else args.episode, "count": args.count,
                        "mixed": False, "shapes": "box", "colors": "train", "faults": [],
                        "gemma_url": args.gemma_url, "publish_every": 3, "review_speech": False},
@@ -380,6 +493,100 @@ class Chain:
                            "quadrants": [{"id": q.id, "name": q.name} for q in ids.quadrants]}
         self.publish(**kw)
 
+    # ---- IK + VLA fusion: the twin's rehearsals ------------------------------------------------------------
+    def _twin_frame(self, rgb):
+        """A rehearsal frame: shown live as frame 'twin' (the rehearsal itself runs faster than real time)."""
+        with self.lock:
+            rev = self.state["rev"] + 1
+        self.frames["twin"] = (rev, jpeg(rgb, 75))
+        self.publish(frames={k: v[0] for k, v in self.frames.items()})
+
+    def _twin_report(self, att=None):
+        if att is not None:
+            last = getattr(att, "_reported", None)
+            if att.status != last:
+                att._reported = att.status
+                text = {"rehearsing": f"rehearsal {att.id}: {att.phase} {att.brick} with {att.strategy} in the twin",
+                        "waiting": f"rehearsal {att.id} reached the goal in the twin: approve it to play it on the arm",
+                        "executed": f"rehearsal {att.id} ({att.strategy}) is played on the arm"}.get(
+                    att.status, f"rehearsal {att.id} {att.status}: {att.real or att.detail}")
+                self.event("policy", "rehearsal", text, att.to_json())
+                if att.status == "waiting":
+                    self.chat("robot", f"Rehearsal {att.id} ({att.strategy}) worked in the twin. Approve it to run it on the arm.",
+                              {"ask": True})
+                if att.status in ("rehearsing", "reached", "failed", "executed"):
+                    self.stage("policy", status="active", detail=text)
+        self.publish(rehearsal=self.fusion.to_json())
+
+    # ---- try in sim, run in real (generic gate in front of the rig's worker) --------------------------------
+    def _gate(self, task):
+        """Rehearse the task in the twin with the sim twin of the worker before the real worker runs. -> {ok, detail}
+        or None when the gate is off. Modes: advisory (always run, show and log the twin's verdict), gate (run only
+        a task the twin finished), approve (a finished rehearsal waits for the operator)."""
+        g = self.state["gate"]
+        if self.fusion is None or g["mode"] == "off" or not hasattr(self.rig, "gate_state"):
+            return None
+        from src.chain.fusion import Stop
+        try:
+            if self._gate_worker is None:
+                from src.chain.peter import S4, Peter
+                from src.chain.rig_real import find_checkpoints
+                # the same checkpoint the real worker loads (the sort script's own lookup), else ~/so101-models
+                path = (getattr(self.rig, "gate_checkpoint", lambda: None)() or find_checkpoints().get(S4))
+                if path is None:
+                    raise RuntimeError(f"no {S4} checkpoint under ~/so101-models")
+                self.stage("policy", status="active", detail="loading the sim twin of the worker (s4) for the gate…")
+                self._gate_worker = Peter(str(path), getattr(self.args, "gate_device", "cpu"))
+            world, q = self.rig.gate_state()
+            sub = dict(task)
+            if not any(b.get("name") == task.get("brick_source") for b in world.get("bricks", [])):
+                sub["brick_source"] = None
+            self.stage("policy", status="active", detail=f"twin: rehearsing {task['brick']}" +
+                       (f" -> {task['goal']}" if task.get("goal") else ""))
+            plan = self.fusion.rehearse_pick(world, q, sub, peter=self._gate_worker, samples=int(g["samples"]),
+                                             ik_fallback=False)
+            ok, detail, att = plan.ok, plan.detail, plan.attempt
+            pick_ok, place_ok = plan.ok, None
+            if ok and task.get("goal_xyz") is not None:
+                place = self.fusion.rehearse_place(sub)
+                place_ok = place.ok
+                ok, detail, att = place.ok, detail + " | " + place.detail, place.attempt or att
+            if ok and g["mode"] == "approve" and att is not None:
+                self.fusion.mode = "approve"
+                try:
+                    if not self.fusion.wait_approval(att):
+                        return {"ok": False, "detail": "the operator rejected the rehearsal"}
+                finally:
+                    self.fusion.mode = "auto"
+        except Stop:
+            raise StopRequested()
+        except Exception as exc:                     # a broken twin never blocks the real worker
+            log.exception("gate")
+            self.event("policy", "gate", f"twin rehearsal failed ({type(exc).__name__}: {exc}); running the worker anyway")
+            return None
+        self.event("policy", "gate", f"twin {'finished' if ok else 'did NOT finish'} {task['brick']}: {detail}")
+        return {"ok": ok, "detail": detail, "pick_ok": pick_ok, "place_ok": place_ok}
+
+    def _gate_record(self, task, gate, result):
+        """Calibration of the gate: what the twin said against what the real worker did."""
+        g = dict(self.state["gate"])
+        rec = {"brick": task["brick"], "goal": task.get("goal"), "twin_pick": gate.get("pick_ok"),
+               "twin_place": gate.get("place_ok"), "real_pick": result["ok"]}
+        g["record"] = (g["record"] + [rec])[-50:]
+        agree = sum(r["twin_pick"] == r["real_pick"] for r in g["record"])
+        g["agreement"] = f"pick {agree}/{len(g['record'])}"
+        self.publish(gate=g)
+        self.event("policy", "gate", f"twin pick {'yes' if gate.get('pick_ok') else 'no'}"
+                   + ("" if gate.get("place_ok") is None else f", twin place {'yes' if gate['place_ok'] else 'no'}")
+                   + f"; real pick {'ok' if result['ok'] else 'failed'} (agreement so far {g['agreement']})", rec)
+
+    def _fusion_budget(self, on: bool):
+        """A rehearsed move is played whole: its pick may need more steps than a policy run is given."""
+        pick, limit = self._wd_base
+        self.wd.cfg.pick_budget_steps = max(pick, 700) if on else pick
+        self.wd.cfg.attempt_limit_steps = max(limit, 1100) if on else limit
+        self.publish(watchdog=self.wd.to_json())
+
     # ---- every control step of the rig -------------------------------------------------------------------
     def _on_step(self):
         if self.stop_flag:
@@ -412,6 +619,12 @@ class Chain:
 
     def pick(self, task) -> dict:
         idx = self._run_steps(task, "first")
+        steps = self.state["chain"]["steps"]
+        last = self._run_steps(task, "last")
+        # an inspection follows this pick: a worker that carries right after its grasp (the sort demo) must hold
+        # the brick and wait for the drop-off Gemma picks from the report
+        nxt = steps[last + 1]["text"].lower() if last + 1 < len(steps) else ""
+        task["hold"] = bool(not task.get("goal") and (nxt.startswith("ik investigate") or nxt.startswith("drop off at place")))
         self._highlight = {task["brick"]: (60, 255, 90), **({task["goal"]: (80, 140, 255)} if task.get("goal") else {})}
         self.task = task
         strategy = self.wd.start_task(f"{task['brick']}" + (f" -> {task['goal']}" if task.get("goal") else ""))
@@ -428,13 +641,21 @@ class Chain:
             self.event("policy", "attempt", f"attempt {n} ({strategy}) on {task['brick']}" + (f", injected fault: {fault}" if fault else ""),
                        {"task": task, "strategy": strategy})
             t0 = time.perf_counter()
+            gate = self._gate(task) if strategy != "scripted_ik" and not fault else None
             try:
+                if gate is not None and not gate["ok"] and self.state["gate"]["mode"] == "gate":
+                    raise _GateVeto(gate["detail"])
                 result = self.rig.attempt_pick(task, strategy, fault, self.wd.cfg.pick_budget_steps)
+                if gate is not None:
+                    self._gate_record(task, gate, result)
+            except _GateVeto as exc:
+                result = {"ok": False, "detail": f"not run on the arm: {exc}", "by": "gate"}
+                self.event("policy", "gate", f"the twin vetoed {task['brick']}: {exc}")
             except AttemptAborted as exc:
                 result = {"ok": False, "detail": str(exc), "by": "watchdog"}
                 self.event("watchdog", "abort", f"attempt {n} stopped: {exc}", {"steps": self.steps_in_attempt})
             except RuntimeError as exc:
-                if type(exc).__name__ != "RigError":
+                if not any(c.__name__ == "RigError" for c in type(exc).__mro__):   # SortError etc. are rig errors too
                     raise
                 result = {"ok": False, "detail": f"rig: {exc}"}
                 self.event("arm", "error", str(exc))
@@ -475,8 +696,27 @@ class Chain:
             if moved > 3:
                 self.event("watchdog", "refreeze", f"{task['brick']} moved {moved:.0f} mm; crosshair re-frozen at its new position")
 
+    def _goal_now(self, task):
+        """Bowls and plates move: before a drop-off, look again and take the goal's position now (by its ID)."""
+        if not task.get("goal") or not str(task["goal"]).startswith("G"):
+            return
+        try:
+            self.rig.refresh(self.rig.ids)
+        except Exception as exc:                 # a refresh is optional; never fail the place on it
+            log.warning("goal refresh: %s", exc)
+            return
+        g = next((x for x in self.rig.ids.goals if x.id == task["goal"]), None)
+        if g is None or task.get("goal_xyz") is None:
+            return
+        moved = 1000 * float(np.linalg.norm(np.asarray(g.xyz[:2], float) - np.asarray(task["goal_xyz"][:2], float)))
+        if moved > 10:
+            self.event("world", "goal_moved", f"{task['goal']} moved {moved:.0f} mm since the plan: dropping at its new place")
+        task["goal_xyz"] = [round(float(v), 4) for v in g.xyz[:3]]
+        task["goal_source"] = g.source_id
+
     def place(self, task) -> dict:
         idx = self._run_steps(task, "last")
+        self._goal_now(task)
         self.step_status(idx, "running", "carrying")
         self.task = task
         while True:
@@ -484,7 +724,7 @@ class Chain:
             try:
                 result = self.rig.place(task)
             except RuntimeError as exc:
-                if type(exc).__name__ != "RigError":
+                if not any(c.__name__ == "RigError" for c in type(exc).__mro__):   # SortError etc. are rig errors too
                     raise
                 self.event("arm", "error", str(exc))
                 result = {"ok": False, "detail": f"rig: {exc}"}
@@ -730,7 +970,15 @@ class Chain:
         if self.backend("plan") in ("gemma", "auto"):
             self.warm_gemma()
         while True:
-            cmd, arg = self.cmds.get()
+            try:
+                cmd, arg = self.cmds.get(timeout=1.0)
+            except Empty:                    # idle: keep the live cameras and the tracker view current on the page
+                if getattr(self.rig, "live_frames", False) and self.state["phase"] in ("idle", "asking"):
+                    try:
+                        self.refresh_views()
+                    except Exception:
+                        log.exception("idle refresh")
+                continue
             self.stop_flag = False
             try:
                 if cmd == "reset":
@@ -739,6 +987,7 @@ class Chain:
                     t0 = time.perf_counter()
                     try:
                         label = self.rig.set_policy(arg)
+                        self._fusion_budget(str(arg).startswith("fusion:"))
                         self.stage("policy", backend=arg, status="ok", detail=label,
                                    latency_ms=round((time.perf_counter() - t0) * 1000))
                         self.event("policy", "backend", f"policy -> {label} ({time.perf_counter() - t0:.1f} s)")
@@ -749,6 +998,16 @@ class Chain:
                     self.publish(phase="idle")
                 elif cmd == "say":
                     self.run_instruction(arg)
+                elif cmd == "autosort":
+                    self.run_autosort(arg)
+                elif cmd == "separate":
+                    self.stage("arm", status="active", detail="running through touching bricks")
+                    r = self.rig.separate(arg)
+                    self.event("arm", "separate", r["detail"], r)
+                    self.chat("robot", ("Separated: " if r["ok"] else "Could not separate: ") + r["detail"])
+                    self.stage("arm", status="idle", detail=r["detail"][:80])
+                    time.sleep(2.0)
+                    self.refresh_views()
             except (StopRequested, _Halted):
                 self._needs_home = True
                 self.chat("system", "Stopped.")
@@ -761,6 +1020,91 @@ class Chain:
                     if s["status"] == "active":
                         self.stage(s["id"], status="error", detail=f"{type(exc).__name__}: {exc}")
                 self.publish(phase="idle")
+
+    # ---- auto-sort: no text, no planner, every free brick into its plate as fast as the worker goes ---------
+    AUTOSORT_CLASS = {"clean": "green", "circle": "cyan", "cross": "pink", "defect": "pink", "uncertain": "pink"}
+    AUTOSORT_COLOUR = {"green": "green", "blue": "cyan"}            # the sort demo's own rule; the rest -> pink
+
+    def _goal_for(self, want: str):
+        """A goal by ID (G2) or plate colour (cyan also matches blue)."""
+        ids = self.rig.ids
+        w = str(want or "").strip()
+        g = next((x for x in ids.goals if x.id.lower() == w.lower()), None)
+        if g is None:
+            alias = {"cyan": ("cyan", "blue"), "blue": ("blue", "cyan")}.get(w.lower(), (w.lower(),))
+            g = next((x for x in ids.goals if (x.color or "").lower() in alias), None)
+        return g
+
+    def run_autosort(self, cfg: dict):
+        by = cfg.get("by", "class")
+        cmap = {**self.AUTOSORT_CLASS, **(cfg.get("map") or {})}
+        self.pending, t0, done, failed, tried = None, time.time(), [], [], {}
+        sweeps = 0
+        self.set_chain(instruction=f"auto-sort all bricks by {by}", planner="auto-sort", status="running", steps=[])
+        self.chat("system", f"Auto-sort by {by}: " + (", ".join(f"{k} -> {v}" for k, v in cmap.items()) if by == "class"
+                  else "green -> green, blue -> cyan, the rest -> pink") + ". STOP ends it.")
+        self.publish(phase="running")
+        self.stage("plan", status="ok", backend=self.backend("plan"), detail=f"auto-sort by {by} (no planner)")
+        while True:
+            ids = self.rig.ids
+            free = [b for b in ids.bricks if b.pickable and tried.get(b.source_id, 0) < 2]   # a second pass for misses
+            if not free and getattr(self.rig, "clusters", None) and sweeps < 3:
+                # touching bricks the worker can't grasp one by one: run through them, look again, go on
+                r = self.rig.separate()
+                sweeps += 1
+                self.event("arm", "separate", r["detail"], r)
+                self.chat("robot", "Touching bricks: " + r["detail"])
+                time.sleep(3.0)
+                continue
+            if not free:
+                break
+            b = min(free, key=lambda x: float(np.hypot(x.xyz[0] - 0.28, x.xyz[1])))
+            if by == "colour":
+                g = self._goal_for(self.AUTOSORT_COLOUR.get((b.color or "").lower(), "pink"))
+                texts = [f"Pick up brick {b.id}", f"Drop off at goal object {g.id if g else '?'}"]
+            else:
+                g = None
+                texts = [f"Pick up brick {b.id}", "IK investigate", "Drop off at goal object (by the inspection)"]
+            self._batch_base = 0
+            self.set_chain(steps=[{"n": i + 1, "text": t, "status": "pending", "detail": "", "attempts": 0}
+                                  for i, t in enumerate(texts)])
+            task = {"kind": "vla", "skill": "pick_place" if g is not None else "pick", "prompt": None, "brick": b.id,
+                    "brick_source": b.source_id, "brick_xyz": [float(v) for v in b.xyz[:3]],
+                    "goal": g.id if g is not None else None, "goal_source": g.source_id if g is not None else None,
+                    "goal_xyz": [float(v) for v in g.xyz[:3]] if g is not None else None, "params": {},
+                    "steps": [1, 2] if g is not None else [1]}
+            if by == "colour" and g is None:
+                tried[b.source_id] = 1
+                failed.append(f"{b.id} (no plate for {b.color})")
+                continue
+            r = self.pick(task)
+            if not r["ok"]:
+                tried[b.source_id] = tried.get(b.source_id, 0) + 1
+                failed.append(f"{b.id}: {r['detail'][:80]}")
+                continue
+            label = ""
+            if by == "class":
+                rep = self.investigate(b.id, b.source_id, version=0)
+                label = rep.get("label") or rep.get("verdict") or "uncertain"
+                g = self._goal_for(cmap.get(label, cmap.get("defect", "pink")))
+                if g is None:
+                    g = next(iter(ids.goals), None)
+                steps = [dict(s) for s in self.state["chain"]["steps"]]
+                steps[2]["text"] = f"Drop off at goal object {g.id} ({label})"
+                self.set_chain(steps=steps)
+                task = {**task, "skill": "place", "goal": g.id, "goal_source": g.source_id,
+                        "goal_xyz": [float(v) for v in g.xyz[:3]], "steps": [3]}
+            p = self.place(task)
+            (done if p["ok"] else failed).append(f"{b.id}" + (f" {label}" if label else "") + f" -> {task['goal']}"
+                                                 + ("" if p["ok"] else f" ({p['detail'][:60]})"))
+            tried[b.source_id] = 2                   # sorted (or its drop failed): not again
+        took = time.time() - t0
+        self.set_chain(status="done")
+        self.chat("robot", f"Auto-sort done in {took:.0f} s: {len(done)} sorted" + (f" ({', '.join(done)})" if done else "")
+                  + (f"; not sorted: {'; '.join(failed)}" if failed else "") + ".")
+        self.event("chain", "autosort", f"{len(done)} sorted, {len(failed)} not, {took:.0f} s",
+                   {"done": done, "failed": failed, "by": by, "map": cmap})
+        self.publish(phase="idle")
 
     # ---- requests from the page -------------------------------------------------------------------------
     def say(self, text: str, source="typed") -> tuple[int, dict]:
@@ -811,6 +1155,22 @@ class Chain:
         if req.get("clear_faults"):
             self.faults.clear()
         cfg["faults"] = list(self.faults)
+        if isinstance(req.get("residual"), dict) and hasattr(self.rig, "residual_gain"):
+            self.rig.residual_gain = float(np.clip(float(req["residual"].get("gain", self.rig.residual_gain)), 0.0, 1.0))
+            self.event("policy", "config", f"grasp residual gain {self.rig.residual_gain:.2f} (0 = off)")
+            self.publish(config={**self.state["config"], "residual_gain": self.rig.residual_gain})
+        if isinstance(req.get("gate"), dict):
+            gg = dict(self.state["gate"])
+            if req["gate"].get("mode") in ("off", "advisory", "gate", "approve") and gg.get("available"):
+                gg["mode"] = req["gate"]["mode"]
+            if "samples" in req["gate"]:
+                gg["samples"] = int(np.clip(int(req["gate"]["samples"]), 1, 5))
+            self.publish(gate=gg)
+            self.event("policy", "config", f"try-in-sim gate: {gg['mode']}, {gg['samples']} rehearsal(s) per task")
+        if isinstance(req.get("rehearsal"), dict) and self.fusion:
+            self.fusion.configure(req["rehearsal"])
+            self.event("policy", "config", "rehearsal settings changed", self.fusion.to_json())
+            self.publish(rehearsal=self.fusion.to_json())
         if isinstance(req.get("watchdog"), dict):
             for k, v in req["watchdog"].items():
                 if hasattr(self.wd.cfg, k) and k != "ladder":
@@ -874,6 +1234,8 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/frame/"):
             frame = ch.frames.get(path.rsplit("/", 1)[-1])
             return self.send(200, frame[1], "image/jpeg") if frame else self.send(404, b"")
+        if path.startswith("/api/rehearsal"):
+            return self.rehearsal_get(ch, path)
         if path == "/api/session.jsonl":
             return self.send(200, (ch.session / "events.jsonl").read_bytes(), "application/x-ndjson")
         self.send(404, b"{}")
@@ -935,6 +1297,30 @@ class Handler(BaseHTTPRequestHandler):
             ch.stage("arm", detail=msg, status="active" if req.get("on") else "idle")
             ch.publish(arm=ch.rig.arm_status(), mode="REAL RIG, torque ON" if req.get("on") else "real rig, torque off")
             return self.send(200, {"msg": msg})
+        if self.path == "/api/rehearsal":       # {"approve": true|false, "id": n} or settings {"mode", "samples", ...}
+            if ch.fusion is None:
+                return self.send(404, {"error": "this rig has no twin rehearsal"})
+            if "approve" in req:
+                try:
+                    return self.send(200, {"msg": ch.fusion.decide(req.get("id"), bool(req["approve"]))})
+                except ValueError as exc:
+                    return self.send(409, {"error": str(exc)})
+            return self.send(*ch.configure({"rehearsal": req}))
+        if self.path == "/api/separate":         # {"cluster": n} or {} for every cluster of touching bricks
+            if not hasattr(ch.rig, "separate"):
+                return self.send(404, {"error": "this rig cannot separate bricks"})
+            if ch.state["phase"] in ("planning", "running", "loading"):
+                return self.send(409, {"error": "busy; press Stop first"})
+            ch.cmds.put(("separate", req.get("cluster")))
+            return self.send(202, {})
+        if self.path == "/api/autosort":        # {"by": "class"|"colour", "map": {"circle": "cyan", ...}}
+            if ch.state["phase"] in ("planning", "running", "loading"):
+                return self.send(409, {"error": "busy; press Stop first"})
+            if req.get("by", "class") not in ("class", "colour"):
+                return self.send(400, {"error": "by: class or colour"})
+            ch.stop_flag = False
+            ch.cmds.put(("autosort", {"by": req.get("by", "class"), "map": req.get("map") or {}}))
+            return self.send(202, {})
         if self.path == "/api/say":
             return self.send(*ch.say(req.get("text", ""), req.get("source", "typed")))
         if self.path == "/api/config":
@@ -949,6 +1335,27 @@ class Handler(BaseHTTPRequestHandler):
             ch.cmds.put(("reset", (seed, max(1, min(int(req.get("count", 4)), 8)), shapes, colors)))
             return self.send(202, {})
         self.send(404, {})
+
+    def rehearsal_get(self, ch, path):
+        """/api/rehearsal (all attempts), /api/rehearsal/<id> (one), .../frame/<i> and .../sheet (JPEG)."""
+        if ch.fusion is None:
+            return self.send(404, {"error": "this rig has no twin rehearsal"})
+        parts = path.strip("/").split("/")[2:]
+        if not parts:
+            return self.send(200, ch.fusion.to_json())
+        att = ch.fusion.get(int(parts[0])) if parts[0].isdigit() else None
+        if att is None:
+            return self.send(404, {"error": "no such rehearsal"})
+        if len(parts) == 1:
+            return self.send(200, att.to_json())
+        if parts[1] == "sheet":
+            img = ch.fusion.sheet(att)
+            return self.send(200, img, "image/jpeg") if img else self.send(404, b"")
+        if parts[1] == "frame" and len(parts) > 2 and parts[2].lstrip("-").isdigit():
+            i = int(parts[2])
+            if -len(att.frames) <= i < len(att.frames):
+                return self.send(200, att.frames[i], "image/jpeg")
+        return self.send(404, b"")
 
     def log_message(self, fmt, *args):
         if "/api/state" not in self.path and "/api/frame" not in self.path:
@@ -966,18 +1373,46 @@ def main():
     ap.add_argument("--gemma-url", default=os.environ.get("GEMMA_BASE_URL", DEFAULT_URL))
     ap.add_argument("--pick-budget", type=int, default=250, help="control steps without a pickup before the watchdog acts")
     ap.add_argument("--out", type=Path, default=HERE.parents[1] / "runs" / "chain")
-    ap.add_argument("--rig", choices=["sim", "replay", "mock", "dry", "live"], default="sim",
+    ap.add_argument("--rig", choices=["sim", "replay", "mock", "dry", "live", "sort", "sort-fake"], default="sim",
                     help="sim = MuJoCo stand-in; replay = a recorded real session plays reality (no hardware); "
-                         "dry = live cameras, arm read-only; live = live cameras and arm (needs --armed for torque)")
+                         "dry = live cameras, arm read-only; live = live cameras and arm (needs --armed for torque); "
+                         "sort = Peter's sort demo script drives the real arm; sort-fake = the same on a fake arm")
     ap.add_argument("--session", default="/tmp/so101-rec100/NoDepth_1705", help="replay: LeRobot session folder")
     ap.add_argument("--episode", type=int, default=0, help="replay: episode to play (the page's scene field changes it)")
     ap.add_argument("--checkpoint", help="real rig: LeRobot pretrained_model folder (Pi0.5 real v3)")
     ap.add_argument("--policy", choices=["auto", "replay", "hold", "ik"], default="auto",
                     help="auto = the checkpoint if given, else recorded actions (replay), IK teacher (mock) or hold (dry/live)")
     ap.add_argument("--device", default="xpu")
-    ap.add_argument("--detector-device", default="cpu", help="brick detector: cpu | cuda | npu | gpu (OpenVINO on Intel)")
+    ap.add_argument("--detector-device", default="auto",
+                    help="brick detector: auto (NPU when OpenVINO has one, else CPU) | cpu | cuda | npu | gpu")
+    ap.add_argument("--inspect-device", default="auto",
+                    help="PatchCore: auto (iGPU when OpenVINO has one, else CPU) | CPU | GPU | NPU")
     ap.add_argument("--geometry", choices=["prep", "rig"], default="prep",
                     help="top-view geometry: the training prep's calib.json, or the rig camera calibration")
+    ap.add_argument("--gate", choices=("off", "advisory", "gate", "approve"), default="advisory",
+                    help="try in sim, run in real: rehearse each task in the twin first (rigs with gate_state: sort)")
+    ap.add_argument("--gate-device", default="cpu", help="device of the twin's s4 (the real one keeps the XPU)")
+    ap.add_argument("--inspect-cls", default=None,
+                    help="IK investigate: the mark classifier (Ultralytics .pt or OpenVINO folder; classes e.g. circle, "
+                         "cross, clean). Default: IntelHack/so101-sorter-vision vision_v6r (renders)")
+    ap.add_argument("--inspect-patchcore", default=None,
+                    help="IK investigate: PatchCore OpenVINO model.xml or folder (+ calibration.json). Default: "
+                         "IntelHack/so101-anomalib-inspection patchcore_v1")
+    ap.add_argument("--residual-gain", type=float, default=0.6,
+                    help="--rig sort: pull s4's grasp descent toward the brick centre (0 = off; real s4 grasps closed "
+                         "12 mm short in x on average, centred in sim)")
+    ap.add_argument("--sort-dir", default=None,
+                    help="--rig sort: folder with smolvla_grasp_test.py and its helpers (default: home, as ~/sort_demo)")
+    ap.add_argument("--sort-top", default=None, help="--rig sort-fake: the still top picture (1280x720)")
+    ap.add_argument("--sort-hand", default=None, help="--rig sort-fake: the still hand picture")
+    ap.add_argument("--fusion-samples", type=int, default=3,
+                    help="IK + VLA fusion: VLA tries in the twin per pick rung before the IK teacher is tried")
+    ap.add_argument("--fusion-mode", choices=("auto", "approve"), default="auto",
+                    help="auto: a rehearsal that reached its goal is played at once; approve: the operator approves it")
+    ap.add_argument("--vla-replan", type=int, default=0,
+                    help="sim VLA: actions executed per chunk before re-planning; 0 = the checkpoint's own "
+                         "n_action_steps (50 for our pi0.5 runs). Lower values restart the approach: measured "
+                         "closest approach 10 -> >29 mm, 25 -> 48 mm, 50 -> 15 mm")
     ap.add_argument("--no-side-cutout", action="store_true")
     ap.add_argument("--armed", action="store_true", help="live only: torque on at start (owner present!); else use the page")
     ap.add_argument("--max-step-deg", type=float, default=3.0, help="real arm: max joint change per 30 Hz step")

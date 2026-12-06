@@ -25,6 +25,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from src.common import ROOT
 from src.sim.real_align import (BLOB_PLANE_Z, TOP_CAMERA_PATH, TOPDOWN_SIZE, camera_from_blob_homography,
                                 load_top_camera, topdown_H_raw, world_to_topdown_pixel)
 
@@ -37,11 +38,121 @@ PLATE_ROLES = {"green": "good", "pink": "reject", "blue": "structural", "yellow"
 KINDS = {"brick_1x2": (2, 1), "brick_2x2": (2, 2), "brick_2x3": (3, 2), "brick_2x4": (4, 2)}
 
 
-class TopGeometry:
-    """Raw top image <-> table. Holds the camera and the raw -> canonical 480x480 top-down homography (z=0)."""
+CAM3D_PATH = ROOT / "configs/calibration/top_camera_3d_2026-12-05.json"
 
-    def __init__(self, cam, H_raw_to_topdown, source: str):
-        self.cam, self.H, self.source = cam, np.asarray(H_raw_to_topdown, float), source
+
+def view_shift(ref_bgr, live_bgr, min_inliers: int = 40):
+    """Homography live pixel -> reference pixel from features of the static scene (ArUco sheet, tape, table edges;
+    moved bricks, plates and the arm drop out in RANSAC). Same method as ik_teacher_lib.view_shift (the sort demo's
+    map). -> (H or None, median shift px, inliers)."""
+    orb = cv2.ORB_create(5000)
+    g1, g2 = (cv2.cvtColor(x, cv2.COLOR_BGR2GRAY) for x in (ref_bgr, live_bgr))
+    mask = np.full(g1.shape, 255, np.uint8)
+    mask[:420, 860:] = 0                                  # the parked arm
+    k1, d1 = orb.detectAndCompute(g1, mask)
+    k2, d2 = orb.detectAndCompute(g2, mask)
+    if d1 is None or d2 is None:
+        return None, None, 0
+    m = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True).match(d1, d2)
+    if len(m) < min_inliers:
+        return None, None, len(m)
+    p1 = np.float32([k1[x.queryIdx].pt for x in m])
+    p2 = np.float32([k2[x.trainIdx].pt for x in m])
+    H, inl = cv2.findHomography(p2, p1, cv2.RANSAC, 2.0)
+    if H is None or inl.sum() < min_inliers:
+        return None, None, int(0 if inl is None else inl.sum())
+    inl = inl.ravel().astype(bool)
+    moved = np.linalg.norm(cv2.perspectiveTransform(p2[inl].reshape(-1, 1, 2), H).reshape(-1, 2) - p2[inl], axis=1)
+    return H, float(np.median(moved)), int(inl.sum())
+
+
+def _warp_pts(uv, H) -> np.ndarray:
+    uv = np.asarray(uv, float).reshape(-1, 2)
+    return cv2.perspectiveTransform(uv.reshape(-1, 1, 2), np.asarray(H, float)).reshape(-1, 2)
+
+
+class DriftCamera:
+    """A camera calibrated in the reference view, used on live frames of a camera that has drifted: live pixels go
+    through the drift homography (live -> reference) before backprojection, projected points come back through its
+    inverse. Images are never warped (owner 2026-12-06: detect and track on the raw frames, backproject when needed)."""
+
+    def __init__(self, base, drift):
+        self.base, self.D, self.Dinv = base, np.asarray(drift, float), np.linalg.inv(np.asarray(drift, float))
+        self.K, self.R, self.t, self.size = base.K, base.R, base.t, base.size
+
+    @property
+    def C(self):
+        return self.base.C
+
+    def deproject(self, uv, z: float = 0.0):
+        return self.base.deproject(_warp_pts(uv, self.D), z)
+
+    def project(self, X):
+        return _warp_pts(self.base.project(X), self.Dinv)
+
+    def H_plane_to_img(self, z: float):
+        return self.Dinv @ self.base.H_plane_to_img(z)
+
+
+class TopGeometry:
+    """Raw top image <-> table. Holds the camera and the raw -> canonical 480x480 top-down homography (z=0).
+
+    Recalibrated 2026-12-06:
+    - drift: the top camera moves (13.5 px ~ 13 mm between 17:47 and 00:13). align() warps a live frame into the
+      reference view the map was fitted on (configs/calibration/top_ref_2026-12-05_nodepth.jpg), re-measured every
+      `drift_every` s; all geometry then runs in that view.
+    - 3D: `cam` stays the training-convention camera (markers of the policy views must match training);
+      `cam3d` is the physical camera (factory D415 intrinsics, pose fitted to the depth-measured table: 605 mm,
+      34.1 deg, 4 mm against the map). Off-plane geometry (plate rims, brick top faces, parallax) uses cam3d;
+      world(uv, z) = the map's point on the blob plane + cam3d's parallax from that plane to z."""
+
+    def __init__(self, cam, H_raw_to_topdown, source: str, cam3d=None, ref_bgr=None, drift_every: float = 3.0,
+                 max_shift: float = 40.0):
+        self._cam, self.H, self.source = cam, np.asarray(H_raw_to_topdown, float), source
+        self._cam3d = cam3d if cam3d is not None else cam
+        self.ref = ref_bgr
+        self.drift = np.eye(3)
+        self.drift_px, self.drift_inliers, self.drift_t = 0.0, 0, 0.0
+        self.drift_every, self.max_shift = drift_every, max_shift
+        self.drift_error = ""
+
+    def load_3d(self, path: Path = CAM3D_PATH) -> "TopGeometry":
+        """The physical camera and the drift reference from the recalibration file (if present)."""
+        from src.perception.brick_tex3d import PlaneCamera
+        if Path(path).is_file():
+            c = json.loads(Path(path).read_text())
+            self._cam3d = PlaneCamera.from_json(path)
+            ref = ROOT / c.get("reference_image", "")
+            if ref.is_file():
+                self.ref = cv2.imread(str(ref))
+            self.source += f" + 3D camera {Path(path).name}"
+        return self
+
+    @property
+    def cam(self):
+        """The training-convention camera, on live frames (drift applied to coordinates)."""
+        return self._cam if np.allclose(self.drift, np.eye(3)) else DriftCamera(self._cam, self.drift)
+
+    @property
+    def cam3d(self):
+        """The physical camera, on live frames (drift applied to coordinates)."""
+        return self._cam3d if np.allclose(self.drift, np.eye(3)) else DriftCamera(self._cam3d, self.drift)
+
+    def align(self, raw_rgb: np.ndarray, force: bool = False) -> np.ndarray:
+        """Measure the camera's drift on this live frame (at most every drift_every s; a failed measurement keeps the
+        last one and says so in drift_error) and return the frame UNCHANGED: geometry applies the drift to
+        coordinates (cam, cam3d, world, warp), the image is never resampled."""
+        if self.ref is None or raw_rgb is None:
+            return raw_rgb
+        now = time.monotonic()
+        if force or now - self.drift_t > self.drift_every:
+            self.drift_t = now
+            H, moved, inl = view_shift(self.ref, cv2.cvtColor(raw_rgb, cv2.COLOR_RGB2BGR))
+            if H is None or moved is None or moved > self.max_shift:
+                self.drift_error = f"top view does not match the reference (shift {moved} px, {inl} features): last drift kept"
+            else:
+                self.drift, self.drift_px, self.drift_inliers, self.drift_error = H, moved, inl, ""
+        return raw_rgb
 
     @classmethod
     def from_rig(cls, path: Path = TOP_CAMERA_PATH) -> "TopGeometry":
@@ -58,14 +169,41 @@ class TopGeometry:
         return cls(cam, c["H_raw_to_topdown"], f"training prep {Path(calib_json).parent.name}/calib.json")
 
     def warp(self, raw_rgb: np.ndarray) -> np.ndarray:
-        return cv2.warpPerspective(raw_rgb, self.H, (TOPDOWN_SIZE, TOPDOWN_SIZE))
+        """The canonical top-down view (only the policies trained on it need this; s4 sees the hand camera only)."""
+        return cv2.warpPerspective(raw_rgb, self.H @ self.drift, (TOPDOWN_SIZE, TOPDOWN_SIZE))
 
     def world(self, uv_raw, z: float = BLOB_PLANE_Z) -> np.ndarray:
-        return self.cam.deproject(np.asarray(uv_raw, float)[None], z)[0]
+        """xy of the point at height z seen at an (aligned) pixel: the map on the blob plane, cam3d's parallax to z."""
+        uv = np.asarray(uv_raw, float)[None]
+        xy = self.cam.deproject(uv, BLOB_PLANE_Z)[0]
+        if abs(z - BLOB_PLANE_Z) > 1e-6 and self._cam3d is not self._cam:
+            xy = xy + self.cam3d.deproject(uv, z)[0] - self.cam3d.deproject(uv, BLOB_PLANE_Z)[0]
+        elif abs(z - BLOB_PLANE_Z) > 1e-6:
+            xy = self.cam.deproject(uv, z)[0]
+        return xy
 
     @staticmethod
     def pixel(xy) -> tuple[int, int]:
         return world_to_topdown_pixel(np.asarray(xy, float)[:2])
+
+
+def ov_devices() -> list[str]:
+    try:
+        import openvino
+        return list(openvino.Core().available_devices)
+    except Exception:
+        return []
+
+
+def best_device(kind: str) -> str:
+    """Measured on the Core Ultra X9 388H (so101-lab/docs/bench/2026-12-06_0057): the detector on the NPU (2.1 ms, and
+    4.6 ms while s4 holds the iGPU, against 62 ms when it shares the iGPU); PatchCore on the iGPU (3.1 ms; the arm stands
+    still while inspecting, so the policy is idle); the mark classifier on the NPU. Without those devices: CPU."""
+    devs = ov_devices()
+    want = {"detector": "NPU", "patchcore": "GPU", "classifier": "NPU"}[kind]
+    if any(d.startswith(want) for d in devs):
+        return want
+    return "CPU"
 
 
 class BrickDetector:
@@ -75,6 +213,8 @@ class BrickDetector:
         from ultralytics import YOLO
 
         ov = Path(weights).with_name("best_openvino_model")
+        if device.lower() == "auto":
+            device = best_device("detector").lower() if ov.is_dir() else "cpu"
         self.model = YOLO(str(ov if device.lower() in ("npu", "ov-cpu", "gpu") and ov.is_dir() else weights), task="segment")
         self.device = {"npu": "intel:npu", "gpu": "intel:gpu", "ov-cpu": "intel:cpu"}.get(device.lower(), device)
         self.conf, self.last_ms = conf, None
@@ -91,10 +231,29 @@ class BrickDetector:
             if mk.sum() < 30:
                 continue
             kind, _, colour = self.model.names[int(c)].partition(":")
+            # Overlap with a stronger detection of the same class (masks come strongest first):
+            # - about the same size: the same object found twice (halves of a 2x4, a top face and a whole brick) -> drop;
+            # - this mask much larger and holding the other: it covers that brick AND a neighbour (two touching
+            #   bricks, 2026-12-06: a green 2x2 + 2x4 in the green plate came out as one) -> keep the rest as its own.
+            skip = False
+            for o in out:
+                if o["kind"] != kind or o["color"] != colour:
+                    continue
+                inter = int((o["mask"] & mk).sum())
+                small = min(int(o["mask"].sum()), int(mk.sum()))
+                if inter <= 0.3 * small:
+                    continue
+                rest = mk & ~cv2.dilate(o["mask"].astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool)
+                if kind == "brick" and mk.sum() > 1.6 * o["mask"].sum() and rest.sum() >= 0.35 * o["mask"].sum():
+                    n_, lab_, st_, _ = cv2.connectedComponentsWithStats(rest.astype(np.uint8))
+                    if n_ > 1:
+                        mk = lab_ == 1 + int(np.argmax(st_[1:, 4]))     # the neighbour's part only
+                        continue
+                skip = True
+                break
+            if skip or mk.sum() < 30:
+                continue
             ys, xs = np.nonzero(mk)
-            if any(o["kind"] == kind and o["color"] == colour and
-                   (o["mask"] & mk).sum() > 0.3 * min(o["mask"].sum(), mk.sum()) for o in out):
-                continue      # the same brick found twice (halves of a 2x4, a top face and a whole brick)
             out.append({"kind": kind, "color": colour, "conf": float(cf), "uv": [float(xs.mean()), float(ys.mean())],
                         "area_px": int(mk.sum()), "mask": mk})
         return out
@@ -159,7 +318,7 @@ class TopPerception:
 
     def planner_image(self, raw_rgb: np.ndarray, ids, highlight: dict | None = None) -> np.ndarray:
         """Height-aware orthophoto of this frame (uses the detections of the latest `update`) with the IDs drawn."""
-        cam = self.geom.cam
+        cam = self.geom.cam3d
         shown = {}
         for g in ids.goals:            # the rim circle (true centre, z=28 mm) as it appears in the z=0 picture
             a = np.linspace(0, 2 * np.pi, 48, endpoint=False)
@@ -191,7 +350,7 @@ class TopPerception:
         for d in dets:
             d["xy"] = self.geom.world(d["uv"], BLOB_PLANE_Z if d["kind"] == "brick" else PLATE_RIM_Z).tolist()
             if d["kind"] == "plate" and d.get("mask") is not None:
-                fit = plate_fit(d["mask"], self.geom.cam)
+                fit = plate_fit(d["mask"], self.geom.cam3d)
                 if fit is not None:
                     d["xy"], d["radius"] = [float(fit[0][0]), float(fit[0][1])], fit[1]
             d["view_xy"] = self.geom.world(d["uv"], 0.0).tolist()       # where it appears in a z=0 view
@@ -235,7 +394,7 @@ class TopPerception:
                   hits=tr.get("hits", 0) + 1)
         if d["kind"] == "brick":
             if tr.get("shape", "brick") == "brick" or d["conf"] > tr.get("shape_conf", 0):
-                shape, yaw = brick_kind(d["mask"], self.geom.cam)
+                shape, yaw = brick_kind(d["mask"], self.geom.cam3d)
                 if shape != "brick":
                     tr.update(shape=shape, yaw=yaw, shape_conf=d["conf"])
         elif d.get("radius"):       # from the rim circle fit, smoothed
@@ -392,3 +551,89 @@ def draw_ids(img_rgb: np.ndarray, ids, highlight: dict | None = None, px=None, m
         cv2.circle(img, (u, v), 3, col, -1)
         label(b.id, (u + 6, v - 6), col)
     return img
+
+
+# ---- what the tracker sees, drawn (live "fits" frame on the chain page, scripts/perception_testcase.py) -------------
+FIT_COLOURS = {"red": (230, 40, 40), "orange": (255, 140, 0), "green": (40, 200, 60), "blue": (60, 110, 255),
+               "cyan": (0, 200, 220), "yellow": (240, 210, 0), "pink": (255, 120, 190)}
+
+
+class FitsView:
+    """Runs the tracker on raw top frames and draws what it sees: every brick's fitted 3D box (top face through the
+    physical camera), the plate rims, track IDs, the camera drift; keeps a texture bank per track for a sheet."""
+
+    def __init__(self, geom: "TopGeometry", detector: "BrickDetector"):
+        self.geom, self.per = geom, TopPerception(geom, detector)
+        self.banks: dict = {}
+        self.info: dict = {}
+        self.last_fits: list = []            # [(raw uv, colour, L m, W m)] of the latest pass
+        self.t0 = time.monotonic()
+
+    def update(self, raw_rgb: np.ndarray) -> np.ndarray:
+        from src.perception.brick_tex3d import TextureBank, fit_top_face, rectify
+        g = self.geom
+        g.align(raw_rgb)
+        world = self.per.update(raw_rgb, time.monotonic() - self.t0, {}, {})
+        cam = g.cam3d
+        ov = raw_rgb.copy()
+        tracks = {b["id"]: b for b in world["bricks"]}
+        fits = []
+        for d in self.per.last_dets:
+            if d["kind"] != "brick" or d.get("mask") is None:
+                continue
+            box = fit_top_face(d["mask"], cam)
+            if box is None:
+                continue
+            fits.append((tuple(d["uv"]), d["color"], float(box.L), float(box.W)))
+            tid = min(tracks, key=lambda i: np.hypot(*(np.asarray(tracks[i]["pos"][:2]) - box.xy)), default=None)
+            if tid is not None and np.hypot(*(np.asarray(tracks[tid]["pos"][:2]) - box.xy)) < 0.04:
+                bank = self.banks.setdefault(tid, TextureBank())
+                for v in rectify(raw_rgb, d["mask"], cam, box):
+                    bank.add(v)
+                self.info[tid] = {"colour": d["color"], "size_mm": [round(1000 * box.L), round(1000 * box.W)],
+                                  "xy_mm": [round(1000 * box.xy[0]), round(1000 * box.xy[1])]}
+            col = FIT_COLOURS.get(d["color"], (255, 255, 255))
+            top, bot = box.corners(), box.corners(0.0)
+            pt, pb = cam.project(top).astype(int), cam.project(bot).astype(int)
+            for k in range(4):
+                cv2.line(ov, tuple(pb[k]), tuple(pb[(k + 1) % 4]), col, 1, cv2.LINE_AA)
+                cv2.line(ov, tuple(pb[k]), tuple(pt[k]), col, 1, cv2.LINE_AA)
+            cv2.polylines(ov, [pt.reshape(-1, 1, 2)], True, col, 2, cv2.LINE_AA)
+            label = (f"B{tid} " if tid is not None else "") + f"{d['color']} {1000 * box.L:.0f}x{1000 * box.W:.0f}mm"
+            x, y = pt.min(0)
+            cv2.putText(ov, label, (int(x), int(y) - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(ov, label, (int(x), int(y) - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 1, cv2.LINE_AA)
+        self.last_fits = fits
+        a = np.linspace(0, 2 * np.pi, 48)
+        for p in world["bins"]:
+            rim = np.c_[p["pos"][0] + p["radius"] * np.cos(a), p["pos"][1] + p["radius"] * np.sin(a), np.full(48, PLATE_RIM_Z)]
+            cv2.polylines(ov, [cam.project(rim).astype(np.int32).reshape(-1, 1, 2)], True,
+                          FIT_COLOURS.get(p["color_name"], (255, 255, 255)), 2, cv2.LINE_AA)
+        txt = f"drift {g.drift_px:4.1f} px (corrected)  {len(tracks)} bricks  " + (g.drift_error[:60] if g.drift_error else "")
+        cv2.putText(ov, txt, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.putText(ov, txt, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 1, cv2.LINE_AA)
+        return ov
+
+    def sheet(self) -> np.ndarray | None:
+        """Per tracked brick: fused top / long-side / short-side textures (RGB)."""
+        rows = []
+        for tid, bank in sorted(self.banks.items()):
+            tiles = []
+            for kind in ("top", "long", "short"):
+                tex = bank.fused(kind)
+                if tex is None:
+                    tex = np.full((40, 40, 3), 30, np.uint8)
+                s = 160 / max(tex.shape[:2])
+                tile = cv2.resize(tex, (max(int(tex.shape[1] * s), 1), max(int(tex.shape[0] * s), 1)), interpolation=cv2.INTER_CUBIC)
+                canvas = np.full((180, 180, 3), 245, np.uint8)
+                y0, x0 = (180 - tile.shape[0]) // 2, (180 - tile.shape[1]) // 2
+                canvas[y0:y0 + tile.shape[0], x0:x0 + tile.shape[1]] = tile
+                cv2.putText(canvas, kind, (6, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (60, 60, 60), 1, cv2.LINE_AA)
+                tiles.append(canvas)
+            head = np.full((180, 170, 3), 255, np.uint8)
+            m = self.info.get(tid, {})
+            for i, line in enumerate([f"B{tid}", m.get("colour", ""), f"{m.get('size_mm', ['?', '?'])[0]} x {m.get('size_mm', ['?', '?'])[1]} mm",
+                                      f"xy {m.get('xy_mm', ['?', '?'])[0]}, {m.get('xy_mm', ['?', '?'])[1]} mm"]):
+                cv2.putText(head, str(line), (8, 30 + 26 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (20, 20, 20), 1, cv2.LINE_AA)
+            rows.append(np.hstack([head] + tiles))
+        return np.vstack(rows) if rows else None

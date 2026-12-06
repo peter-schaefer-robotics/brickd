@@ -581,6 +581,7 @@ class RealRig:
         self.kin = Kinematics()
         try:
             self.geom = TopGeometry.from_prep(PREP_DIR / "calib.json") if geometry == "prep" else TopGeometry.from_rig()
+            self.geom.load_3d()          # physical camera + drift reference (configs/calibration/top_camera_3d_*.json)
         except (ValueError, OSError) as exc:
             log.warning("training geometry not usable (%s); using the rig camera calibration", exc)
             self.geom = TopGeometry.from_rig()
@@ -627,6 +628,10 @@ class RealRig:
         self._halt = False
         self._bg, self._bg_img, self._bg_hl = None, None, None
         self._teleop = None
+        # IK + VLA fusion (src/chain/fusion.py): the chain attaches its Fusion (twin, page callbacks) here
+        self.fusion, self.fusion_on, self.fusion_ckpt = None, False, None
+        self.peter = None                 # Peter's pipeline (src/chain/peter.py) when fusion runs his s4 checkpoint
+        self.live_frames = source in ("dry", "live")      # the chain refreshes the page's frames while idle
         self.mode = {"replay": "replay of a real recording", "dry": "real rig, DRY RUN", "live": "REAL RIG, torque on",
                      "mock": "mock arm on a real frame"}[source] if not (source == "live" and not armed) else "real rig, DRY RUN"
         if source == "live" and getattr(self.arm, "armed", False):
@@ -645,9 +650,13 @@ class RealRig:
     # ---- policies -------------------------------------------------------------------------------------------
     @property
     def fuse_pick_place(self) -> bool:
+        if self.fusion_on:          # fusion rehearses the pick and the place separately
+            return False
         return getattr(self.policy, "prompts", "split") == "combined"
 
     def policy_id(self) -> str:
+        if self.fusion_on:
+            return "fusion:" + (self.fusion_ckpt or "ik")
         p = self.policy
         if isinstance(p, LeRobotChunkPolicy):
             return "ckpt:" + next((k for k, v in self.checkpoints.items() if str(v) in p.label or k in p.label), p.label)
@@ -662,10 +671,44 @@ class RealRig:
             opts.insert(0, ("replay", ReplayPolicy.label, True, ""))
         for name, path in self.checkpoints.items():
             opts.append((f"ckpt:{name}", f"VLA {name}", True, ""))
+        # IK + VLA fusion: the move is rehearsed in the physics twin first; only an attempt that reached its goal
+        # there is played on the arm (src/chain/fusion.py)
+        needs = "" if self.replay is None else "needs an arm that follows commands (mock, dry or live)"
+        opts.append(("fusion:ik", "fusion: IK, checked in the twin", self.replay is None, needs))
+        for name in self.checkpoints:
+            opts.append((f"fusion:{name}", f"fusion: VLA {name} in the twin, IK fallback", self.replay is None, needs))
         return opts
 
     def set_policy(self, pid: str) -> str:
         """Switch the policy (loads a checkpoint, which can take a minute). One model in memory at a time."""
+        if pid.startswith("fusion:"):
+            name = pid[7:]
+            if self.replay is not None:
+                raise RigError("fusion plays rehearsed moves: it needs an arm that follows commands (mock, dry or live)")
+            if name != "ik" and name not in self.checkpoints:
+                raise RigError(f"unknown checkpoint {name}")
+            from src.chain.peter import S4, Peter
+            if name != S4:
+                self.peter = None
+            if name == "ik":
+                self.policy = RealIKTeacher(self)
+            elif name == S4:                 # IK -> s4 grasp -> IK carry -> s4 release, rehearsed in the twin
+                self.policy = RealIKTeacher(self)
+                if self.peter is None:
+                    self.peter = Peter(str(self.checkpoints[name]), self.device)
+            elif not (isinstance(self.policy, LeRobotChunkPolicy) and self.fusion_ckpt == name):
+                old, self.policy = self.policy, HoldPolicy()
+                del old
+                import gc
+                gc.collect()
+                self.policy = LeRobotChunkPolicy(str(self.checkpoints[name]), self.device)
+            self.fusion_on, self.fusion_ckpt = True, None if name == "ik" else name
+            if name == S4:
+                return f"fusion: {self.peter.label}, rehearsed in the twin, the winner played on the arm"
+            return ("fusion: IK rehearsed in the twin, then played on the arm" if name == "ik" else
+                    f"fusion: {name} rehearsed in the twin ({self.fusion.samples if self.fusion else 3} tries), "
+                    "IK fallback, the winner played on the arm")
+        self.fusion_on, self.fusion_ckpt, self.peter = False, None, None
         if pid == "replay":
             if self.replay is None:
                 raise RigError("recorded actions need the replay source")
@@ -699,7 +742,10 @@ class RealRig:
         return self.replay.k / FPS if self.replay else time.monotonic() - self.t0
 
     def raw(self) -> dict:
-        return {c: self.cams.read(c) for c in ("top", "side", "hand")}
+        """Camera frames; the top frame aligned to the map's reference view (TopGeometry.align: the camera drifts)."""
+        out = {c: self.cams.read(c) for c in ("top", "side", "hand")}
+        out["top"] = self.geom.align(out["top"])
+        return out
 
     def random_seed(self) -> int:
         s = self.replay or getattr(self, "_mock_session", None)
@@ -724,7 +770,7 @@ class RealRig:
     def refresh(self, ids):
         """Look at the table again. IDs are stable: a brick keeps its B# through moves (matched by its track), new
         bricks get the next free number; `scene_from_world` alone would renumber by position."""
-        top = self.cams.read("top")
+        top = self.geom.align(self.cams.read("top"), force=True)
         if top is None:
             raise RigError("no top camera frame")
         self._look(top)
@@ -769,7 +815,7 @@ class RealRig:
         if self._bg is None:
             def work():
                 while True:
-                    t = self.cams.read("top")
+                    t = self.geom.align(self.cams.read("top"))
                     if t is not None:
                         try:
                             self._look(t)
@@ -927,6 +973,9 @@ class RealRig:
                 self._tick(hold)
             return {"ok": False, "detail": "policy did not move (injected stall)"}
 
+        if self.fusion_on:
+            return self._fusion_pick(task, strategy, budget)
+
         def done():
             g, held, lift = self._signals()
             return "lifted" if held and lift >= 35.0 else ""
@@ -948,6 +997,8 @@ class RealRig:
 
     def place(self, task) -> dict:
         self._task = task
+        if self.fusion_on:
+            return self._fusion_place(task)
         ik = isinstance(self.policy, RealIKTeacher) or getattr(self, "_last_strategy", "") == "scripted_ik"
         if not self.fuse_pick_place and not ik:
             self.move_to("place")
@@ -971,6 +1022,10 @@ class RealRig:
         if why not in ("released", "recording ended"):
             return {"ok": False, "detail": f"no release ({why})"}
         self.retreat()
+        return self._place_result(task, release_tcp)
+
+    def _place_result(self, task, release_tcp) -> dict:
+        """Where the brick lies after a release, from a fresh look (mock: from where the jaws opened)."""
         if self.source == "mock":
             off = 1000 * float(np.hypot(*(release_tcp[:2] - np.asarray(task["goal_xyz"][:2]))))
             return {"ok": off < 60, "detail": f"mock: released {off:.0f} mm from the {task['goal']} drop point (the frozen camera frame cannot confirm it)"}
@@ -982,6 +1037,103 @@ class RealRig:
         off = 1000 * float(np.hypot(*(np.asarray(b.xyz[:2]) - np.asarray(task["goal_xyz"][:2]))))
         ok = b.in_goal == goal or (goal.startswith("Q") and off < 45) or off < 60
         return {"ok": bool(ok), "detail": f"{task['brick']} lies {off:.0f} mm from the {goal} drop point" + (f", in {b.in_goal}" if b.in_goal else "")}
+
+    # ---- IK + VLA fusion -------------------------------------------------------------------------------------
+    def _grip_units(self):
+        """The gripper speaks the training calibration in the twin: the 14:12 recalibration moved its zero by
+        ~560 ticks, so 14:12 radians put the sim's 'closed' (-0.13 rad) at m100 32, inside the real open range.
+        Through raw encoder counts to the 01:52 file and real_align's mapping, closed -> ~0, grasp-open -> 21."""
+        if getattr(self, "_grip_u", None) is None:
+            from src.chain.follower import Calibration, Units
+            self._grip_u = Units(Calibration.load(self.kin.calib), Calibration.load(CALIB_OLD))
+        return self._grip_u
+
+    def twin_q(self, m100) -> np.ndarray:
+        """Real arm m100 (14:12) -> twin joint angles: arm through the 14:12 FK, gripper through the training file."""
+        from src.sim.real_align import rad_from_m100
+        q = self.kin.q_from_m100(m100)
+        q[5] = rad_from_m100(self._grip_units().to_policy(np.asarray(m100, np.float32)), CALIB_OLD)[5]
+        return q
+
+    def twin_m100(self, q) -> np.ndarray:
+        """Twin joint angles -> real arm m100 (14:12); the inverse of twin_q."""
+        from src.sim.real_align import m100_from_rad
+        m = np.asarray(self.kin.m100_from_q(q), np.float64)
+        m[5] = self._grip_units().to_arm(m100_from_rad(np.asarray(q, float)).astype(np.float32))[5]
+        return m
+
+    def _play(self, q_rows) -> np.ndarray | None:
+        """Play rehearsed joint targets (model radians, one row per control step) through the safety layer.
+        -> FK of the command at which the jaws opened (None if they never did)."""
+        released, closed = None, False
+        for q in np.asarray(q_rows, float):
+            self._tick(self.twin_m100(q))
+            g = float(self.arm.last_cmd[5])
+            closed = closed or g < 10.0
+            if released is None and closed and g > 20.0:
+                released = self.kin.tcp(self.arm.last_cmd)
+        return released
+
+    def _fusion_pick(self, task, strategy: str, budget: int) -> dict:
+        from src.chain.fusion import Stop
+        if self.fusion is None:
+            raise RigError("fusion needs the chain's twin (start the page through src.chain.server)")
+        vla = None
+        if strategy != "scripted_ik" and isinstance(self.policy, LeRobotChunkPolicy):
+            vla = (self.policy, self.fusion_ckpt)
+        q = self.twin_q(self.arm.read())
+        try:
+            peter = self.peter if strategy != "scripted_ik" else None
+            plan = self.fusion.rehearse_pick(self._world, q, task, vla=None if peter else vla,
+                                             budget=min(budget, 360), peter=peter)
+            if not plan.ok:
+                return {"ok": False, "detail": plan.detail}
+            att = plan.attempt
+            if not self.fusion.wait_approval(att):
+                return {"ok": False, "detail": f"operator rejected rehearsal {att.id}"}
+        except Stop:
+            raise Halted()
+        att.status = "executed"
+        self.fusion.on_report(att)
+        self._play(plan.q)
+        for _ in range(8):
+            self._tick(self.arm.last_cmd)
+        g, held, lift = self._signals()
+        ok = held and lift >= 25.0
+        att.status = "real_ok" if ok else "real_failed"
+        att.real = f"real: {'holding' if held else 'not holding'}, lift {lift:.0f} mm"
+        self.fusion.on_report(att)
+        if not ok:
+            self.fusion.twin.ex.held = None
+            return {"ok": False, "detail": f"rehearsal {att.id} ({att.strategy}) reached the goal in the twin, "
+                                           f"but the real arm is {'holding' if held else 'not holding'} the brick "
+                                           f"(lift {lift:.0f} mm)"}
+        tr = self._brick_track(task)
+        self.perception.hold(tr["id"] if tr else None, self.kin.tcp(self.arm.read())[:2])
+        return {"ok": True, "detail": f"holding {task['brick']}, lifted {lift:.0f} mm "
+                                      f"(rehearsal {att.id}: {att.strategy})"}
+
+    def _fusion_place(self, task) -> dict:
+        from src.chain.fusion import Stop
+        try:
+            plan = self.fusion.rehearse_place(task)
+            if not plan.ok:
+                return {"ok": False, "detail": plan.detail + "; the arm keeps the brick"}
+            att = plan.attempt
+            if not self.fusion.wait_approval(att):
+                return {"ok": False, "detail": f"operator rejected rehearsal {att.id}; the arm keeps the brick"}
+        except Stop:
+            raise Halted()
+        att.status = "executed"
+        self.fusion.on_report(att)
+        release_tcp = self._play(plan.q)
+        self.perception.hold(None)
+        self.fusion.twin.ex.held = None
+        self.move_to("pick", keep_gripper=False)
+        res = self._place_result(task, release_tcp if release_tcp is not None else self.kin.tcp(self.arm.last_cmd))
+        att.status, att.real = ("real_ok" if res["ok"] else "real_failed"), "real: " + res["detail"]
+        self.fusion.on_report(att)
+        return res
 
     def retreat(self):
         """After the release: open, then back to the PICK start pose (the camera's view is clear there)."""

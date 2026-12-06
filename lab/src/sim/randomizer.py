@@ -165,8 +165,14 @@ class Randomizer:
                 return [(kinds[i],placed[i]['pos_3d'][:2].copy(),placed[i]['yaw']) for i in range(n)]
         return [(kinds[i],np.asarray(slots[i],float).copy(),legacy_yaw(idxs[i])) for i in range(n)]
 
-    def build(self, path, task, *, brick_count=None, include_novel_objects: bool=False, include_hand: bool=False, scenario: str|None=None, brick_xy=None):
+    def build(self, path, task, *, brick_count=None, include_novel_objects: bool=False, include_hand: bool=False, scenario: str|None=None, brick_xy=None, scene_spec=None):
         c=self.c; r=self.r; b=c['brick']; rob=c['robot']; dr=c['randomization']; root=ET.parse(path).getroot()
+        # Given inventory (src/sim/twin_render.py): scene_spec (argument or cfg['scene_spec']) replaces the random bricks
+        # and receptacles with given ones; materials, table, marker sheets, lights and cameras stay as seeded.
+        #   bricks: [{'kind', 'color' (rgb), 'xy', 'yaw', optional 'shape' (a duplo.Shape outside the catalogue)}]
+        #   bins:   [{'kind': 'plate' | 'box' | 'invisible', 'xy', 'radius' (inner), 'rim' (wall above the 4 mm base), 'color'}]
+        # Bodies are brick_<i> / bin_<i> in list order. None (default) leaves every draw and the MJCF unchanged.
+        given=scene_spec if scene_spec is not None else c.get('scene_spec')
         root.find('compiler').set('meshdir',str(path.parent/'assets'))
         opt=root.find('option'); opt.set('timestep',str(c['physics_dt'])); opt.set('gravity',s([0,0,-9.81*(1+self.jitter(dr['gravity_fraction'],1)[0])]))
         flag=opt.find('flag')
@@ -264,15 +270,18 @@ class Randomizer:
             import colorsys
             cr=np.random.default_rng(np.random.SeedSequence([int(self.seed),77]))  # separate stream: scene layouts stay seed-identical
             labels=[(label,list(colorsys.hsv_to_rgb(cr.uniform(0,1),cr.uniform(.15,.9),cr.uniform(.3,.9)))) for label,_ in labels]
+        if given is not None: labels=[(str(i),list(g['color'])) for i,g in enumerate(given['bins'])]
         swap=r.random()<c['bins'].get('swap_probability',0.0)
-        edge=c['bins'].get('placement')=='edge'
+        edge=c['bins'].get('placement')=='edge' and given is None
         edge_xy=self.edge_bin_positions(len(labels)) if edge else None
         for li,(label,col) in enumerate(labels):
-            name='bin_'+label; xy=np.array(c['bins'][label+'_center'])+r.uniform(-c['bins']['jitter'],c['bins']['jitter'],2)
-            if edge: xy=edge_xy[li].copy()
+            g=given['bins'][li] if given is not None else None
+            name='bin_'+label; xy=np.array(g['xy'],float)[:2] if g else np.array(c['bins'][label+'_center'])+r.uniform(-c['bins']['jitter'],c['bins']['jitter'],2)
+            if g: pass
+            elif edge: xy=edge_xy[li].copy()
             elif label!='structural':
                 xy[0]=r.uniform(*c['bins']['perimeter_x']); xy[1]*=-1 if swap else 1
-            if self.held and label!='structural': xy[0]+=.015
+            if self.held and label!='structural' and not g: xy[0]+=.015
             self.bins[name]=xy; binbody=add(world,'body',name=name,mocap='true',pos=s(tilt.apply([*xy,0])),quat=quat(tilt))
             bowl=bool(r.random()<c['bins']['bowl_probability']) or label=='structural'; wall=c['bins']['bowl_rim_height'] if bowl else c['bins']['wall_height']; radius=c['bins']['bowl_radius']
             pr=np.random.default_rng(np.random.SeedSequence([int(self.seed),79,len(self.bin_specs)]))  # separate stream: layouts stay seed-identical
@@ -283,6 +292,9 @@ class Randomizer:
             # circle"). Contained/placed like a flat plate (same bowl containment check), but no geometry at all.
             invisible=label!='structural' and pr.random()<float(c['bins'].get('invisible_probability',0.))
             if invisible: bowl=True; wall=.0; radius=float(pr.uniform(*c['bins']['plate_radius']))
+            if g:
+                # Given receptacle: the plate/bowl geometry below at the given inner radius and rim, the walled box, or only the spot.
+                invisible=g['kind']=='invisible'; bowl=g['kind']!='box'; wall=0. if invisible else float(g['rim']); radius=float(g.get('radius',radius))
             self.bin_specs[name]={'kind':'bowl' if bowl else 'box','radius':radius,'rim':wall+.004,'plate':bool(bowl and wall<c['bins']['bowl_rim_height']),'invisible':bool(invisible)}
             if invisible: pass
             elif bowl:
@@ -298,6 +310,7 @@ class Randomizer:
                         p=np.zeros(3); p[axis]=sign*(half[axis]+t/2); p[2]=wall/2+.004; size=np.r_[half+t,wall/2]; size[axis]=t/2
                         add(binbody,'geom',name=f'{name}_wall{axis}_{sign}',priority='1',type='box',pos=s(p),size=s(size),rgba=s([*col,1]),**contact)
         # Task-specific scenes remain available for focused benchmark episodes.
+        if given is not None: scenario='scattered'   # one free body per given brick; kinds and poses come from the layout below
         if scenario is None:
             if task in (2,3,4) and self.uniform_placement():
                 # clicked-together pairs (one rigid piece) in ~12% of every pick task, not only rejects.
@@ -349,7 +362,8 @@ class Randomizer:
         r.shuffle(scatter)
         fused_index=0 if scenario=='double' else (int(r.integers(n)) if scenario=='cluster' and r.random()<.30 else -1)
         layout=None; self.layout_fallback=False
-        if scenario=='scattered' and self.uniform_placement():
+        if given is not None: layout=[(g['kind'],np.asarray(g['xy'],float)[:2].copy(),float(g.get('yaw',0.))) for g in given['bricks']]
+        if scenario=='scattered' and layout is None and self.uniform_placement():
             layout=self.uniform_layout(n); self.layout_fallback=layout is None
         if scenario=='scattered' and layout is None: layout=self.scatter_layout(n,scatter)
         if scenario=='scattered': n=len(layout)
@@ -359,7 +373,7 @@ class Randomizer:
         # bins don't always start empty. Each bin gets 1-2 loose bricks with bins.prefill_probability.
         prefill=[]
         pr=np.random.default_rng(np.random.SeedSequence([int(self.seed),89]))
-        for bname,bxy in (self.bins.items() if c['bins'].get('prefill_probability',0) else []):
+        for bname,bxy in (self.bins.items() if c['bins'].get('prefill_probability',0) and given is None else []):
             if pr.random()<float(c['bins']['prefill_probability']):
                 spec=self.bin_specs[bname]
                 for _ in range(1):   # one loose brick: two in one bin overlapped and were ejected up to 190 mm at reset
@@ -369,10 +383,13 @@ class Randomizer:
                     else: off=pr.uniform(-1,1,2)*np.maximum(half-.040,0.)
                     prefill.append((np.asarray(bxy)[:2]+off,float(pr.uniform(-np.pi,np.pi))))
         last_top=0.
-        for i in range(MAX_BRICKS):
+        # Given inventory: the spare bodies stay too (parked below the table like the unused ones of a training scene).
+        # They set the model's extent, and with it the cameras' near plane (1% of it) and the depth precision.
+        for i in range(MAX_BRICKS if given is None else max(MAX_BRICKS,n)):
             active=i<n+len(prefill); pre=active and i>=n
             from src.sim.duplo import SHAPES
-            shape=SHAPES[layout[i][0]] if layout is not None and active and not pre else None
+            shape=SHAPES[layout[i][0]] if layout is not None and active and not pre and not (given is not None and given['bricks'][i].get('shape') is not None) else None
+            if given is not None and active and shape is None: shape=given['bricks'][i]['shape']
             if task==3 and i==0 and shape is not None and shape.name not in ('brick_2x2','brick_2x4'):
                 # The marked target needs a box surface. Fit it inside the sampled
                 # footprint so the scatter layout and all clearances stay valid.
@@ -406,15 +423,16 @@ class Randomizer:
             defect=double or (task==3 and i==(n-1 if scenario=='stack' else 0)) or (task in (-1,0,4) and r.random()<.40); side_defect=(task==4 and i==(n-1 if scenario=='stack' else 0)) or (task!=3 and bool(r.integers(2)))
             name=f'brick_{i}'; pos=tilt.apply([*xy,z]) if active else np.array([0.,i*.12,-1.])
             # Marks are drawn for box bricks only (novel objects, slopes and curves stay clean).
-            if kind not in ('duplo','brick_2x2','brick_2x4'): defect=False;side_defect=False
-            if active and not pre and i>0 and self.uniform_placement() and not self.clear_of_bins({'pos_3d':np.r_[xy,0.],'size_3d':size,'yaw':yaw},clearance=0.):
+            if kind not in ('duplo','brick_2x2','brick_2x4') or given is not None: defect=False;side_defect=False
+            if active and not pre and i>0 and given is None and self.uniform_placement() and not self.clear_of_bins({'pos_3d':np.r_[xy,0.],'size_3d':size,'yaw':yaw},clearance=0.):
                 active=False; pos=np.array([0.,i*.12,-1.])   # owner: bricks that would spawn under a bin are deleted
             if active: self.bricks.append(Brick(name,size,pos,defect,side_defect,yaw,double,kind,prefill=pre))
             body=add(world,'body',name=name,pos=s(pos),quat=quat(tilt*Rotation.from_euler('z',yaw)),gravcomp='0' if active else '1'); add(body,'freejoint',name=name+'_free')
             mass=(b['mass_ranges'][idx][1] if self.held and not double else self.u(b['double_mass'] if double else b['mass_ranges'][idx])) if self.dr else (0.03 if double else b['masses'][idx]); color=r.choice(b['colors']) if not self.held else r.choice([[.48,.13,.67],[.13,.72,.72]])
+            if given is not None and active: color=list(given['bricks'][i]['color'])
             # Base height excludes 4.7mm studs. Rigid fused double uses one body.
             h=size[2]-.0047
-            if shape is not None and shape.profile is not None or kind=='plate_2x4':
+            if shape is not None and (shape.profile is not None or given is not None and kind not in ('brick_2x2','brick_2x4')) or kind=='plate_2x4':
                 from src.sim.duplo import add_shape
                 add_shape(root,body,name,shape,shape.mass*(self.u([.8,1.2]) if self.dr else 1.),color,brick_contact)
             elif kind=='cap':

@@ -32,10 +32,11 @@ class Shape:
     profile: tuple | None = None   # convex (x, z) polygon, z from 0 (bottom) to body_h; None = box
     grasp_dz: float = 0.005        # TCP height above the bounding-box centre for the grasp
     oriented: bool = False         # square footprint but only one grasp axis (slopes / curves)
+    width: float = WIDTH           # body y extent (m); 2 studs except the slim 1xN bricks
 
     @property
     def size(self) -> np.ndarray:
-        return np.array([self.length, WIDTH, self.body_h + (STUD_H if self.studs else 0.0)])
+        return np.array([self.length, self.width, self.body_h + (STUD_H if self.studs else 0.0)])
 
 
 def _grid(nx: int, ny: int = 2, x0: float = 0.0) -> tuple:
@@ -72,6 +73,12 @@ def _shapes() -> dict:
         # Same definition as so101-twin twin/objects.py (one stud long in x, two wide in y; mass estimated from the
         # 2x2) so tracked twin poses map 1:1. NOT in any training data: sim_env.yaml brick.kinds does not list it.
         Shape('brick_1x2', '', PITCH, BRICK_H, 0.0035, _grid(1)),
+        # Owner 2026-12-06: "slim ones" for the grasp retrain (src/data/gen_skill_segments.py). 1x4: four studs in x,
+        # one stud wide (y); 2x2 plate: half-height 2x2. Masses scaled from the 2x4 brick / 2x4 plate by volume.
+        Shape('brick_1x4', '', L4, BRICK_H, 0.0062, _grid(4, 1), width=PITCH),
+        Shape('plate_2x2', '', L2, PLATE_H, 0.0042, _grid(2), grasp_dz=0.0),
+        # Owner 2026-12-06: the double-high 2x1 on the real table (1x2x2 Duplo).
+        Shape('brick_1x2_tall', '', PITCH, 2 * BRICK_H, 0.0065, _grid(1), grasp_dz=0.008),
     ]
     return {s.name: s for s in shapes}
 
@@ -103,13 +110,13 @@ def add_shape(root: ET.Element, body: ET.Element, name: str, shape: Shape, mass:
     body_mass = mass - stud_mass * len(shape.studs)
     if shape.profile is None:
         ET.SubElement(body, 'geom', {'name': name + '_shell', 'type': 'box', 'mass': f'{body_mass:.6g}', 'rgba': rgba,
-                                     'size': _fmt([shape.length / 2, WIDTH / 2, shape.body_h / 2]),
+                                     'size': _fmt([shape.length / 2, shape.width / 2, shape.body_h / 2]),
                                      'pos': _fmt([0, 0, bottom + shape.body_h / 2]), **contact})
     else:
         asset = root.find('asset')
         if asset is None:
             asset = ET.SubElement(root, 'asset')
-        verts = [(x, y, bottom + z) for x, z in shape.profile for y in (-WIDTH / 2, WIDTH / 2)]
+        verts = [(x, y, bottom + z) for x, z in shape.profile for y in (-shape.width / 2, shape.width / 2)]
         ET.SubElement(asset, 'mesh', {'name': name + '_hull', 'vertex': _fmt(verts)})
         ET.SubElement(body, 'geom', {'name': name + '_shell', 'type': 'mesh', 'mesh': name + '_hull',
                                      'mass': f'{body_mass:.6g}', 'rgba': rgba, **contact})
