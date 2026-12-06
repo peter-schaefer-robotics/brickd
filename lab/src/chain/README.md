@@ -1,196 +1,322 @@
-# The chain page
+# The chain: speech → plan → world → policy → arm (SO-101 brick sorting)
 
-One web page for the demo and for debugging: speech → plan → world → render → policy → watchdog → arm.
+One server that turns a spoken or typed instruction into arm motion on the real SO-101, and one web page that shows
+every step of it. It combines the team's pieces into a single pipeline:
+
+```
+ operator ──speech/text──▶ Parakeet (STT) ──▶ planner: Gemma 4 E4B (tool calls) or keyword rules
+                                                   │  sees: the table as IDs (B# bricks, G# plates, C# clusters)
+                                                   ▼
+                          compiled tasks (pick / place / inspect / layout)  ──▶  watchdog (retries, limits)
+                                                   │
+                     ┌─────────── rig (one of) ────┴──────────────────────────────────────────┐
+                     │ sort    Peter's real-arm sort script (s4 SmolVLA grasp/release + IK)   │ ← the demo worker
+                     │ live/dry/mock/replay   our real-rig backend (VLAs, IK teacher, fusion) │
+                     │ sim     MuJoCo stand-in                                                │
+                     └────────────────────────────────────────────────────────────────────────┘
+                     around every rig: drift-corrected top-camera tracking, 3D brick fits, textures,
+                     clusters of touching bricks, physics-twin rehearsal ("try in sim, run in real"),
+                     PatchCore + YOLO inspection on request
+```
+
+Pages: **chain page** `http://<host>:18800` (debug + demo) and the team's **brickd console** `http://<host>:18801`
+(3D twin; it only proxies `/api/*` to this server).
+
+---
+
+## 1. Run it
+
+**Intel laptop, real arm (the demo).** Park the arm at rest; nothing else may hold the arm or cameras (Studio,
+`~/sort_demo`, `station_capture`); `touch ~/ik_teacher/PAUSE` so the IK-teacher watcher does not start runs.
+
+```bash
+systemd-run --user --unit=so101-chain -p MemoryMax=14G -p MemorySwapMax=0 \
+  -p WorkingDirectory=~/intelhack-main/so101-lab /usr/bin/env \
+  PYTHONPATH=~/intelhack-main/so101-lab SO101_SERVO_DR=real MUJOCO_GL=egl \
+  ~/so101-vla-env/bin/python -u -m src.chain.server --rig sort --planner gemma \
+  --gemma-url http://<robot-laptop-ip>:18790/v1 --bind 0.0.0.0 --port 18800 --device xpu --gate off
+```
+
+Starting `--rig sort` starts the sort script: like `~/sort_demo` it switches torque on and goes to its waiting pose
+at once. Stop it with **STOP** on the page (the script parks the arm at rest, torque off there), then
+`systemctl --user stop so101-chain`. Gemma runs separately (`bash scripts/gemma_server_intel.sh start`, unit
+`so101-gemma`, `http://<robot-laptop-ip>:18790/v1`).
+
+**Without hardware (any laptop).**
 
 ```bash
 cd so101-lab
-systemd-run --user --unit=so101-chain -p MemoryMax=4G -p MemorySwapMax=0 -p WorkingDirectory=$PWD \
-  direnv exec . env PYTHONPATH=. SO101_SERVO_DR=real MUJOCO_GL=egl python -u -m src.chain.server --port 18800
-# http://127.0.0.1:18800   (add --bind 0.0.0.0 for the LAN; --planner gemma --gemma-url http://<host>:18790/v1)
+python -m src.chain.server --rig sim --planner rules                 # MuJoCo stand-in
+python -m src.chain.server --rig sort-fake --sort-dir <dir with the sort script> --planner gemma   # the sort worker on a fake arm
+python -m src.chain.server --rig replay --session <LeRobot session> --episode 3                    # real images, recorded joints
 ```
 
-Open the page on the machine that serves it if you want the microphone: browsers allow it only on `localhost` or HTTPS.
+`sort-fake` needs the sort script and its helpers in `--sort-dir` (on the Intel laptop: `~`), the stills
+of Peter's `grasp_flow_test.py`, and runs his fakes (FK arm, still pictures, scripted policy).
 
-## What is real and what is a stand-in (2026-12-05)
+---
 
-| Stage | Works today | Placeholder (shown greyed on the card, with what is missing) |
-|---|---|---|
-| Speech | typed text; browser speech API; **Parakeet TDT 0.6B v3** on the CPU (`speech.py`, needs `onnx-asr` beside the project) | — |
-| Plan | keyword rules (`planner.py`, no model, never guesses); **Gemma 4 E4B** on the Intel laptop through `src/orchestrator` and `gemma_client.py` (7–10 s per plan); `auto` = rules when they are sure, Gemma otherwise | — |
-| World | MuJoCo scene as a stand-in for reality (`SimRig.world()` emits the twin's message v1 plus `ext`) | `twin-live`: the so101-twin tracker, live |
-| Render | the sim's cameras and the overhead ID image | `train-renderer`: `src/sim/twin_render.py` |
-| Policy | scripted IK as a stand-in | `pi05`: the VLA on the rendered views |
-| Watchdog | **real** (`watchdog.py`): retries, pick-only fallback, scripted IK, then asks the operator | — |
-| Arm | MuJoCo arm | `real`: `twin_drive.py` |
+## 2. Rigs (`--rig`)
 
-## Rigs (`--rig`)
-
-| rig | cameras | arm | policy default | use |
+| rig | cameras | arm | worker / policy | use |
 |---|---|---|---|---|
-| `sim` | MuJoCo | MuJoCo | scripted IK stand-in | planner/watchdog demo, new scenes with 10 colours and all shapes |
-| `replay` | a recorded real session (`--session`, `--episode`) | the recorded joints | the recorded actions | the whole real path on real images, no hardware |
-| `mock` | one recorded real frame | software arm that follows every command, gripper blocks on the brick | real-arm IK teacher | IK teacher and VLAs end to end without hardware |
-| `dry` | live D415 top/side + hand cam | read only | hold | check perception, policy inputs and chunk targets on the rig |
-| `live` | live | **torque on with `--armed`** | hold | owner present; not run on hardware yet |
+| **`sort`** | the script's top + hand (+ side for inspection) | the script's driver | **Peter's sort script**: IK start → s4 grasp → IK carry → s4 release, his fallbacks | **the demo** |
+| `sort-fake` | still pictures | FK fake | same script, scripted fake policy | test the sort worker without hardware |
+| `live` | D415 top/side, hand cam | follower, torque with `--armed` | any LeRobot checkpoint, IK teacher, fusion (`fusion:*`) | our own real-rig backend |
+| `dry` | live | read only | as live | perception and policy inputs on the rig, no motion |
+| `mock` | one recorded frame | software arm | IK teacher | IK teacher / fusion end to end without hardware |
+| `replay` | recorded session | recorded joints | recorded actions | the real path on real images |
+| `sim` | MuJoCo | MuJoCo | scripted IK, any VLA (`sim_vla.py`), Peter's pipeline in sim (`peter:<s4>`) | planner demos, Gemma simulations |
 
-Real rigs: top view = training prep geometry (`configs/real_v3/calib.json`, z=0 warp), markers per mode (PICK crosshair,
-PLACE circle, combined both), side = 4:3 crop + stateless YOLOE cutout, 14:12 calibration, joint-space move to the
-recorded PICK/PLACE start pose before each policy run, chunk 50 / execute 25 at 30 Hz, slew and floor clamps.
-Policy card: any LeRobot checkpoint under `~/so101-models` (split prompts if its `deploy_contract.json` has no
-combined prompt, else combined), `ik-teacher`, `hold`, `replay`; switching loads in the worker. Watchdog ladder on a
-real arm: policy, policy, IK teacher. The planner picture is the height-aware orthophoto (`perception.PlannerView`).
+Every rig implements the same small contract (section 6), so planner, watchdog, page and API never change.
 
-```bash
-# Intel PC, Studio stopped, owner present (not run yet):
-python -m src.chain.server --rig dry --planner gemma --bind 0.0.0.0 --detector-device npu --checkpoint <pretrained_model>
-python -m src.chain.server --rig live --armed ...    # torque on
-```
+---
 
-## Gemma
+## 3. What happens to an instruction
 
-```bash
-bash scripts/gemma_server_intel.sh start|stop|status|logs     # unit so101-gemma on the Intel laptop, http://<robot-laptop-ip>:18790/v1
-python scripts/gemma_bench.py --label x --tool-choice required --terse --max-tokens 400   # timings per model turn
-```
+1. **Speech** (`speech.py`): Parakeet TDT 0.6B v3 on the CPU, or typed text, or the browser's speech API. "stop"
+   (spoken or typed) bypasses the planner.
+2. **World** (rig): bricks, plates, clusters with stable IDs. On the sort rig: the script's own detections in its
+   grasp-fitted map, sizes from our 3D fits, touching bricks as clusters (section 5.4).
+3. **Plan** (`src/orchestrator/gemma.py` via `gemma_client.FastChat`, or `planner.py`): Gemma gets the planner
+   picture (table view with IDs) and a scene table (`B3: red 2x2 brick, footprint 4 studs, …`), calls tools
+   (`describe_scene`, `choose_targets`, `arrange`, `submit_command_chain`, `rerun_inspection`, `continue_chain`,
+   `ask_operator`) and submits a command chain (`Pick up brick B3`, `Drop off at goal object G1`, `IK investigate`,
+   `Drop off at place P2`). 7–10 s per plan on the Intel Arc (llama.cpp Vulkan, prompt cache warm).
+   `auto` = keyword rules when they are sure, Gemma otherwise; Gemma unreachable → rules.
+4. **Compile** (`src/orchestrator/commands.py`): tasks `pick`, `place`, `pick_place` (fused on the sort rig),
+   `place_ik` (layout places with exact yaw), inspection routines.
+5. **Execute** (`Chain.pick/place/investigate` in `server.py`): watchdog per task, events per step, frames to the
+   page; an inspection report goes back to Gemma, which decides the drop-off.
+6. **Report**: chat, events (`runs/chain/<session>/events.jsonl`), the page's stage cards and latencies.
 
-The page talks to it through `gemma_client.FastChat` (default URL above, changeable in the Debug card). Every model
-turn is an event with wall time, generated tokens, tokens per second and cached prompt tokens. Switching the Plan
-backend to `gemma` or `auto` warms the server's prompt cache. If the server does not answer, the page says so and
-falls back to the keyword rules.
+---
 
-## Contract of a rig backend
+## 4. API
 
-`Chain` (in `server.py`) talks to one object, today `SimRig`. A real backend (twin live + `twin_drive`) implements the
-same seven methods; nothing else in the page or the planner changes.
+All JSON. `GET /api/state?after=<rev>` returns 204 when nothing changed (the page polls it).
 
-| Method | Returns | Used for |
-|---|---|---|
-| `world()` | twin message v1 (`twin/protocol.py`) + `ext: {gripper_open 0..1, age_s, tcp}`; bricks carry `color_name`, bins carry `role` | World inspector, IDs |
-| `frames(highlight)` | `{name: RGB array}`: `overlay` (IDs), `top`, `wrist`, `inspect`; later also the three rendered policy views | the page |
-| `obs(task, step)` | `watchdog.Obs`: gripper opening, `held`, lift in mm, distance to the goal | the watchdog, every control step |
-| `attempt_pick(task, strategy, fault, budget)` | `{ok, detail}`; `strategy` is the ladder rung: `policy`, `pick_only`, `scripted_ik` | one pick attempt |
-| `place(task)`, `investigate(...)` | `{ok, detail}`, inspection report | the rest of a task |
-| `refresh(ids)`, `recover()` | — | update IDs after the scene changed; open, lift, go home |
+### Read
 
-The backend must call `on_step()` once per control step (or per chunk). That call publishes the views, feeds the
-watchdog and raises `StopRequested` / `AttemptAborted` inside the skill, which is how Stop and the watchdog interrupt it.
-
-`task` is the orchestrator's `VlaTask` as a dict (`brick`, `brick_source`, `brick_xyz` = green crosshair, `goal`,
-`goal_xyz` = blue circle, `prompt`, `skill`).
-
-## Debug features
-
-- Every stage card: backend switch, status, last latency, last detail. Click it for the backend list and what each
-  placeholder still needs.
-- Events: everything each stage received and returned, filter by stage, click for the full JSON.
-  The same lines go to `runs/chain/<session>/events.jsonl` (link "session log"); recordings go to `audio_NNN.wav`.
-- Inspector tabs: event, stage, world (bricks and plates with positions, joints), watchdog (attempt history, settings).
-- Fault injection for the next policy attempt: `inject miss` (jaws close 5 cm above the brick), `inject stall`
-  (the policy does not move). Use them to watch the ladder work.
-- Pick budget, real-time pace, review-transcript-before-sending, scene seed and brick count.
-- Stop: the button, or the word "stop" typed or spoken; it bypasses the planner.
-
-## Tests
-
-`python -m pytest tests/test_chain_watchdog.py tests/test_chain_planner.py` (21 tests, no simulator needed).
-
-## IK + VLA fusion: rehearse in the twin, play on the arm (`fusion.py`, `peter.py`, `sim_vla.py`)
-
-Policy ids on the real rigs (`--rig mock|dry|live`): `fusion:ik`, `fusion:<checkpoint>` and
-`fusion:smolvla/peter_smolvla_sim_grasp_release_v4` (Peter's pipeline). Every pick is first run in a physics twin of the
-table (SO101Env built from the tracked bricks and plates with `scene_spec`, arm at the real joints, training
-cameras): the VLA `samples` times, then the IK teacher if `ik_fallback`. Only an attempt that held and lifted the
-brick, pushed no other brick more than 20 mm and kept the tool out of the table is played on the arm, joint target
-by joint target through the rig's safety layer (gripper through the training calibration, see `RealRig.twin_m100`).
-The place is rehearsed the same way, continuing in the twin the executed pick left. SimRig (`--rig sim`) offers
-`peter:<s4>` and drives every VLA through the same `sim_vla.py`.
-
-Peter's pipeline (`peter.py`) = the real-arm script `~/smolvla_grasp_test.py -c s4 --go --sort` in sim: IK start
-5.5 cm over the brick top, s4 grasp (20 actions/chunk, closes fully only below 2 cm, holds still while the jaws
-shut, 2 s after the close), IK carry at 14 cm via x 22.5 cm, s4 release (5 s, script opens if it drifts 7 cm).
-
-| API | what |
+| Route | Returns |
 |---|---|
-| `GET /api/state` → `rehearsal` | `{mode, samples, ik_fallback, table_z_mm, twin_profile, servo_dr, pending, attempts[]}`; attempt = `{id, phase, strategy, brick, goal, ok, detail, veto, steps, lift_mm, min_dist_mm, knocked, status, real, frames, plan_steps}`; status rehearsing → reached/failed → waiting → executed → real_ok/real_failed |
-| `GET /api/frame/twin` | the newest rehearsal frame (twin through the real top and side cameras), live while it runs |
-| `GET /api/rehearsal[/<id>[/sheet\|/frame/<i>]]` | all attempts, one, a 6-frame strip (JPEG), any recorded frame (every 3rd step) |
-| `POST /api/rehearsal {"approve": true\|false, "id": n}` | approve mode: play or drop the waiting attempt |
-| `POST /api/rehearsal {"mode": "auto"\|"approve", "samples": n, "ik_fallback": b, "table_z_mm": z, "twin_profile": "full_dr"\|"nominal"}` | settings (also `/api/config {"rehearsal": {...}}`) |
+| `GET /` | the chain page |
+| `GET /api/state` | everything the pages show (below) + the last 160 `events` |
+| `GET /api/frame/<name>` | JPEG of a frame (names below) |
+| `GET /api/rehearsal` | twin rehearsal attempts (`fusion.Fusion.to_json`) |
+| `GET /api/rehearsal/<id>` · `…/<id>/sheet` · `…/<id>/frame/<i>` | one attempt · 6-frame strip (JPEG) · one recorded frame |
+| `GET /api/session.jsonl` | this session's event log |
 
-Start flags: `--fusion-samples 3 --fusion-mode auto|approve`.
+`/api/state` fields: `phase` (`loading|idle|planning|running|asking`), `mode`, `stages[]` (`id`, `label`,
+`backend`, `backends[]` with `ready`/`needs`, `status`, `detail`, `latency_ms`, `runs`), `chat[]`
+(`role` operator|planner|robot|system, `text`, `meta.ask`), `chain` (`instruction`, `planner`, `status`,
+`steps[]` with `status`/`detail`/`attempts`), `watchdog` (task, ladder, attempts, picked, config), `live`
+(step, gripper, held, lift_mm, goal_dist_mm), **`world`** (twin message v1: `bricks[]` id/name/kind/color_name/pos/
+quat/held, `bins[]` id/name/kind/color_name/pos/radius, **`clusters[]`** pos/yaw_rad/size_mm/area_mm2/n_est/colours/
+members, `ext`), `scene` (IDs for chips), `frames` (`{name: rev}`), `arm` (armed, teleop, phase), `rehearsal`,
+`gate` (mode, samples, record, agreement), `config`.
 
-## The sort demo as the worker (`--rig sort`, `rig_sort.py`) and "try in sim, run in real" (`--gate`)
+Frames: `top`, `wrist` (hand), `inspect` (side), `overlay` (planner picture with B#/G#/C#), **`fits`** (the
+tracker's 3D brick boxes, plate rims, drift), **`textures`** (unwrapped faces per brick), `twin` (rehearsal),
+`p_top`/`p_side`/`p_hand` (exactly what a VLA got), `p_inspect` (inspection crop).
 
-`--rig sort` makes Peter's real-arm script the chain's worker: `~/smolvla_grasp_test.py -c s4 --go --sort` (what
-`~/sort_demo` runs; origin/peter-dev `so101-lab/scripts/`) runs **unchanged** in a thread of the chain server. The chain
-steers it from outside (the brick it may see, the plate of the task) and reads its output (prints → events, its web
-view → frames `top`, `wrist`, `p_hand`; `overlay` = its table view with B#/G# for Gemma). The world and IDs come from
-the script's own detections in its fitted map. Pick and place are fused into one task (the script carries right after
-its grasp); a missed brick is retried by the script (3 tries), "out of reach" and "every brick had 3 tries" end the
-task and Gemma asks the operator. Policies: `sort:s4` (default), `sort:release-script`, `sort:scripted` (IK only).
-`--rig sort-fake` runs the same with the fakes of Peter's `grasp_flow_test.py` (FK arm, still pictures): no hardware.
+### Act
 
-**Starting `--rig sort` starts the script: like `~/sort_demo` it needs the arm parked at rest, switches torque on and
-goes to its survey pose at once.** STOP = the script's Ctrl+C (it parks the arm); E-STOP also switches torque off.
+| Route | Body | Does |
+|---|---|---|
+| `POST /api/say` | `{"text": "...", "source": "typed"}` | run an instruction (or answer the pending question) |
+| `POST /api/audio` | 16 kHz WAV bytes | Parakeet → `say` |
+| `POST /api/stop` | `{}` | stop; the sort script parks the arm |
+| `POST /api/estop` | `{}` | stop + torque off on every servo |
+| `POST /api/autosort` | `{"by": "colour"\|"class", "map": {"circle": "cyan", …}}` | sort every free brick, no planner (5.6) |
+| `POST /api/separate` | `{}` or `{"cluster": n}` | run through touching bricks (5.4) |
+| `POST /api/reset` | `{"seed", "count", "shapes", "colors"}` | new scene (sim) / look again (real) |
+| `POST /api/config` | see below | switch backends and settings |
+| `POST /api/rehearsal` | `{"approve": true\|false, "id": n}` or rehearsal settings | approve a twin rehearsal / settings |
+| `POST /api/torque` | `{"on": true, "force": false}` | follower torque (live rig) |
+| `POST /api/teleop` | `{"on": true}` | leader arm drives the follower (live rig) |
+| `POST /api/aim` | `{"brick": "B2"}` | IK hover over a brick, report target vs FK (live rig) |
 
-`--gate advisory|gate|approve|off` (default advisory, rigs with `gate_state()`: the sort rig): before the real worker
-runs a task, the twin rehearses the same task from the tracked table with the sim port of the sort demo
-(`peter.py`, matched to the 22:37 script: IK start, s4 grasp, rescue close, script lift, IK carry, s4 release with the
-script fallback). advisory = always run, show and log the twin's verdict; gate = run only what the twin finished;
-approve = a finished rehearsal waits for `POST /api/rehearsal {"approve": true}`. `state.gate.record` / `agreement`
-compares the twin's verdict with the real outcome per task (calibrate before trusting `gate`). Settings:
-`POST /api/config {"gate": {"mode": "gate", "samples": 2}}`, twin physics `{"rehearsal": {"twin_profile": "nominal"}}`.
+`/api/config` keys: `{"stage": "plan"|"policy"|"speech"|…, "backend": id}` (policy switches load in the worker),
+`realtime`, `gemma_url`, `review_speech`, `fault: "miss"|"stall"`, `clear_faults`, `watchdog: {pick_budget_steps,
+attempt_limit_steps, ladder, …}`, `gate: {mode: off|advisory|gate|approve, samples}`, `rehearsal: {mode, samples,
+ik_fallback, table_z_mm, twin_profile}`, `residual: {gain}`.
 
-Intel laptop, when the arm is free (park it at rest first; Studio and `~/sort_demo` must not hold arm or cameras):
+### Start flags (most used)
 
-    systemd-run --user --unit=so101-chain -p MemoryMax=12G -p MemorySwapMax=0 \
-      -p WorkingDirectory=~/intelhack-main/so101-lab /usr/bin/env \
-      PYTHONPATH=~/intelhack-main/so101-lab SO101_SERVO_DR=real MUJOCO_GL=egl \
-      ~/so101-vla-env/bin/python -u -m src.chain.server --rig sort --planner gemma \
-      --gemma-url http://<robot-laptop-ip>:18790/v1 --bind 0.0.0.0 --port 18800 --device xpu --gate advisory --gate-device cpu
+`--rig`, `--planner rules|gemma|auto`, `--gemma-url`, `--speech`, `--bind`, `--port`, `--device` (VLA), `--detector-device`
+(YOLO: auto/cpu/npu), `--gate off|advisory|gate|approve`, `--gate-device`, `--residual-gain 0.6`, `--inspect-cls`,
+`--inspect-patchcore`, `--inspect-device`, `--sort-dir`, `--sort-top/--sort-hand` (fake stills), `--checkpoint`,
+`--policy`, `--fusion-samples`, `--fusion-mode`, `--armed`, `--max-step-deg 3`, `--torque-pct 50`, `--pick-budget`.
 
-then the chain page http://<robot-laptop-ip>:18800 or the brickd console :18801.
+---
 
-### Anomaly inspection on request (`inspect_auto.py`, sort rig `investigate`)
-Gemma inspects only when the operator asks to look for anomalies/defects/marks. The plan is then
-`Pick up B# → IK investigate`; the sort script grasps and **pauses holding the brick** (hook on its "GOT THE BRICK"),
-and the chain runs **station_capture.py's inspection loop** (imported from `~/station_capture.py`, the loop that collects
-the classifiers' data): via the loading pose to its STATION pose, wrist rolls −140…140° in 35° steps at tilts 0 and
-−15° (jaw tips kept by IK), the side D415, `side_crop()` (the training crops). **Early exit:** a view with a circle or
-cross (classifier ≥ 0.8) or a PatchCore defect, confirmed on a second frame at that pose, ends the sweep; a clean brick
-gets all 18 views (~34 s on the fake arm). Auto-sort uses tilt 0 only with a shorter settle. Then back to where the
-script paused. Every crop is scored by **PatchCore** (general anomalies; median per view, worst view decides; thresholds from `calibration.json`) and
-the **mark classifier** (circle / cross / clean; `good`/`clean` count as clean). The default sim PatchCore gets
-masked crops (as it was fitted); a model passed with `--inspect-patchcore` gets the station crops as they are. Report: `verdict`, `label`
-(circle, cross, clean, defect = anomaly that is neither, uncertain), `score`, per-view numbers. Gemma maps labels to
-goals from the operator's words ("crosses → pink, circles → cyan, clean → green, rest → pink") and drops the brick;
-the paused script resumes and releases into that plate.
-Models: `--inspect-cls <yolo .pt|openvino dir>` and `--inspect-patchcore <model.xml|dir>`. **The defaults are the
-sim-trained ones** (IntelHack `so101-sorter-vision/vision_v6r` classifier, `so101-anomalib-inspection/patchcore_v1`):
-on real crops (checked on top-camera crops) PatchCore gives 0.83–1.0 for clean bricks and the classifier says clean 1.0, so every real
-brick comes out "defect" — pass the real fine-tuned 3-class YOLO and a PatchCore fitted on real clean crops.
+## 5. Design decisions (and why)
 
-### Auto-sort: no text, every brick into the 3 plates (`POST /api/autosort`, page buttons "Sort all")
-Loops over every free brick (nearest to the middle first, each tried once; the sort script retries a grasp itself)
-until none is left or STOP: `{"by": "colour"}` = fastest, no inspection, the sort demo's rule (green → green,
-blue → cyan, rest → pink), pick and drop fused into one script run; `{"by": "class"}` = pick, quick inspection
-(3 wrist rolls × 2 frames), drop by label (default clean → green, circle → cyan, cross / defect / uncertain → pink;
-override with `"map": {"circle": "G3", "clean": "green", ...}`, goal IDs or plate colours). Summary in the chat.
+### 5.1 The sort demo script is the worker, unchanged
+`--rig sort` runs Peter's `~/smolvla_grasp_test.py -c s4 --go --sort` (what `~/sort_demo` starts) **in a thread of
+the chain server, without modifying it**. *Why:* it is the only grasp pipeline that works reliably on the real arm
+(its own start pose, s4 grasp, rescue close, script lift, far-plate spots, release fallback, retries), it keeps
+improving on `peter-dev`, and a fork would drift. The chain steers it from outside through module globals only:
 
-### Moved bowls and plates
-Bricks are found fresh for every task (the script's own search). Plates: the sort script looks once before the grasp,
-so the sort rig looks again **right before every carry** (when the script has the brick, and again after an
-inspection) with the script's own plate finder and map, and updates its plate list in place: the IK carry goes to
-where the plate is now (fake-arm test: plate moved 46 mm during an inspection → carried to the new place). A plate
-the arm hides keeps its last position. The chain also takes every goal's current position (by its ID) right before
-each drop-off (`Chain._goal_now`, all rigs; event `goal_moved` when it moved > 10 mm since the plan).
+| hook | how |
+|---|---|
+| which brick | `ik_start.find_bricks` wrapped: nothing while no task (the script waits), only the task's brick otherwise (same colour, nearest; up to 12 cm after a miss pushed it) |
+| which plate | `BIN_OF_BRICK = {colour: plate}` + `ik_teacher_lib.find_plates` filtered to that plate |
+| progress | its `print` and its web view (`arm_view.ViewServer`) replaced: lines → events and outcomes (`GOT THE BRICK`, `missed`, `released into…`, `putting the brick back`, `every brick left had…`), pictures → frames |
+| policy | `Policy` cached across restarts and wrapped (grasp residual, 5.5) |
+| stop | one `KeyboardInterrupt` in its thread = its own Ctrl+C path (summary, park, torque off at rest) |
 
-### Touching bricks: clusters (`rig_sort._find_clusters`, `separate`, `POST /api/separate`)
-The script's finder drops blobs that are not a single brick (> 4200 mm² or not rectangular). The sort rig keeps them
-as **clusters** (same mask and map as the script): centre, long axis, size, area, estimated count, colours, and the
-members our YOLO tracker separates inside (frame `fits`). They are in `world.clusters` and outlined orange on the
-planner picture. **Separating:** the closed gripper runs straight through the cluster's middle at 12 mm (first run
-across its long axis, the next along it) with the script's IK and driver while the script waits; then the bricks
-are looked at again. Auto-sort does this by itself once no single brick is left (up to 3 rounds); the page has a
-"Separate clusters" button. Fake-arm test on a real frame (cyan 2x3 + blue 1x2 + green 2x4 touching): found as one
-cluster (112×62 mm, ~3), run executed, arm back at its waiting pose. Not yet tried on the real arm.
+Pick and place are **fused** into one task on this rig: the script carries right after its grasp, so it needs the
+plate with the brick. For an **inspection** or a **layout place**, the script grasps and then **pauses holding the
+brick** (inside its "GOT THE BRICK" print) until the chain has inspected it or placed it itself.
+
+### 5.2 Gemma plans, the operator decides the rules
+- Gemma sees IDs, sizes as footprints (from our 3D fits; the script's own sizes mistake 2x2 for 2x4), plates,
+  clusters, and the planner picture. It reasons about order itself ("by size, increasing left to right" → it ranks
+  footprints and calls `arrange` with an arc; the tool computes reachable places and checks spacing).
+- **Inspection only on request** ("look for anomalies", "check for defects"). Then the plan is `Pick → IK investigate`,
+  the report carries `verdict` and `label` (circle / cross / clean / defect / uncertain), and Gemma maps labels to plates
+  from the operator's words (a map for known labels, the operator's description for the rest, or it asks).
+- Rules planner as a fallback and for speed; "stop" never goes through a model.
+
+### 5.3 Two detectors, each for what it does best
+- **Positions and "which bricks exist"**: the sort script's colour-blob finder in its own table map. That map was
+  fitted to where human operators closed the gripper (78 grasps, 6 mm) and re-aligns to a reference picture on every
+  frame, so the arm's targets come from the same frame the arm was calibrated in.
+- **Sizes, 3D boxes, textures, cluster members**: our YOLO11n-seg tracker (`perception.py`, `FitsView`), matched to
+  the script's bricks by raw pixel; sizes are a vote over the last 7 fits (one frame with the arm passing can't flip
+  them).
+- *Known weakness:* the world list is rebuilt from the script's latest look, so it thins out while the arm crosses
+  the view; YOLO has no yellow class and misses a cyan brick on the cyan plate.
+
+### 5.4 Touching bricks: clusters, separated by running through them
+The script's finder drops blobs that are not one brick (> 4200 mm² or not rectangular). The sort rig keeps them as
+**clusters** from the same mask (centre, long axis, size, estimated count, colours, members from YOLO), outlines them
+orange (`C1 ~3 touching`), and **separates** them: the closed gripper runs straight through the middle at 12 mm, first
+across the cluster's long axis, then along it, with the script's IK and driver while the script waits; then the table
+is looked at again. Auto-sort does this itself when no single brick is left (≤ 3 rounds).
+
+### 5.5 Grasp residual (sim-to-real nudge)
+42 real s4 grasps closed on average **12 mm short in x** (hits and misses alike; misses add 9–15 mm spread); in the sim
+twin s4 closes centred → a sim-to-real offset. The sort rig wraps s4's chunks: below 6 cm (full strength at 3 cm) one
+damped least-squares Jacobian step per action pulls the gripper's xy toward the brick centre the script chose,
+`gain` 0.6, ≤ 20 mm per action, height and gripper untouched. Off with `--residual-gain 0` or
+`POST /api/config {"residual": {"gain": 0}}`.
+
+### 5.6 Auto-sort
+`POST /api/autosort` / page buttons: every free brick, nearest the middle first, until none is left or STOP; failed
+bricks get a second pass at the end. `colour` (fastest, no inspection, the demo's rule green → green, blue → cyan,
+rest → pink), `class` (pick, quick station inspection, drop by label; default clean → green, circle → cyan,
+cross/defect/uncertain → pink, override with `map`).
+
+### 5.7 Inspection: PatchCore + mark classifier on the station loop
+`inspect_auto.py` scores crops with PatchCore (general anomalies, thresholds from `calibration.json`, worst view
+decides) and an Ultralytics classifier (circle / cross / clean; `good`/`clean` = clean). The motion and crops are
+**`station_capture.py`'s loop, imported as is** (the loop that collects the classifiers' data: STATION pose, rolls
+−140…140° in 35° steps, tilts 0/−15° with the jaw tips kept by IK, side D415, `side_crop`), with an **early exit**: a
+confirmed circle/cross or PatchCore defect ends the sweep. *Why the same loop:* the models only work on the crops they
+were trained on. Models: `--inspect-cls`, `--inspect-patchcore`. The defaults are sim-trained and call every real brick
+a defect — pass the real ones.
+
+### 5.8 Try in sim, run in real (`fusion.py`, `--gate`)
+A **physics twin** of the table (the training simulator, built from the tracked bricks and plates with the
+randomizer's `scene_spec`, arm at the real joints, the training cameras) rehearses a task before the real arm moves.
+- Sort rig: the twin runs the sim port of the sort demo (`peter.py`: same start pose, s4, rescue close, script lift,
+  IK carry, release fallback). `--gate advisory` (show and log, always run real), `gate` (run only what the twin
+  finished), `approve` (operator approves each rehearsal). `state.gate.record/agreement` logs twin vs real.
+- Real rig (`fusion:<checkpoint>`): VLA tries in the twin, IK fallback, the winning joint trajectory is played on the
+  arm through the safety layer.
+- *Status:* the twin is stricter than reality today (physics with the real servo profile); keep `advisory`/`off` until
+  the agreement log says otherwise.
+
+### 5.9 Calibration
+- **Top camera drift:** the camera moved ~13 mm last night. `TopGeometry.align` measures the live view against the
+  reference view of the map (ORB homography on the static scene, every 3 s) and applies it **to coordinates**
+  (`DriftCamera`); frames are never resampled. Detection runs on raw frames; the top-down warp exists only for
+  policies trained on it.
+- **3D top camera:** factory D415 intrinsics + a pose fitted to the depth-measured table (605 mm, 34°; 4 mm against
+  the grasp-fitted table map), `configs/calibration/top_camera_3d_2026-12-05.json`. Used for everything off the table
+  plane (brick top faces, plate rims, parallax); positions on the plane stay with the map.
+- **Gripper units:** the 14:12 recalibration moved the gripper zero ~560 ticks; twin ↔ real gripper goes through the
+  training calibration (`RealRig.twin_m100`).
+- *Open:* joint zero offsets (our fit vs the training conversion disagree by several degrees), side camera.
+
+### 5.10 Things that move
+Bricks are found fresh for every task. Plates are looked at again **right before every carry** (the sort rig updates
+the script's plate list in place) and the chain re-reads every goal's position by ID before each drop-off
+(`Chain._goal_now`, event `goal_moved`).
+
+### 5.11 Safety
+- STOP is one interrupt; the script parks the arm and switches torque off at rest. (A double interrupt once skipped
+  the park; `_check_stop` now raises once per stop.) E-STOP also switches torque off immediately.
+- The chain's watchdog never aborts the sort script mid-motion; limits are task-level: 3 misses per brick, a brick
+  not seen for 15 s after a miss, 150 s without an answer → a failed attempt, the planner/operator decides.
+- Torque-on runs only with the owner present; the server runs as a user unit with `MemoryMax`; on the Intel laptop
+  check `fuser /dev/ttyACM1 /dev/video*` before starting.
+
+---
+
+## 6. Rig contract (for a new backend)
+
+| method | returns |
+|---|---|
+| `world()` | twin message v1 (+ `clusters`, `ext`) |
+| `frames(highlight)` | `{name: RGB}` |
+| `obs(task, step)` | `watchdog.Obs` (gripper, held, lift_mm, goal distance) |
+| `attempt_pick(task, strategy, fault, budget)` · `place(task)` · `investigate(...)` | `{ok, detail}` · inspection report |
+| `refresh(ids)` · `recover()` · `reset(...)` · `halt(estop)` | — |
+| attributes | `ids` (SceneIds), `overlay`, `mode`, `ladder`, `pick_budget`, `fuse_pick_place`, `stage_backends`, `live_frames` |
+| optional | `policy_options/set_policy`, `arm_status`, `set_torque/set_teleop/aim`, `gate_state` (enables `--gate`), `separate`, `residual_gain` |
+
+The rig calls `on_step()` per control step (or, like the sort rig, the chain calls it while it waits); that publishes
+frames, feeds the watchdog and raises `StopRequested` / `AttemptAborted`. Errors that should count as a failed
+attempt subclass `rig_real.RigError`.
+
+---
+
+## 7. Measured (real arm unless noted, 2026-12-05/06)
+
+| what | result |
+|---|---|
+| Gemma → sort script, "put the red brick in the green plate" | done in 30 s (3.8 s in Gemma) |
+| Colour auto-sort, 14 bricks | **10 sorted in 372 s** (second pass recovered 2; misses: grasp ×2, pushed away ×2) |
+| s4 grasps without residual (42 trials, `~/grasp` + chain) | 22 hits; all closed ~12 mm short in x |
+| With residual | red 2x2 ✓, cyan 2x3 ✓ (first try), yellow 2x4 gripped but slipped on the lift — too few to quantify |
+| Half circle by size (Gemma + layout + IK placement) | placement at P1 exact; Gemma's order 6/7 right with footprints; run stopped on bricks outside s4's area |
+| Tracking vs FK at grasps | median 4 mm (drift-corrected map) |
+| Top camera drift, last night | 3.6 px → 16 px; corrected to 0.3–0.5 px |
+| 3D camera (depth + factory K) vs map | median 4.2 mm |
+| Twin rehearsal of the sort demo (sim) | s4 picks + releases in the twin; stricter than reality with the real servo profile |
+| Inspection loop | 18 views ~34 s (fake arm); early exit on the first confirmed hit |
+
+---
+
+## 8. Known limits
+
+- s4 grasps only in its training area (x 21–36 cm from the base, |y| < 9 cm) and has never seen 1x2 bricks.
+- The sort script's finder skips touching bricks (now: clusters + separation, not yet tried on the real arm).
+- Default inspection models are sim-trained (see 5.7); real ones are being trained from `station_capture` data.
+- Joint zero offsets unresolved; side camera uncalibrated; the twin gate is not yet calibrated against reality.
+- YOLO: no yellow class; cyan on cyan undetected; plate rim fits a few mm off.
+
+---
+
+## 9. Files
+
+| file | what |
+|---|---|
+| `server.py` | `Chain` (planner, watchdog, execution, auto-sort, gate), HTTP API, `SimRig` |
+| `rig_sort.py` | the sort script as the worker (hooks, hold mode, inspection, layout placement, residual, clusters, separation) |
+| `rig_real.py` | our real-rig backend (follower, cameras, VLAs, IK teacher, fusion play) |
+| `follower.py` | Feetech bus, calibration, follower arm, teleop |
+| `perception.py` | top geometry (drift, 3D camera), YOLO detector, tracker, plate/brick fits, planner view, `FitsView` |
+| `fusion.py` · `peter.py` · `sim_vla.py` | physics twin + rehearsal · the sort demo in sim · checkpoints driving a MuJoCo arm |
+| `inspect_auto.py` | PatchCore + classifier scoring, inspection report |
+| `watchdog.py` · `planner.py` · `gemma_client.py` · `speech.py` | watchdog · keyword rules · fast Gemma client · Parakeet |
+| `chain.html` | the page |
+| `../orchestrator/` | Gemma tools, scene IDs, command compiler, layouts |
+| `../../scripts/perception_testcase.py` | the tracker on a recorded top video: 3D boxes overlay + textures |
+| `../../configs/calibration/top_camera_3d_2026-12-05.json` (+ `top_ref_*.jpg`) | 3D top camera and drift reference |
+
+Tests: `python -m pytest tests/test_chain_*.py tests/test_orchestrator.py` (85, no hardware).
