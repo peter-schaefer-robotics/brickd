@@ -80,8 +80,16 @@ never pick a brick that is not pickable; bricks lying in a goal object may be pi
 asks for it ("take the red brick out of the bowl"); keep the chain as short as the instruction allows.
 
 Inspections: "IK investigate" is a tool. It shows the held brick to the inspection camera and returns an inspection
-report: verdict clean / defect / uncertain, a score from 0 (normal) to 1 (anomalous), the clean/reject thresholds
-and a reason. You do not need to know how the score is computed; act on the verdict.
+report: verdict clean / defect / uncertain, a score from 0 (normal) to 1 (anomalous), the clean/reject thresholds,
+a label and a reason. You do not need to know how the score is computed; act on the verdict and the label.
+Only inspect when the operator asks to look for anomalies, defects, marks or damage; never on your own.
+The label names what was found: "circle" or "cross" (a mark of that shape), "clean" (nothing found) or "defect"
+(an anomaly that is neither circle nor cross). When the operator says which anomalies go where ("crosses into the
+pink plate, circles into the cyan one, clean ones on the green"), build that map once (label -> goal ID, write it
+in your explanation) and after every report drop the brick off by the map. A label the operator did not map goes
+where they said the rest goes ("everything else to pink"); if they said nothing for it, use the role rule below;
+if the operator described an anomaly the labels do not cover, assign the destination the way they described it,
+or ask_operator when the report cannot tell.
 - If the drop-off depends on the result (sorting good vs. defective), END the chain with "IK investigate".
   You get the report and then decide the drop-off.
 - clean -> drop off at the goal object whose role is 'good'; defect -> the goal object whose role is 'reject'
@@ -114,11 +122,15 @@ TOOLS = [
                        "P1..Pn, a preview image and the command chain to submit.",
         "parameters": {"type": "object", "properties": {
             "shape": {"type": "string", "enum": ["arc", "circle", "line", "grid"],
-                      "description": "arc = part of a circle (half circle: start_deg 90, end_deg -90); circle = "
-                                     "all the way round a center; line = from start to end; grid = rows x columns."},
+                      "description": "arc = part of a circle; a half circle in front of the robot = arc with center "
+                                     "'robot' and the default angles (P1 on the left at +50 deg, the last place on "
+                                     "the right at -50 deg); circle = all the way round a center; line = from start "
+                                     "to end; grid = rows x columns."},
             "places": {"type": "integer", "description": "Number of places in the shape (may exceed the bricks; "
                                                           "extra places stay empty, e.g. gaps between colour groups)."},
-            "assignments": {"type": "array", "description": "Which brick goes to which place (1 = first place).",
+            "assignments": {"type": "array", "description": "Which brick goes to which place (1 = first place). "
+                            "You decide the order: e.g. by size, compare the bricks' footprints in the scene table "
+                            "(1x2 < 2x2 < 2x3 < 2x4); for an arc P1 is on the left.",
                             "items": {"type": "object", "properties": {
                                 "brick": {"type": "string", "description": "Brick ID (B#)."},
                                 "place": {"type": "integer", "description": "Place index 1..places."}},
@@ -317,7 +329,8 @@ class Orchestrator:
                     "center or fewer places", "limits": "places must lie 12-41 cm ahead of the robot base, at most "
                     "20 cm left/right and 16-40 cm from the base. An arc around the robot: radius 20-30 cm within about "
                     "+/-50 deg; a half circle (start_deg 90, end_deg -90) needs center 'table' or a Q##/G# ID and a "
-                    "radius up to about 14 cm; goal objects and bricks that stay must be avoided"}
+                    "radius up to about 14 cm; goal objects and bricks that stay must be avoided. Retry with a "
+                    "smaller radius or narrower angles before asking the operator."}
         ids.layout = layout
         lines = layout_chain(layout)
         plan.layout = {"params": layout.params, "places": layout.table(), "chain": lines, "reasoning": str(reasoning)}

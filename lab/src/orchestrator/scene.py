@@ -151,7 +151,9 @@ class SceneIds:
         for b in self.bricks:
             status = ("lies in " + b.in_goal + ", can be picked out by its ID") if b.in_goal and b.visible else \
                 "pickable" if b.pickable else "hidden/buried"
-            lines.append(f"  {b.id}: {b.color} {pretty_kind(b.kind)}, in {b.quadrant or 'no quadrant'}, {status}")
+            m = re.search(r"(\d)x(\d)", b.kind or "")
+            size = f", footprint {int(m.group(1)) * int(m.group(2))} studs" if m else ""
+            lines.append(f"  {b.id}: {b.color} {pretty_kind(b.kind)}{size}, in {b.quadrant or 'no quadrant'}, {status}")
         if not self.bricks:
             lines.append("  (none)")
         lines.append("GOAL OBJECTS (drop-off targets):")
