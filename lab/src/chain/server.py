@@ -43,7 +43,7 @@ _DO_RE = re.compile(r"^\s*(can|could|would|will|please|bitte|kannst|k\u00f6nntes
 # owner 2026-12-06 09:17 ("why is it putting all bricks in the same box"): Gemma, told "sort by defects" and then
 # "put b5 into green", sent every remaining brick to green without inspecting. A sort-by-defect / by-colour sentence
 # now runs the deterministic auto-sort (inspect each brick, class -> plate in code; skips unreachable bricks).
-_SORT_RE = re.compile(r"\b(sort|sortier\w*)\b", re.I)
+_SORT_RE = re.compile(r"\b(sort\w*|sortier\w*)\b", re.I)
 _BY_CLASS_RE = re.compile(r"\b(defect\w*|class\w*|anomal\w*|inspect\w*|mark\w*|fehler\w*|cross|circle)\b", re.I)
 _BY_COLOUR_RE = re.compile(r"\b(colou?r\w*|farbe\w*)\b", re.I)
 
@@ -53,19 +53,83 @@ _PLAIN_SORT_RE = re.compile(r"^\s*(please\s+|bitte\s+)?(sort|sortier\w*)(\s+(all
                             r"(\s+(class(es)?|type))?\s*[.!]?\s*$", re.I)
 
 
+_RULE_RE = re.compile(r"\b(into|in the|put|place|if|otherwise|else|->|then|corner|box|bowl|plate|bin|pink|purple|cyan|"
+                      r"blue|green|red|orange|yellow|half circle|arc|line|row|grid|circle shape)\b", re.I)
+
+
 def autosort_intent(text: str) -> str | None:
-    """'class' / 'colour' for a PLAIN sort-everything sentence ("sort the bricks by defects", "sort by colour"); anything
-    more (owner 09:25: "whenever I give it any sort command it always does sort by class": "sort the rest by colour,
-    put all with a cross into the top right corner" went to the class sort) is left to the planner."""
-    m = _PLAIN_SORT_RE.match(text or "")
-    if not m:
+    """'class' / 'colour' for a sort-everything sentence without its own rule: "sort the bricks by defects", "please
+    keep sorting after defect type" (owner 12:41: that went to Gemma and ended "Done" without inspecting), "sort by
+    colour". A sentence that states its own rule or shape ("crosses into pink", "in a half circle", "put ...") goes to
+    the planner (owner 09:25: "whenever I give it any sort command it always does sort by class")."""
+    t = text or ""
+    if not _SORT_RE.search(t):
         return None
-    by = m.group("by")
-    if _BY_CLASS_RE.fullmatch(by):
+    m = _PLAIN_SORT_RE.match(t)
+    if m and _BY_CLASS_RE.fullmatch(m.group("by")):
         return "class"
-    if _BY_COLOUR_RE.fullmatch(by):
+    if m and _BY_COLOUR_RE.fullmatch(m.group("by")):
+        return "colour"
+    if _BY_CLASS_RE.search(t) and not _RULE_RE.search(t.replace("circle", "").replace("cross", "")):
+        return "class"
+    if re.search(r"\b(by|after|nach)\s+(their\s+|the\s+)?colou?rs?\b", t, re.I) and not _RULE_RE.search(
+            re.sub(r"colou?rs?", "", t, flags=re.I)):
         return "colour"
     return None
+
+
+_SHAPE_RE = re.compile(r"\b(half[ -]?circle|semi[ -]?circle|arc|curve|circle)\b", re.I)
+_HUE_RE = re.compile(r"\b(hue|rainbow|colou?rs?|farbe\w*)\b", re.I)
+_CLASS_TOK = [(re.compile(r"\bcross(es)?\b|\bkreuz\w*", re.I), ["cross"]),
+              (re.compile(r"\bcircles?\b|\bkreis\w*", re.I), ["circle"]),
+              (re.compile(r"\b(good|clean|fine|ok|okay|gut\w*|perfect)\b", re.I), ["clean"]),
+              (re.compile(r"\b(defect\w*|damaged|broken|bad|faulty|anomal\w*)\b", re.I), ["circle", "defect", "uncertain"]),
+              (re.compile(r"\b(other\w*|rest|remaining|else|everything else|anything else|sonst\w*)\b", re.I), ["_rest"])]
+_BOX_TOK = [(re.compile(r"\b(purple|violet|lila)\b", re.I), "purple"), (re.compile(r"\bpink\b", re.I), "pink"),
+            (re.compile(r"\b(cyan|blue|turquoise|blau)\b", re.I), "cyan"), (re.compile(r"\b(green|grün|gruen)\b", re.I), "green"),
+            (re.compile(r"\bred\b", re.I), "red"), (re.compile(r"\borange\b", re.I), "orange"),
+            (re.compile(r"\byellow\b", re.I), "yellow")]
+
+
+def class_rules(text: str) -> dict:
+    """Simple class -> box rules from the operator's words, in code: "if they have a cross put them in pink otherwise
+    into green" -> {cross: pink, clean/circle/defect/uncertain: green}. Each class word takes the first box colour
+    after it (before the next class word)."""
+    t = text or ""
+    hits = sorted((m.start(), m.end(), labels) for rx, labels in _CLASS_TOK for m in rx.finditer(t))
+    boxes = sorted((m.start(), box) for rx, box in _BOX_TOK for m in rx.finditer(t))
+    out, rest = {}, None
+    for i, (st, en, labels) in enumerate(hits):
+        nxt = hits[i + 1][0] if i + 1 < len(hits) else len(t)
+        box = next((b for p, b in boxes if en <= p < nxt), None)
+        if box is None:
+            continue
+        for lab in labels:
+            if lab == "_rest":
+                rest = box
+            elif lab not in out:
+                out[lab] = box
+    if rest:
+        for lab in ("clean", "cross", "circle", "defect", "uncertain"):
+            out.setdefault(lab, rest)
+    return out
+
+
+def sort_route(text: str) -> dict | None:
+    """Every sort instruction gets a code path, never the planner (owner 12:44: "make sure other sorts don't go to
+    gemma"): a shape + hue/colour -> the arrangement in code; class words or class rules -> auto-sort by class (with
+    the rules as its map); colour -> auto-sort by colour; any other sort -> auto-sort by class. None: not a sort."""
+    t = text or ""
+    if not _SORT_RE.search(t):
+        return None
+    if _SHAPE_RE.search(t) and (_HUE_RE.search(t) or not _BY_CLASS_RE.search(t)):
+        return {"mode": "arrange", "shape": "arc", "order": "hue"}
+    rules = class_rules(t)
+    if rules or _BY_CLASS_RE.search(t):
+        return {"mode": "class", "map": rules}
+    if _HUE_RE.search(t):
+        return {"mode": "colour"}
+    return {"mode": "class", "map": {}}
 
 
 def is_question(text: str) -> bool:
@@ -559,7 +623,9 @@ class Chain:
             steps[index].update(status=status, **({"detail": detail} if detail is not None else {}), **kw)
             self.set_chain(steps=steps)
 
-    LIVE_FPS = 15.0
+    # 8 fps (was 15): every live frame bumps the state rev, and the twin console re-renders everything on each new
+    # state (Firefox ~37 % CPU at 18 revs/s); the kiosk froze first under load (owner 12:47 "FIX THE FREEZES")
+    LIVE_FPS = float(os.environ.get("SO101_LIVE_FPS", "8"))
 
     def _live_loop(self):
         """The overhead and hand cameras on the page at up to LIVE_FPS (rig.live_now(): the camera readers' newest
@@ -585,12 +651,32 @@ class Chain:
                     kw[name] = rev
                 if kw:
                     self.publish(frames={k: v[0] for k, v in self.frames.items()})
+                if hasattr(self.rig, "detect_now") and self.rig.detect_now():
+                    self._last_views = 0.0                    # a new detection: publish world + tracker views now
+                # owner 12:36 "brick tracking is completely broken" / "doesn't update tracking in the UI": the world and
+                # the tracker views were only published from the chain thread (arm steps, or idle); auto-sort's
+                # "waiting for more bricks" loop only sleeps. Publish them from here whenever nobody did for 0.7 s.
+                if time.time() - getattr(self, "_last_views", 0.0) > 0.7:
+                    self.refresh_views()
             except Exception:
                 log.exception("live frames")
                 time.sleep(1.0)
             time.sleep(max(0.005, 1.0 / self.LIVE_FPS - (time.time() - t0)))
 
     def refresh_views(self, world=True):
+        if not hasattr(self, "_views_lock"):
+            self._views_lock = threading.Lock()
+        if not self._views_lock.acquire(timeout=2.0):     # the live loop and the chain thread both call this
+            return
+        try:
+            self._last_views = time.time()
+            self._refresh_views(world)
+        finally:
+            self._views_lock.release()
+
+    def _refresh_views(self, world=True):
+        if world and getattr(self.rig, "ids", None) is None:
+            world = False                                  # before the first look (start-up): frames only
         frames = self.rig.frames(self._highlight)
         with self.lock:
             rev = self.state["rev"] + 1
@@ -1073,15 +1159,26 @@ class Chain:
         self.publish(phase="asking" if self.pending else "idle")
 
     def run_instruction(self, text: str):
+        if hasattr(self.rig, "goal_notes"):
+            self.rig.goal_notes = {}                       # the class labels belong to the defect sort only
         if is_question(text) and self.backend("plan") != "rules":
             return self.answer_question(text)
-        by = autosort_intent(text) if hasattr(self.rig, "attempt_pick") and hasattr(self, "run_autosort") else None
-        if by is not None:
+        route = sort_route(text) if hasattr(self.rig, "attempt_pick") and hasattr(self, "run_autosort") else None
+        if route is not None:
             self.pending = None
-            self.chat("planner", f"Sorting every brick by {'defect class (inspected one by one)' if by == 'class' else 'colour'}"
-                                 " with the auto-sort; bricks the arm cannot reach are skipped.")
-            self.history.append(f"{text.strip()!r} -> auto-sort by {by}")
-            return self.run_autosort({"by": by, "map": {}, "keep": True})
+            self._said = text.strip()
+            if route["mode"] == "arrange":
+                self.history.append(f"{text.strip()!r} -> arrangement by hue (code)")
+                return self.run_code_arrange(text, route)
+            by = route["mode"]
+            if route.get("map"):
+                self.chat("planner", "Your rules: " + ", ".join(f"{k} -> {v}" for k, v in route["map"].items())
+                          + "; the rest as usual (good -> green, cross -> purple, other problems -> blue).")
+            else:
+                self.chat("planner", f"Sorting every brick by {'defect class (inspected one by one)' if by == 'class' else 'colour'}"
+                                     " with the auto-sort; bricks the arm cannot reach are skipped.")
+            self.history.append(f"{text.strip()!r} -> auto-sort by {by}" + (f" with {route['map']}" if route.get("map") else ""))
+            return self.run_autosort({"by": by, "map": route.get("map") or {}, "keep": True})
         self._said = text.strip()
         if self.pending:
             instruction, question = self.pending
@@ -1218,6 +1315,25 @@ class Chain:
                 self.event("plan", "warm", f"warm-up failed: {exc}")
         threading.Thread(target=work, daemon=True, name="gemma-warm").start()
 
+    def run_code_arrange(self, text, route):
+        """The hue arrangement without the planner (owner 12:44)."""
+        from src.orchestrator.gemma import Orchestrator
+        self.rig.refresh(self.rig.ids)
+        ids = self._apply_skips(self.rig.ids)
+        orch = Orchestrator(None, fuse_pick_place=self.rig.fuse_pick_place, replan=True, on_layout=self.set_layout)
+        self.publish(phase="running")
+        self.set_chain(instruction=text, planner="code: arrangement by hue", status="running", steps=[])
+        self.stage("plan", status="ok", detail="arrangement by hue in code (no planner)")
+        plan = orch.run_code_arrange(text, ids, self, shape=route.get("shape", "arc"), order=route.get("order", "hue"))
+        self.event("plan", "plan", f"code arrangement: {plan.status} ({plan.seconds} s)", {"commands": plan.commands,
+                   "explanation": plan.explanation})
+        if plan.explanation:
+            self.chat("planner", plan.explanation)
+        self.chat("robot", "Done." if plan.status == "done" else f"I stopped with status '{plan.status}'.")
+        self.set_chain(status="done" if plan.status == "done" else "failed")
+        self.publish(phase="idle")
+        return plan.status
+
     def _plan_gemma(self, text, ids) -> str:
         from src.orchestrator.gemma import Orchestrator
         tracer = TracingChat(self.gemma(), self)
@@ -1302,7 +1418,10 @@ class Chain:
                 elif cmd == "say":
                     self.run_instruction(arg)
                 elif cmd == "autosort":
-                    self.run_autosort(arg)
+                    try:
+                        self.run_autosort(arg)
+                    finally:
+                        self._autosort_waiting = False
                 elif cmd == "separate":
                     self.stage("arm", status="active", detail="running through touching bricks")
                     r = self.rig.separate(arg)
@@ -1349,6 +1468,15 @@ class Chain:
         self.set_chain(instruction=f"auto-sort all bricks by {by}", planner="auto-sort", status="running", steps=[])
         self.chat("system", f"Auto-sort by {by}: " + (", ".join(f"{k} -> {v}" for k, v in cmap.items()) if by == "class"
                   else "green -> green, blue -> cyan, the rest -> pink") + ". STOP ends it.")
+        if by == "class":                          # owner 12:36: label the boxes with the classes they take
+            notes = {}
+            for label, plate in cmap.items():
+                g = self._goal_for(plate)
+                if g is not None:
+                    name = {"clean": "good", "cross": "cross"}.get(label, "other problems")
+                    if name not in notes.get(g.id, ""):
+                        notes[g.id] = (notes.get(g.id, "") + " / " + name).strip(" /")
+            self.rig.goal_notes = notes
         far_g = [g for g in self.rig.ids.goals if not self._goal_reachable(g)]
         if far_g:
             far |= {g.id for g in far_g}
@@ -1380,12 +1508,19 @@ class Chain:
                         self.chat("robot", "Table sorted; waiting for more bricks (STOP ends auto-sort).")
                         self.publish(phase="running")
                     waiting = True
+                    self._autosort_waiting = True          # POST /api/recalibrate may run now (arm parked, no task)
                     names = {x.id for x in ids.bricks if x.pickable}
                     tried = {k: v for k, v in tried.items() if k in names}
                     time.sleep(2.0)
                     continue
                 break
+            lk = self._recal_lk()
+            if not lk.acquire(timeout=0.05):              # the camera is being recalibrated: look again after it
+                time.sleep(0.3)
+                continue
             waiting = False
+            self._autosort_waiting = False
+            lk.release()
             b = min(free, key=lambda x: float(np.hypot(x.xyz[0] - 0.28, x.xyz[1])))
             pre = None
             if by == "colour":
@@ -1429,7 +1564,10 @@ class Chain:
             if not r["ok"]:
                 # out of the worker's reach: a second pass can't help (04:30: B1 was tried twice in a row, 4 s each)
                 reach = any(w in r["detail"] for w in ("out of the arm's reach", "unreachable"))
-                tried[b.id] = 2 if reach else tried.get(b.id, 0) + 1
+                stuck = "would not take" in r["detail"]           # lies against a plate: a second pass can't help
+                if stuck:
+                    self.chat("robot", f"{b.id} lies against a plate, I can't pick it there: please slide it free.")
+                tried[b.id] = 2 if reach or stuck else tried.get(b.id, 0) + 1
                 failed.append(f"{b.id}: {r['detail'][:80]}")
                 continue
             label = pre["label"] if pre else ""
@@ -1466,6 +1604,70 @@ class Chain:
         self.event("chain", "autosort", f"{len(done)} sorted, {len(failed)} not, {took:.0f} s",
                    {"done": done, "failed": failed, "by": by, "map": cmap})
         self.publish(phase="idle")
+
+    # ---- camera recalibration (POST /api/recalibrate) -------------------------------------------------------
+    def _recal_lk(self) -> threading.Lock:
+        return self.__dict__.setdefault("_recal_lock", threading.Lock())
+
+    def _recal_refusal(self) -> str | None:
+        """Why the camera can't be recalibrated now (None = it can): only while the arm is still: chain idle or asking,
+        or auto-sort waiting for bricks (no task on the worker)."""
+        phase = self.state.get("phase")
+        if phase in ("idle", "asking"):
+            return None
+        if phase == "running" and getattr(self, "_autosort_waiting", False) and getattr(self.rig, "task", None) is None:
+            return None
+        return (f"The arm is busy ({phase}): recalibrate when the chain is idle or auto-sort waits for bricks "
+                f"(or press Stop first).")
+
+    def recalibrate(self, req: dict) -> tuple[int, dict]:
+        """The overhead camera was knocked: re-base it on the chain's own live frames (src/chain/topcam_recal.py, the
+        same computation as scripts/recal_topcam.py), write the files (backups) and hot-reload the arm's map and the
+        tracker. {"force": re-base even below 3 px, "dry_run": measure only, "frames": 6}. The before/after picture
+        becomes frame 'recal'."""
+        from src.chain import topcam_recal as R
+        lk = self._recal_lk()
+        if not lk.acquire(blocking=False):
+            return 409, {"ok": False, "error": "a recalibration is already running"}
+        try:
+            why = self._recal_refusal()
+            if why:
+                return 409, {"ok": False, "error": why}
+            self.event("perception", "recal", "recalibrating the overhead camera on live frames")
+            try:
+                res = R.live_recalibrate(self.rig, n=max(2, min(int(req.get("frames", 6)), 12)),
+                                         force=bool(req.get("force")), dry_run=bool(req.get("dry_run")),
+                                         paths=getattr(self, "recal_paths", None))
+            except R.RecalError as exc:
+                pic = exc.picture
+                if pic is not None:
+                    self._recal_frame(pic)
+                self.event("perception", "recal_refused", str(exc))
+                self.chat("system", f"Camera not recalibrated: {exc}")
+                return 422, {"ok": False, "error": str(exc), "frame": "recal" if pic is not None else None}
+            except Exception as exc:
+                log.exception("recalibrate")
+                self.event("perception", "error", f"recalibrate: {type(exc).__name__}: {exc}")
+                return 500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            lk.release()
+        res["frame"] = "recal"
+        self._recal_frame(res.pop("picture"))
+        self.event("perception", "recal_done" if res["changed"] else "recal_checked", res["message"],
+                   {k: v for k, v in res.items() if k != "per_frame"})
+        self.chat("robot" if res["changed"] else "system", res["message"])
+        if res["changed"]:
+            with self.lock:
+                self.state = {**self.state, "recal": {"clock": time.strftime("%H:%M:%S"), "shift_px": res["shift_px"],
+                                                      "message": res["message"], "n": (self.state.get("recal") or {}).get("n", 0) + 1}}
+            self.publish()
+        return 200, res
+
+    def _recal_frame(self, bgr):
+        with self.lock:
+            rev = self.state["rev"] + 1
+        self.frames["recal"] = (rev, jpeg(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)))
+        self.publish(frames={k: v[0] for k, v in self.frames.items()})
 
     # ---- requests from the page -------------------------------------------------------------------------
     def say(self, text: str, source="typed") -> tuple[int, dict]:
@@ -1700,6 +1902,8 @@ class Handler(BaseHTTPRequestHandler):
             ch.cmds.put(("autosort", {"by": req.get("by", "class"), "map": req.get("map") or {},
                                       "keep": bool(req.get("keep", True))}))
             return self.send(202, {})
+        if self.path == "/api/recalibrate":     # the overhead camera was knocked: re-base it live (no restart)
+            return self.send(*ch.recalibrate(req))
         if self.path == "/api/say":
             return self.send(*ch.say(req.get("text", ""), req.get("source", "typed")))
         if self.path == "/api/config":

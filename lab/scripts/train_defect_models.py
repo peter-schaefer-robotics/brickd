@@ -45,21 +45,31 @@ def view_index(tilt: int, roll: int) -> int:
     return (0 if tilt == 0 else 9) + int(round((roll + 140) / 35))
 
 
-def mask_items(items, cache: Path) -> None:
-    """--mask: every crop reduced to the held brick (src.perception.station_mask: its hue from the centre, filled to
-    the convex hull, so marks and dark faces stay; jaw, arm, table and other bricks black), as the chain does for a
-    model whose calibration.json says "mask": "station". Written as PNG; items point at the masked copies."""
-    sys.path.insert(0, str(HERE.parent))
-    from src.perception.station_mask import station_mask
+def mask_items(items, cache: Path, kind: str = "station") -> dict:
+    """--mask: every crop reduced to the held brick, background black, as the chain does for a model whose
+    calibration.json says "mask": <kind>. station: src.perception.station_mask (its hue from the centre, filled to the
+    convex hull, so marks and dark faces stay; jaw, arm, table and other bricks black). yolo: the side-view YOLO11n-seg
+    cut-out exactly as at runtime (src.perception.side_seg.inspection_mask with SO101_INSPECT_CUTOUT=yolo: filled hull,
+    station_mask when it finds nothing). Written as PNG (cached: crops already in `cache` are reused, so the masking
+    can run where the seg model is and the training elsewhere); items point at the masked copies."""
+    used = {}
     for it in items:
         dst = cache / it["run_label"] / (it["path"].stem + ".png")
         if not dst.exists():
+            sys.path.insert(0, str(HERE.parent))
+            from src.perception.side_seg import inspection_mask
+            os.environ["SO101_INSPECT_CUTOUT"] = kind
             dst.parent.mkdir(parents=True, exist_ok=True)
             bgr = cv2.imread(str(it["path"]))
-            m = station_mask(bgr)
+            info = {}
+            m = inspection_mask(bgr, None, info)
+            used[info.get("cutout")] = used.get(info.get("cutout"), 0) + 1
             bgr[~m] = 0
             cv2.imwrite(str(dst), bgr)
+        else:
+            used["cached"] = used.get("cached", 0) + 1
         it["path"] = dst
+    return used
 
 
 def load_items(data: Path, labels: dict) -> list[dict]:
@@ -101,7 +111,7 @@ def build_cls_dir(items, root: Path, train_splits: tuple[str, ...], synth: int =
     if root.exists():
         shutil.rmtree(root)
     tr = [it for it in items if it["cls"] and it["split"] in train_splits]
-    va = [it for it in items if it["cls"] and it["split"] == "val"]
+    va = [it for it in items if it["cls"] and it["split"] == "val" and not it.get("tag")]   # --mix-masked: not in val
     n_good = sum(it["cls"] == "good" for it in tr)
     rng = np.random.default_rng(SEED)
     donors = [it["path"] for it in tr if it["run_label"] == "good"]
@@ -113,7 +123,7 @@ def build_cls_dir(items, root: Path, train_splits: tuple[str, ...], synth: int =
         n_written = 0
         if c == "good":
             for it in mine:
-                os.symlink(it["path"].resolve(), root / "train" / c / it["path"].name)
+                os.symlink(it["path"].resolve(), root / "train" / c / (it.get("tag", "") + it["path"].name))
             n_written = len(mine)
         elif mine:
             by_brick = {}
@@ -124,7 +134,7 @@ def build_cls_dir(items, root: Path, train_splits: tuple[str, ...], synth: int =
                 rep = max(1, round(share / len(its)))
                 for it in its:
                     for k in range(rep):
-                        os.symlink(it["path"].resolve(), root / "train" / c / f"{it['path'].stem}__{k}.jpg")
+                        os.symlink(it["path"].resolve(), root / "train" / c / f"{it.get('tag', '')}{it['path'].stem}__{k}.jpg")
                         n_written += 1
         n_synth = 0
         if c != "good" and synth and donors:
@@ -195,7 +205,7 @@ def synth_mark(bgr: np.ndarray, kind: str, rng) -> np.ndarray | None:
 def train_cls(root: Path, out: Path, name: str, a) -> Path:
     from ultralytics import YOLO
     model = YOLO(a.cls_base)
-    model.train(data=str(root), epochs=a.cls_epochs, imgsz=224, batch=32, device="cpu", workers=a.workers, seed=SEED,
+    model.train(data=str(root), epochs=a.cls_epochs, imgsz=224, batch=32, device=a.device, workers=a.workers, seed=SEED,
                 project=str(out), name=name, exist_ok=True, patience=0, plots=False, verbose=False,
                 hsv_h=0.0, scale=0.2, erasing=0.0, fliplr=0.5, degrees=0.0)
     return out / name / "weights" / "best.pt"
@@ -251,7 +261,7 @@ def fit_patchcore(train, val_good, val_bad, a):
                 num_workers=a.workers, seed=SEED)
     model = Patchcore(backbone="wide_resnet50_2", layers=("layer2", "layer3"), coreset_sampling_ratio=a.coreset,
                       pre_processor=Patchcore.configure_pre_processor(image_size=(SIZE, SIZE)), visualizer=False)
-    engine = Engine(accelerator="cpu", devices=1, default_root_dir=work / "anomalib", logger=False,
+    engine = Engine(accelerator="gpu" if a.device not in ("cpu", "") else "cpu", devices=1, default_root_dir=work / "anomalib", logger=False,
                     enable_progress_bar=False, enable_model_summary=False)
     engine.fit(model=model, datamodule=dm)
     return model, engine, work
@@ -285,6 +295,22 @@ def auroc(y, s) -> float:
     return round(float(roc_auc_score(y, s)), 4) if 0 < sum(y) < len(y) else float("nan")
 
 
+def calibrate_q99(s_norm: np.ndarray, items_norm, items_bad, s_bad: np.ndarray) -> dict:
+    """v2_masked's deployed rule (calibration.json note): clean_max = 90th, defect_min = 99th percentile of the normal
+    views (the clean views of the defect bricks); the chain takes the worst view of a brick, so defect_min is high on
+    purpose and the classifier names circle/cross. Also: share of bricks whose worst view reaches defect_min."""
+    clean_max, defect_min = float(np.quantile(s_norm, 0.90)), float(np.quantile(s_norm, 0.99))
+    worst = {}
+    for it, sc in list(zip(items_norm, s_norm)) + list(zip(items_bad, s_bad)):
+        b = worst.setdefault(it["brick"], [0.0, False])
+        b[0], b[1] = max(b[0], float(sc)), b[1] or bool(it["mark"])
+    marked = [v for v, m in worst.values() if m]
+    clean = [v for v, m in worst.values() if not m]
+    return dict(clean_max=round(clean_max, 4), defect_min=round(defect_min, 4),
+                bricks_worst_view=dict(marked=len(marked), marked_flagged=round(float(np.mean([v >= defect_min for v in marked])), 3) if marked else None,
+                                       unmarked=len(clean), unmarked_flagged=round(float(np.mean([v >= defect_min for v in clean])), 3) if clean else None))
+
+
 def calibrate(s_norm: np.ndarray, s_bad: np.ndarray) -> dict:
     """clean_max: 90 % of the normal views at or under it; defect_min: the threshold with the best balanced accuracy
     (never under clean_max). One view decides little: inspect_auto/report take the worst view of a brick."""
@@ -308,17 +334,34 @@ def main():
     p.add_argument("--cls-epochs", type=int, default=40)
     p.add_argument("--coreset", type=float, default=0.1)
     p.add_argument("--synth", type=int, default=150, help="synthetic marks per defect class (0: none)")
-    p.add_argument("--mask", action="store_true", help="mask every crop to the brick (background black)")
+    p.add_argument("--mask", nargs="?", const="station", default=None, choices=("station", "yolo"),
+                   help="mask every crop to the brick (background black): station (= bare --mask) or yolo")
+    p.add_argument("--device", default="cpu", help="cpu, or a CUDA device (0) for the classifier + PatchCore fit")
+    p.add_argument("--mix-masked", type=Path, default=None,
+                   help="classifier only: also train on these masked crops (another run's masked_crops cache, e.g. "
+                        "station_mask cut-outs next to --mask yolo), so it does not depend on one cut-out")
+    p.add_argument("--seed", type=int, default=0, help="training seed (classifier, synthetic marks, PatchCore)")
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--tmp", default=None)
     p.add_argument("--skip", default="", help="comma list: cls, patchcore, final_cls, final_patchcore")
     a = p.parse_args()
+    global SEED
+    SEED = a.seed
     skip = set(filter(None, a.skip.split(",")))
     a.out.mkdir(parents=True, exist_ok=True)
     labels = json.loads(a.labels.read_text())
     items = load_items(a.data, labels)
     if a.mask:
-        mask_items(items, a.out / "masked_crops")
+        used = mask_items(items, a.out / "masked_crops", a.mask)
+        print("masked crops:", used, flush=True)
+    mix = []
+    if a.mix_masked:
+        import copy
+        mix = copy.deepcopy(load_items(a.data, labels))
+        for it in mix:
+            it["path"], it["tag"] = a.mix_masked / it["run_label"] / (it["path"].stem + ".png"), "mix_"
+        assert all(it["path"].is_file() for it in mix), "--mix-masked: missing masked crops"
+        print(f"classifier also on {len(mix)} crops from {a.mix_masked}", flush=True)
     summary = json.loads((a.out / "summary.json").read_text()) if (a.out / "summary.json").exists() else {}
     summary["data"] = dict(source=str(a.data), labels=str(a.labels), crops=len(items),
                            per_class={c: sum(it["cls"] == c for it in items) for c in CLASSES},
@@ -331,7 +374,7 @@ def main():
 
     if "cls" not in skip:
         t0 = time.time()
-        counts = build_cls_dir(items, a.out / "cls_data_split", ("train",), a.synth)
+        counts = build_cls_dir(items + mix, a.out / "cls_data_split", ("train",), a.synth)
         print("classifier split:", counts, flush=True)
         w = train_cls(a.out / "cls_data_split", a.out / "cls", "split", a)
         ev = eval_cls(w, items)
@@ -377,13 +420,13 @@ def main():
 
     if "final_cls" not in skip:
         t0 = time.time()
-        counts = build_cls_dir(items, a.out / "cls_data_all", ("train", "val"), a.synth)
+        counts = build_cls_dir(items + mix, a.out / "cls_data_all", ("train", "val"), a.synth)
         w = train_cls(a.out / "cls_data_all", a.out / "cls", "final", a)
         from ultralytics import YOLO
         ovdir = Path(YOLO(str(w)).export(format="openvino", imgsz=224, half=False))
         if a.mask:  # src/chain/inspect_auto.py masks the classifier's input when this file says so
             for d in (w.parent, ovdir):
-                (d / "preprocess.json").write_text(json.dumps({"mask": "station"}))
+                (d / "preprocess.json").write_text(json.dumps({"mask": a.mask}))
         summary["cls_final"] = dict(counts=counts, weights=str(w), openvino=str(ovdir),
                                     minutes=round((time.time() - t0) / 60, 1))
         save()
@@ -396,11 +439,22 @@ def main():
         xml = export_patchcore(model, engine, a.out / "patchcore_final")
         s_n, s_b = ov_scores(xml, normal), ov_scores(xml, bad)
         cal = calibrate(s_n, s_b)
-        cal_note = ("from the clean views of the defect bricks (normal) and the views with a mark; both were the "
-                    "normalisation set of this model, so the split model's numbers are the honest ones")
-        (xml.parent / "calibration.json").write_text(json.dumps(dict(clean_max=cal["clean_max"],
-                                                                    defect_min=cal["defect_min"], note=cal_note,
-                                                                    **({"mask": "station"} if a.mask else {})), indent=1))
+        n_items = [it for it in items if it["cls"] == "good" and it["run_label"] != "good"]
+        b_items = [it for it in items if it["mark"]]
+        q99 = calibrate_q99(s_n, n_items, b_items, s_b)
+        cal["q99"] = q99
+        if a.mask:   # v2_masked's deployed rule (q90 / q99 of the clean views of the defect bricks)
+            cal_note = (f"PatchCore pred_score on {a.mask}-masked crops (inspect_auto applies it because of \"mask\"). "
+                        "clean_max = 90th, defect_min = 99th percentile of the clean views of the defect bricks (never "
+                        "fitted on); high defect_min on purpose: the chain takes the worst of 18 views, the classifier "
+                        "names circle/cross.")
+            thr = dict(clean_max=q99["clean_max"], defect_min=q99["defect_min"])
+        else:
+            cal_note = ("from the clean views of the defect bricks (normal) and the views with a mark; both were the "
+                        "normalisation set of this model, so the split model's numbers are the honest ones")
+            thr = dict(clean_max=cal["clean_max"], defect_min=cal["defect_min"])
+        (xml.parent / "calibration.json").write_text(json.dumps(dict(**thr, note=cal_note,
+                                                                    **({"mask": a.mask} if a.mask else {})), indent=1))
         summary["patchcore_final"] = dict(fit_on=len(good_all), openvino=str(xml), calibration=cal,
                                           auroc_views_on_its_val=auroc([0] * len(s_n) + [1] * len(s_b), np.r_[s_n, s_b]),
                                           minutes=round((time.time() - t0) / 60, 1))

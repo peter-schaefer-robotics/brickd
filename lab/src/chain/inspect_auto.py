@@ -88,17 +88,23 @@ class AutoInspector:
         self.pc, self.pc_device = ov.Core().compile_model(model, device), device
         cal = xml.parent / "calibration.json"
         c = json.loads(cal.read_text()) if cal.is_file() else {}
-        # station models trained on masked crops (scripts/train_defect_models.py --mask): calibration.json
-        # "mask": "station" for PatchCore, preprocess.json {"mask": "station"} next to the classifier's best.pt
+        # station models trained on masked crops (scripts/train_defect_models.py --mask station|yolo):
+        # calibration.json "mask" for PatchCore, preprocess.json {"mask": ...} next to the classifier's best.pt.
+        # "station": station_mask (or the YOLO cut-out when SO101_INSPECT_CUTOUT=yolo); "yolo" (v3_yolo): the
+        # side-view YOLO-seg cut-out always (station_mask only as its fallback)
         cls_pre = (self.cls_path if self.cls_path.is_dir() else self.cls_path.parent) / "preprocess.json"
         cls_pre = cls_pre if cls_pre.is_file() else self.cls_path.parent / "preprocess.json"
-        self.pc_station_mask = c.get("mask") == "station"
-        self.cls_station_mask = cls_pre.is_file() and json.loads(cls_pre.read_text()).get("mask") == "station"
+        pc_kind = c.get("mask")
+        cls_kind = json.loads(cls_pre.read_text()).get("mask") if cls_pre.is_file() else None
+        self.pc_station_mask = pc_kind in ("station", "yolo")
+        self.cls_station_mask = cls_kind in ("station", "yolo")
+        self.cutout = "yolo" if "yolo" in (pc_kind, cls_kind) else None    # None: SO101_INSPECT_CUTOUT decides
         self.clean_max = float(c.get("clean_max", c.get("clean", 0.49)))
         self.defect_min = float(c.get("defect_min", c.get("defect", 0.65)))
         self.label = (f"PatchCore {xml.parent.parent.name}/{xml.parent.name} ({self.pc_device}) + classifier "
                       f"{self.cls_path.name} ({self.cls_device})")
-        log.info("auto inspection: %s (clean <= %.2f, defect >= %.2f)", self.label, self.clean_max, self.defect_min)
+        log.info("auto inspection: %s (clean <= %.2f, defect >= %.2f, cut-out %s)", self.label, self.clean_max,
+                 self.defect_min, self.cutout or (pc_kind or cls_kind or "none") + " (SO101_INSPECT_CUTOUT may switch)")
 
     def patchcore(self, rgb256: np.ndarray) -> float:
         from src.chain import chipstat
@@ -113,10 +119,11 @@ class AutoInspector:
         masked = crop_rgb.copy()
         st = None
         if self.pc_station_mask or self.cls_station_mask:
-            # station_mask by default; SO101_INSPECT_CUTOUT=yolo -> the side-view YOLO-seg cut-out (fallback station_mask)
+            # "mask": "yolo" models or SO101_INSPECT_CUTOUT=yolo -> the side-view YOLO-seg cut-out (fallback
+            # station_mask); otherwise station_mask
             from src.perception.side_seg import inspection_mask
             cut = {}
-            st = inspection_mask(cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2BGR), colour, cut)
+            st = inspection_mask(cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2BGR), colour, cut, self.cutout)
             self.last_cutout = cut.get("cutout")
         if self.pc_station_mask:
             masked[~st] = 0
@@ -204,16 +211,22 @@ def report(inspector: AutoInspector, brick_id: str, views: list, routine: str = 
     pc = "defect" if score >= inspector.defect_min else "clean" if score <= inspector.clean_max else "uncertain"
     if decide == "yolo":                                  # the 3-class demo: the classifier alone decides
         mark = max(marks, key=lambda m: (len(marks[m]), max(marks[m])), default=None)
+        # owner 13:00 ("if we have a clear view showing a defect with a high chance we should respect it"; B14 went to
+        # green although its hand view showed a black mark: classifier clean 0.92, PatchCore 0.70/0.73): a confirmed
+        # mark names the brick; otherwise a view whose PatchCore median is over defect_min makes it "defect" (blue)
         if mark and (len(marks[mark]) >= 2 or max(marks[mark]) >= 0.9):
-            label = mark
+            label, by = mark, "classifier"
+        elif pc == "defect":
+            label, by = "defect", "patchcore"
         else:
-            label = "clean"
+            label, by = "clean", "classifier + patchcore"
+        why = (f"classifier saw a {mark} in {len(marks[mark])} frame(s)" if by == "classifier" else
+               f"PatchCore {score:.2f} at {worst[0]} (over {inspector.defect_min:.2f}): another defect" if by == "patchcore"
+               else f"no confirmed circle or cross; PatchCore worst {score:.2f} at {worst[0]} (defect from {inspector.defect_min:.2f})")
         return {"brick": brick_id, "routine": routine, "verdict": "clean" if label == "clean" else "defect",
-                "label": label, "score": round(score, 3), "decide": "yolo (classifier only; PatchCore shown)",
+                "label": label, "score": round(score, 3), "decide": "yolo+pc (confirmed mark, else PatchCore over defect_min)",
                 "thresholds": {"clean_max": inspector.clean_max, "defect_min": inspector.defect_min},
-                "faces": faces, "decided_by": "classifier",
-                "reason": (f"classifier saw a {mark} in {len(marks[mark])} frame(s)" if label != "clean" else
-                           "no confirmed circle or cross in any view") + f"; PatchCore worst {score:.2f} at {worst[0]} (not deciding)"}
+                "faces": faces, "decided_by": by, "reason": why}
     # a mark seen in at least two frames (or one very sure) names the brick; otherwise PatchCore's verdict
     mark = max(marks, key=lambda m: (len(marks[m]), max(marks[m])), default=None)
     if mark and (len(marks[mark]) >= 2 or max(marks[mark]) >= 0.9):

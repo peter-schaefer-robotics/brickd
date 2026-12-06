@@ -230,3 +230,18 @@ def test_skips_follow_failures_operator_and_expire():
     ch.rig.ids = types.SimpleNamespace(bricks=fresh)
     ch._operator_skips("try B1 again")
     assert not fresh[0].skipped and "B1" not in ch.skips
+
+
+def test_every_sort_goes_to_code_not_gemma():
+    """2026-12-06 owner: "just make sure other sorts don't go to gemma"."""
+    from src.chain.server import class_rules, sort_route
+    assert sort_route("Put b1 in the blue bowl") is None
+    assert sort_route("Sort all bricks by hue in a half circle")["mode"] == "arrange"
+    assert sort_route("Please sort the colours by hue in a half circle")["mode"] == "arrange"
+    assert sort_route("please keep sorting after defect type") == {"mode": "class", "map": {}}
+    assert sort_route("Sort the bricks by colour") == {"mode": "colour"}
+    assert sort_route("sort the rest")["mode"] == "class"
+    r = sort_route("Sort the rest. If they have a cross put them in pink otherwise into green")
+    assert r["mode"] == "class" and r["map"]["cross"] == "pink" and r["map"]["clean"] == "green" and r["map"]["circle"] == "green"
+    m = class_rules("crosses into purple, circles into blue, good ones into green")
+    assert m == {"cross": "purple", "circle": "cyan", "clean": "green"}

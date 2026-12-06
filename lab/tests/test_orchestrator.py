@@ -689,3 +689,17 @@ def test_failed_brick_is_skipped_by_code_not_gemma():
     assert res["ok"] and res["commands"] == ["Pick up brick B3", "Drop off at goal object G1"]
     orch.moved = ["B1 -> G1", "B3 -> G1"]
     assert orch._continue_without(ids, plan, "B2") is None          # nothing left: the run ends as done
+
+
+def test_arc_around_robot_spreads_over_the_widest_reachable_arc():
+    """2026-12-06 owner: "the half circle tool doesn't spread it well over the half circle it has access to"."""
+    from src.orchestrator.layout import WORKSPACE_X, WORKSPACE_Y, best_arc_radius, generate, widest_arc
+    ids = scene()
+    pts, _, params = generate(ids, "arc", 6, center="robot")
+    half = widest_arc(best_arc_radius())
+    assert half > 55 and abs(params["start_deg"] - half) < 1e-6 and abs(params["end_deg"] + half) < 1e-6
+    assert all(WORKSPACE_X[0] <= x and abs(y) <= WORKSPACE_Y[1] for x, y in pts)
+    span_y = pts[:, 1].max() - pts[:, 1].min()
+    assert span_y > 0.38                                     # was ~0.40 m chord at r 26 / +-50 deg -> now wider
+    pts2, _, p2 = generate(ids, "arc", 6, center="robot", start_deg=30, end_deg=-30)   # given angles are kept
+    assert p2["start_deg"] == 30 and p2["end_deg"] == -30

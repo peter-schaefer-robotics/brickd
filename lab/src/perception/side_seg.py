@@ -2,7 +2,7 @@
 
     SO101_INSPECT_CUTOUT=yolo     -> YOLO11n-seg (one class "brick", trained on side-camera crops auto-labelled by
                                      station_mask, scripts/side_seg_prep.py + scripts/modal_side_seg.py), post-processed
-                                     like station_mask (filled convex hull, small dilation); station_mask when the
+                                     like station_mask (filled convex hull; its dilation is learned); station_mask when the
                                      model is missing, fails, or finds nothing.
     unset / station (default)     -> station_mask(bgr, colour) exactly as before.
 
@@ -25,7 +25,8 @@ log = logging.getLogger("perception.side_seg")
 
 DEFAULT_MODEL = Path.home() / ".cache/so101-yoloe/side-seg/best_openvino_model"
 IMGSZ = 320
-DILATE = 7                       # station_mask's final dilation (7x7)
+DILATE = 0                       # hull fill only: the model learned station_mask's silhouette INCLUDING its 7x7
+                                 # dilation; another 7x7 on top cut test IoU 0.93 -> 0.86 (side-seg/metrics.json)
 MIN_AREA = 0.03                  # a "brick" smaller than 3 % of the crop is not the held brick -> fallback
 
 
@@ -54,7 +55,8 @@ class SideSegmenter:
             from src.chain.perception import ov_devices
             device = "npu" if is_ov and any(d.startswith("NPU") for d in ov_devices()) else ("ov-cpu" if is_ov else "cpu")
         self.model = YOLO(str(path.parent if path.suffix == ".xml" else path), task="segment")
-        self.device = {"npu": "intel:npu", "gpu": "intel:gpu", "ov-cpu": "intel:cpu", "cpu": "intel:cpu" if is_ov else "cpu"}.get(device, device)
+        # an OpenVINO model on the CPU: device "cpu" (Ultralytics 8.4 warns that "intel:cpu" is deprecated)
+        self.device = {"npu": "intel:npu", "gpu": "intel:gpu", "ov-cpu": "cpu"}.get(device, device)
         self.conf = float(conf if conf is not None else os.environ.get("SO101_SIDE_SEG_CONF", 0.25))
         self.imgsz, self.dilate, self.path, self.last_ms = imgsz, dilate, path, None
 
@@ -98,9 +100,11 @@ def cutout_mode() -> str:
     return (os.environ.get("SO101_INSPECT_CUTOUT") or "station").strip().lower()
 
 
-def inspection_mask(bgr: np.ndarray, colour: str | None = None, info: dict | None = None) -> np.ndarray:
-    """The held brick's mask for the inspection models. info (optional dict) gets "cutout": which one was used."""
-    if cutout_mode() == "yolo":
+def inspection_mask(bgr: np.ndarray, colour: str | None = None, info: dict | None = None,
+                    mode: str | None = None) -> np.ndarray:
+    """The held brick's mask for the inspection models. info (optional dict) gets "cutout": which one was used.
+    mode: "yolo" / "station", or None = SO101_INSPECT_CUTOUT (a model trained on YOLO cut-outs passes "yolo")."""
+    if (mode or cutout_mode()) == "yolo":
         seg = _segmenter()
         if seg is not None:
             try:

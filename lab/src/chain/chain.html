@@ -162,6 +162,7 @@ th{color:var(--muted);font-weight:500}
     <button id="samescene" title="Rebuild the current scene (same seed)">Reset scene</button>
     <button id="sortclass" title="No text: pick every free brick, inspect it (PatchCore + mark classifier) and drop it by class: good -> green, cross -> purple (pink plate), other problems (circle, anomaly score, unsure) -> blue (cyan plate)">Sort all: class</button>
     <button id="separate" title="Run the closed gripper through touching bricks (clusters, outlined orange on the planner picture) so they can be picked one by one">Separate clusters</button>
+    <button id="recal" title="The overhead camera was knocked or moved: re-base its calibration on the live picture (a few seconds, no restart). Only while the arm is still (idle, or auto-sort waiting for bricks).">Recalibrate camera</button>
     <button id="sortcolour" title="No text, fastest: every free brick into the plate of its colour (green -> green, blue -> cyan, the rest -> pink), no inspection">Sort all: colour</button>
     <a class="muted" href="/api/session.jsonl" target="_blank" rel="noopener">session log</a>
     <button id="teleop" hidden title="Manual takeover: the leader arm drives the follower (live rig)">Teleop</button>
@@ -198,6 +199,11 @@ th{color:var(--muted);font-weight:500}
         </div>
       </div>
       <div class="card">
+        <div id="recalbox" hidden style="margin-bottom:10px">
+          <h2>Camera recalibration <span class="r muted" id="recalinfo"></span></h2>
+          <div class="muted" id="recalmsg" style="margin:4px 0 6px"></div>
+          <div class="view"><span class="cap">5 cm table grid on the live view: old map | re-based map (red dot = robot base)</span><img data-frame="recal" alt="camera recalibration before/after" hidden><div class="ph">appears after a recalibration</div></div>
+        </div>
         <h2>What the tracker sees <span class="r muted">3D box fits, plate rims, drift · about 1/s</span></h2>
         <div class="views">
           <div class="view"><span class="cap">top camera: fitted 3D bricks (physical camera), plate rims, track IDs</span><img data-frame="fits" alt="tracker 3D fits" hidden><div class="ph">appears once the tracker has seen the table</div></div>
@@ -516,6 +522,19 @@ async function autosort(by) {
 }
 $("sortclass").onclick = () => autosort("class");
 $("sortcolour").onclick = () => autosort("colour");
+$("recal").onclick = async () => {        // POST /api/recalibrate: the overhead camera re-based live (no restart)
+  const btn = $("recal"); if (btn.disabled) return;
+  btn.disabled = true; const label = btn.textContent; btn.textContent = "Recalibrating…";
+  $("recalbox").hidden = false; $("recalmsg").textContent = "measuring the live view against the reference…";
+  try {
+    const r = await post("/api/recalibrate", {});
+    const b = r.body || {};
+    $("recalmsg").textContent = r.ok ? b.message : "Not recalibrated: " + (b.error || r.status);
+    $("recalinfo").textContent = r.ok ? `${b.shift_px} px · ${b.frames_used}/${b.frames} frames · ${b.seconds} s` : "";
+    if (!r.ok) toast(b.error || "recalibration refused");
+  } catch (e) { $("recalmsg").textContent = "Not recalibrated: " + e; }
+  finally { btn.disabled = false; btn.textContent = label; }
+};
 $("separate").onclick = async () => { const r = await post("/api/separate", {}); if (!r.ok) toast(r.body.error || "busy"); };
 $("samescene").onclick = () => resetScene(S ? S.config.seed : "");
 $("reset").onclick = async () => {

@@ -82,3 +82,18 @@ def test_real_model_runs():
     seg = side_seg.SideSegmenter(device="ov-cpu")
     m = seg(_crop())
     assert m is None or (m.shape == (256, 256) and m.dtype == bool)
+
+
+def test_explicit_mode_overrides_env(monkeypatch):
+    """A model trained on YOLO cut-outs (calibration.json "mask": "yolo") passes mode="yolo": the env var no longer
+    decides; mode="station" forces station_mask."""
+    want = np.zeros((256, 256), bool)
+    want[50:100, 50:100] = True
+    side_seg._SEG["seg"] = _Fake(want)
+    monkeypatch.delenv("SO101_INSPECT_CUTOUT", raising=False)
+    info = {}
+    assert np.array_equal(side_seg.inspection_mask(_crop(), None, info, mode="yolo"), want) and info["cutout"] == "yolo"
+    monkeypatch.setenv("SO101_INSPECT_CUTOUT", "yolo")
+    info = {}
+    m = side_seg.inspection_mask(_crop(), None, info, mode="station")
+    assert info["cutout"] == "station_mask" and np.array_equal(m, station_mask(_crop(), None))

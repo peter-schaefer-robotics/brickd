@@ -132,9 +132,9 @@ TOOLS = [
         "parameters": {"type": "object", "properties": {
             "shape": {"type": "string", "enum": ["arc", "circle", "line", "grid"],
                       "description": "arc = part of a circle; a half circle in front of the robot = arc with center "
-                                     "'robot' and the default angles (P1 on the left at +50 deg, the last place on "
-                                     "the right at -50 deg); circle = all the way round a center; line = from start "
-                                     "to end; grid = rows x columns."},
+                                     "'robot' and NO radius/angles: the tool spreads the places over the widest arc "
+                                     "the robot can reach (P1 on the left); circle = all the way round a center; "
+                                     "line = from start to end; grid = rows x columns."},
             "order": {"type": "string", "enum": ["hue", "given"],
                       "description": "hue = the tool takes EVERY brick it can pick and orders them by colour hue "
                                      "(red, orange, yellow, green, cyan, blue, purple, pink) itself: use it for any "
@@ -152,9 +152,11 @@ TOOLS = [
                                 "required": ["brick", "place"]}},
             "center": {"type": "string", "description": "arc/circle/grid centre: 'robot' (arc default, an arc "
                                                          "around the robot base), 'table', or a G#/Q##/B# ID."},
-            "radius_cm": {"type": "number", "description": "arc/circle radius (arc around the robot: 18-40 cm)."},
-            "start_deg": {"type": "number", "description": "arc: angle of P1 (default 50 = left of straight ahead)."},
-            "end_deg": {"type": "number", "description": "arc: angle of the last place (default -50)."},
+            "radius_cm": {"type": "number", "description": "arc/circle radius; leave it out for an arc around the robot "
+                                                            "(the tool picks the one with the most room)."},
+            "start_deg": {"type": "number", "description": "arc: angle of P1; leave it out (widest reachable arc) "
+                                                            "unless the operator asked for specific angles."},
+            "end_deg": {"type": "number", "description": "arc: angle of the last place; leave it out (see start_deg)."},
             "start": {"type": "string", "description": "line: start ID (Q##/G#/B#)."},
             "end": {"type": "string", "description": "line: end ID."},
             "rows": {"type": "integer", "description": "grid: number of rows (places must divide evenly)."},
@@ -438,6 +440,9 @@ class Orchestrator:
             # tool picks every brick that can be picked and orders them by hue itself
             rank = lambda c: next((i for i, n in enumerate(self.HUE_ORDER) if n in str(c).lower()), len(self.HUE_ORDER))
             bricks = sorted([b for b in ids.bricks if b.can_pick], key=lambda b: (rank(b.color), -float(b.xyz[1])))
+            if str(kw.get("center") or "robot").lower() in ("robot", "base"):
+                for k in ("radius_cm", "start_deg", "end_deg"):   # the code spreads them over the widest arc
+                    kw.pop(k, None)
             assignments = [{"brick": b.id, "place": i + 1} for i, b in enumerate(bricks)]
             places = max(int(places or 0), len(bricks))
         known = ("center", "radius_cm", "start_deg", "end_deg", "start", "end", "rows", "spacing_cm", "orientation")
@@ -756,6 +761,55 @@ class Orchestrator:
         if shown is not None:
             shown(self.batch_cmds)
         return True
+
+    def run_code_arrange(self, instruction: str, ids: SceneIds, executor, shape="arc", order="hue", center="robot") -> Plan:
+        """An arrangement without the language model (owner 12:44: "just make sure other sorts don't go to gemma"):
+        the arrange tool lays every brick out (hue order, widest reachable arc), the chain runs, a failed brick is
+        skipped by code (_continue_without) and the rest goes on."""
+        t0 = time.monotonic()
+        self.executor = executor
+        self._reset_run()
+        plan = Plan(instruction)
+        res = self.tool_arrange(ids, plan, shape=shape, order=order, center=center)
+        if not res.get("ok"):
+            plan.status, plan.explanation = "failed", "The arrangement does not fit: " + "; ".join(res.get("errors", []))[:300]
+            return plan
+        n = len([p for p in res["places"] if p.get("brick") not in (None, "(empty)")])
+        sub = self.tool_submit_command_chain(ids, plan, res["chain"], f"{n} bricks by {order} on the {shape} (code)")
+        if not sub.get("ok"):
+            plan.status, plan.explanation = "failed", "The chain was refused: " + "; ".join(sub.get("errors", []))[:300]
+            return plan
+        plan.explanation = f"Laid {n} bricks out by {order} on the widest {shape} the arm reaches."
+        skipped = []
+        for _ in range(40):
+            event = self._execute_batch(ids, plan, None)
+            if event["kind"] == "done":
+                plan.status = "done"
+                break
+            if event["kind"] != "failed":
+                plan.status = "failed"
+                break
+            self.failed.append(f"{event['step']}: {str(event['detail'])[:140]}")
+            mb = re.search(r"\bB\d+\b", str(event.get("step", "")))
+            if not mb or self.holding:
+                plan.status = "failed"
+                break
+            skipped.append(mb.group(0))
+            layout = getattr(ids, "layout", None)
+            ids, _ = self._look_again(ids)
+            if getattr(ids, "layout", None) is None and layout is not None:
+                ids.layout = layout
+            r = self._continue_without(ids, plan, mb.group(0))
+            if r is None:
+                plan.status = "done"
+                break
+            if not r.get("ok"):
+                plan.status = "failed"
+                break
+        if skipped:
+            plan.explanation += f" Skipped {', '.join(skipped)} (failed)."
+        plan.seconds = round(time.monotonic() - t0, 2)
+        return plan
 
     def _continue_without(self, ids, plan, failed_brick):
         """The current arrangement chain minus the bricks already placed, the failed brick and any step whose place

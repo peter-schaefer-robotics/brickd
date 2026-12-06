@@ -69,6 +69,8 @@ def already_there(cmd, target, tol=2.0) -> bool:
         return False
 
 
+PC_SURE = 0.80         # one PatchCore frame this high is a sure defect (defect_min 0.676; clean side views 0.2-0.4)
+WONT_TAKE_S = 20.0     # the script sits in its brick search this long with a task: it won't take that brick
 LOST_AFTER_S = 5.0     # a missed brick not seen again near its place this long: give up on it (was 15 s: 04:29 the
                        # run stood 15 s after every miss that pushed the brick away; the script looks ~1 per second)
 
@@ -93,7 +95,11 @@ class _HandFound(Exception):
 # sk1_xo_realcam_s4init_30k). The policy that does "more" of the task: `sort:xo` lets it navigate too (see "XO" below);
 # `sort:xo-ik` keeps the IK approach and carry and uses only its grasp and release. Sim grid: navigating itself grasp
 # 32 % / placed 8 % (nav 22 mm off the X, 35 mm off the O); grasp/release only 62 % / 22 %.
-CHECKPOINTS = {"s4": ("s4", "s4"), "grabplus": ("~/so101-models/grabplus_latest", "GRAB+"),
+# owner 13:08 "just switch to the f32 version": GRAB+ 10k runs as its OpenVINO IR on the iGPU at f32 (findings/
+# 2026-12-06-grabplus-openvino.md: 259 vs 357 ms per chunk, same actions; f16 on the GPU is wrong). The folder holds
+# the checkpoint's files (symlinks) + openvino/; SO101_OV_PRECISION=f32 is the default below. grabplus_torch = PyTorch XPU.
+CHECKPOINTS = {"s4": ("s4", "s4"), "grabplus": ("~/so101-models/grabplus10k_ov_f32", "GRAB+"),
+               "grabplus_torch": ("~/so101-models/grabplus_latest", "GRAB+ (PyTorch)"),
                "s4low": ("~/so101-models/s4low_latest", "s4-low"), "xo": ("~/so101-models/xo_latest", "XO")}
 PULL = {k: f"scripts/pull_grabplus.sh --model {k} --intel" for k in ("grabplus", "s4low", "xo")}
 
@@ -205,6 +211,7 @@ class SortRig:
         self._names: dict[str, tuple] = {}   # stable brick names: name -> (colour, xy)
         self._n = 0
         self._last_world = 0.0
+        self._world_lock = threading.Lock()                   # the script's search and detect_now() both update the world
         self._ghost_t: dict = {}                 # source name -> when it went out of sight (GHOST_S)
         self._nb_max = 0                         # highest B# handed out
         self.ids = None
@@ -284,6 +291,7 @@ class SortRig:
                 # before the next brick); each still took its full 1.5-1.8 s of min-jerk steps to the same spot
                 if already_there(self.cmd, target_ticks):
                     return None
+                rig._lift_after_release(self, f)
                 out = super().move(target_ticks, seconds, max_step_deg)
                 rig._after_move(self, target_ticks, f)
                 return out
@@ -457,6 +465,10 @@ class SortRig:
         return a + self.extra
 
     def _start(self):
+        # owner 12:58 "tracking froze, cameras stuck": _find_bricks adopts only the script's view object; a restarted
+        # script (after STOP) builds a NEW view, so the old one never matched again and the world/tracker stayed frozen
+        self.view = None
+
         def run():
             sys.argv = self._argv()
             self.phase = "starting the sort demo"
@@ -815,6 +827,30 @@ class SortRig:
         return dict(plan, target=target, start=start, high=high, err_mm=info["err_mm"], tilt_deg=info["tilt_deg"],
                     high_err_mm=info_high["err_mm"], high_cm=up * 100, jaw=R[:, 2].copy())
 
+    def _lift_after_release(self, arm, f):
+        """Owner 12:57: "force him to go up again after the drop instead of pulling the purple plate all the time".
+        After a release main() swings straight back to the loading pose; from a low drop at a far plate's near edge
+        that dragged the plate along. First lift straight up (>= 5 cm, to at least 13 cm), then go."""
+        if not getattr(self, "_just_released", False) or self.fake or f.f_code.co_name != "main":
+            return
+        self._just_released = False
+        try:
+            here = arm.kin.fk_xyz(np.asarray(arm.cmd, float))
+            z_now = float(arm.kin.fk_xyz(np.asarray(arm.present(), float))[2])
+            goal = np.r_[here[:2], max(z_now + 0.05, 0.13)]
+            if self._xo_ik is None:
+                self._xo_ik = self.iks.IK(arm.kin)
+            q, info = self._xo_ik.solve(goal, None, arm.cmd, vertical=0.02)
+            if info["err_mm"] > 15:                       # out of reach straight up: at least 5 cm, wherever
+                q, info = self._xo_ik.solve(np.r_[here[:2], z_now + 0.05], None, arm.cmd, vertical=0.02)
+            q[5] = arm.cmd[5]
+            arm.move(q, 0.8)
+            self._print(f"[chain] lifted straight up after the drop: {100 * z_now:.1f} -> {100 * goal[2]:.1f} cm")
+        except (KeyboardInterrupt, _Stop):
+            raise
+        except Exception:
+            log.exception("lift after release")
+
     def _after_move(self, arm, target, f):
         """The script's lift after a grasp (main(): `up`, 6 cm, 0.8 s) is judged right after the move returns, by the
         MEASURED height (> 2.5 cm = got it). 08:58: a 1x2 held at 9 read 1.5 / 2.1 cm because the loaded arm was still
@@ -876,6 +912,48 @@ class SortRig:
         how.append("pushed the command past it")
         self._print(f"[chain] the lift stalled low (gripper {grip:.0f}{', holding' if holding else ''}): "
                     f"{'; '.join(how)}; now {trace[-1]} cm up (trace {trace[::4]})")
+
+    DETECT_EVERY_S = 0.33
+
+    def detect_now(self) -> bool:
+        """Owner 13:03: "can't we just simply check for bricks every single frame. Stateless, simple, easy?" The world
+        came only from the script's own brick search, which runs only while the script waits for a brick (not while it
+        grasps, carries, inspects or after a restart until it looked again): the bricks froze. Here the chain runs the
+        same finder itself on the newest overhead frame, ~3x a second, whatever the script does."""
+        if self.fake or self.view is None or time.time() - getattr(self, "_t_detect", 0.0) < self.DETECT_EVERY_S:
+            return False
+        pipe = getattr(self.cams, "pipe", None) if self.cams is not None else None
+        rgb = pipe.newest() if hasattr(pipe, "newest") else None
+        if rgb is None or rgb is getattr(self, "_detect_src", None):
+            return False
+        if not self._world_lock.acquire(blocking=False):  # the script's own search is updating it right now
+            return False
+        try:
+            self._t_detect, self._detect_src = time.time(), rgb
+            t0 = time.perf_counter()
+            view = self.view
+            try:
+                bricks, td, mask = self._orig_find(rgb, view)
+            except RuntimeError:                              # the drift check: camera moved too far
+                return False
+            try:
+                bricks = self._rim_phantoms(bricks, view)
+            except Exception:
+                log.exception("rim phantoms")
+            self._frames["top"] = rgb
+            self._td = td
+            self._update_world(bricks, rgb, view)
+            try:
+                from src.chain import chipstat
+                chipstat.record("brick detector (every frame, chain)", 1000 * (time.perf_counter() - t0), "CPU")
+            except Exception:
+                pass
+            return True
+        except Exception:
+            log.exception("detect now")
+            return False
+        finally:
+            self._world_lock.release()
 
     def live_now(self) -> dict:
         """The newest overhead (1280x720) and hand pictures, straight from the camera readers (30 fps), for the page's
@@ -948,6 +1026,10 @@ class SortRig:
             self.lines.append(line)
             del self.lines[:-400]
             self._outcome(line)
+            if "released into the" in line:
+                self._just_released = True            # the next move of main() starts with a straight lift
+            if "waiting for one brick" in line:
+                self._wait_line_t = time.time()
             if "GOT THE BRICK" in line:
                 if self._holding:
                     self._pause()                     # inspection first; plates are looked at again after it
@@ -1049,12 +1131,15 @@ class SortRig:
             self.view = view
             self._frames["top"] = rgb
             self._td = td
-            if time.time() - self._last_world > STILL_WORLD_S or self.task is None:
+            if (time.time() - self._last_world > STILL_WORLD_S or self.task is None) and self._world_lock.acquire(blocking=False):
                 try:
-                    self.clusters = self._find_clusters(bricks, td, mask, view)
-                except Exception:
-                    log.exception("clusters")
-                self._update_world(bricks, rgb, view)
+                    try:
+                        self.clusters = self._find_clusters(bricks, td, mask, view)
+                    except Exception:
+                        log.exception("clusters")
+                    self._update_world(bricks, rgb, view)
+                finally:
+                    self._world_lock.release()
         self._check_stop()
         if not self._scanned and not self.fake and self.arm is not None and self.cams is not None:
             self._scanned = True
@@ -1651,6 +1736,10 @@ class SortRig:
             col = hl.get(g.id, (255, 255, 0))
             cv2.putText(img, g.id, (int(u - fs(12)), int(v + fs(6))), cv2.FONT_HERSHEY_SIMPLEX, fs(0.8), (0, 0, 0), int(fs(4)))
             cv2.putText(img, g.id, (int(u - fs(12)), int(v + fs(6))), cv2.FONT_HERSHEY_SIMPLEX, fs(0.8), col, int(fs(2)))
+            note = (getattr(self, "goal_notes", None) or {}).get(g.id)
+            if note:                                          # owner 12:36: which classes go to which box (defect sort)
+                cv2.putText(img, note, (int(u - fs(30)), int(v + fs(30))), cv2.FONT_HERSHEY_SIMPLEX, fs(0.6), (0, 0, 0), int(fs(4)))
+                cv2.putText(img, note, (int(u - fs(30)), int(v + fs(30))), cv2.FONT_HERSHEY_SIMPLEX, fs(0.6), (255, 255, 255), int(fs(2)))
         return img
 
     # ---- try in sim, run in real: what the twin starts from ----------------------------------------------------
@@ -1863,6 +1952,12 @@ class SortRig:
                 raise SortError(f"no answer from the sort demo within {timeout:.0f} s (phase: {self.phase})")
             if lost_after and self._waiting_for_brick() and time.time() - getattr(self, "_seen_t", t0) > lost_after:
                 raise SortError(f"the brick was not seen near its place for {lost_after:.0f} s (moved or dropped?)")
+            # owner 12:58 "why did it get stuck": after a miss B31 lay against the cyan plate; the script drops every brick
+            # inside a plate's outline from its search, the chain still saw it (so the lost clock never ran) -> 150 s.
+            if (lost_after and self._waiting_for_brick()
+                    and time.time() - max(getattr(self, "_wait_line_t", t0), getattr(self, "_task_t", t0), t0) > WONT_TAKE_S):
+                raise SortError(f"the sort demo would not take the brick for {WONT_TAKE_S:.0f} s: it lies against or in a "
+                                "plate (or is not lying still)")
 
     def attempt_pick(self, task, strategy, fault, budget) -> dict:
         b = next((x for x in self.ids.bricks if x.id == task["brick"]), None)
@@ -1885,7 +1980,7 @@ class SortRig:
         misses = 0
         try:
             while True:
-                self._seen_t = time.time()
+                self._seen_t = self._task_t = time.time()
                 o = self._wait(("grasp", "exhausted", "unreachable", "ended"), 150, lost_after=LOST_AFTER_S)
                 if o.get("grasp"):
                     return {"ok": True, "detail": "sort demo: " + o["grasp_detail"].split(": ")[-1]}
@@ -2057,7 +2152,6 @@ class SortRig:
         def score(bgr):
             crop, box, how = sc.side_crop(bgr, colour, sc.SIDE_ROI)
             rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
-            self._frames["inspect"] = cv2.cvtColor(cv2.resize(bgr, (640, 360)), cv2.COLOR_BGR2RGB)
             self._frames["p_inspect"] = rgb
             res = self.inspector.inspect(rgb, None)           # owner 10:08: the training-style mask (crop centre hue),
                                                               # not the known colour ("evaluated much worse")
@@ -2068,6 +2162,12 @@ class SortRig:
             x, y, side = box
             big = cv2.resize(bgr, (640, 360))
             cv2.rectangle(big, (x // 2, y // 2), ((x + side) // 2, (y + side) // 2), (0, 0, 255), 2)
+            # owner 12:25 / 12:55: the console's inspection card = camera with the crop box + the crop + the crop with
+            # the background removed. insp_cam is written LAST: a hand-camera view updates only insp_crop/insp_cut, so
+            # the console shows the camera picture only while it is at least as new as the crop
+            self._frames["insp_crop"] = rgb
+            self._frames["insp_cut"] = shown
+            self._frames["inspect"] = self._frames["insp_cam"] = cv2.cvtColor(big, cv2.COLOR_BGR2RGB)
             evid.append((cur[0], shown, res, big, self._evid_extra("side camera", bgr, rgb, m, box, how)))
             self._show_input(f"{brick_id} side · {cur[0]}", shown, res)
             return rgb, res, how
@@ -2075,7 +2175,7 @@ class SortRig:
 
         def hit(r):
             mark = r["label"] in ("circle", "cross") and r["mark_p"] >= 0.8
-            return mark if self.decide == "yolo" else (mark or r["pc_verdict"] == "defect")
+            return mark or r.get("pc_verdict") == "defect"     # owner 13:00: a clear defect view is respected
         try:
             try:                                              # the face toward the hand camera, before the station
                 self.phase = f"inspecting {brick_id}: hand camera (the face the side camera cannot see)"
@@ -2086,10 +2186,18 @@ class SortRig:
                         break
                     cur[0] = "hand camera"
                     res = self.inspector.inspect(crop, None)
+                    # owner 12:50 ("put the red brick in green although a view said clearly defect"): PatchCore was
+                    # fitted and calibrated on the SIDE camera only; on the hand camera it said "defect" (0.68/0.73)
+                    # for a brick all 9 side views called clean. Here only the mark classifier counts.
+                    # owner 13:00 ("if a clear view shows a defect with a high chance we should respect it"): the B14
+                    # hand view showed a black mark under the brick that only PatchCore caught (0.70/0.73 >= 0.676),
+                    # the classifier said clean; both count here (two frames, or one very sure)
                     m = getattr(self.inspector, "last_mask", None)
                     shown = crop.copy()
                     if m is not None and m.shape == shown.shape[:2]:
                         shown[~m] = (shown[~m] * 0.25).astype(np.uint8)
+                    self._frames["insp_crop"] = crop                  # hand camera: crop + background removed only
+                    self._frames["insp_cut"] = shown                  # (owner 12:55: no full hand frame)
                     evid.append(("hand camera", shown, res, cv2.cvtColor(cv2.resize(_full, (640, 360)), cv2.COLOR_RGB2BGR),
                                  self._evid_extra("hand camera", cv2.cvtColor(_full, cv2.COLOR_RGB2BGR), crop, m, None,
                                                   "largest blob of the brick's colour")))
@@ -2098,7 +2206,8 @@ class SortRig:
                         views.append(("hand camera", []))
                     views[-1][1].append(crop)
                     if hit(res):
-                        found = ("hand camera", res["label"]) if len(views[-1][1]) >= 2 or res["mark_p"] >= 0.9 else found
+                        sure = res["mark_p"] >= 0.9 or float(res.get("anomaly", 0)) >= PC_SURE
+                        found = ("hand camera", res["label"]) if len(views[-1][1]) >= 2 or sure else found
                 self._print(f"[chain] hand camera: {len(views[-1][1]) if views else 0} views scored"
                             + (f", {found[1]} seen" if found else ""))
             except (KeyboardInterrupt, _Stop):
@@ -2358,7 +2467,8 @@ class SortRig:
             pc = float(res.get("anomaly", 0.0))
             pc_line = (f"PatchCore {pc:.2f} (clean <= {getattr(th, 'clean_max', 0):.2f}, defect >= "
                        f"{getattr(th, 'defect_min', 0):.2f}){'' if self.decide != 'yolo' else ', not deciding'}"
-                       if "anomaly" in res else "PatchCore: not run on overhead faces")
+                       if "anomaly" in res and not res.get("pc_skipped") else
+                       ("PatchCore: not used on the hand camera" if res.get("pc_skipped") else "PatchCore: not run on overhead faces"))
             lines = ((title, (220, 220, 220), 0.5),
                      (f"-> {res.get('label')}   cls {res.get('mark')} {float(res.get('mark_p', 0)):.2f} / clean "
                       f"{float(res.get('clean_p', 0)):.2f}", col, 0.55),
@@ -2385,9 +2495,10 @@ class SortRig:
         """The rule, thresholds and models behind a verdict (report.json), so a review can redo the decision."""
         th = self.inspector
         return {"decide": self.decide,
-                "rule": ("yolo: a circle/cross counts at mark_p >= 0.8 and is confirmed on a second frame at the same pose "
-                         "(early exit); the report: a mark seen in >= 2 frames, or one frame >= 0.9; else clean. PatchCore "
-                         "is shown, not deciding" if self.decide == "yolo" else
+                "rule": ("yolo+pc (owner 13:00): a circle/cross at mark_p >= 0.8, or PatchCore >= defect_min, confirmed on a "
+                         "second frame at the same pose (early exit); the report: a mark in >= 2 frames or one >= 0.9 names "
+                         "it; else any view whose PatchCore median >= defect_min -> defect (blue); else clean"
+                         if self.decide == "yolo" else
                          "combined: classifier marks as above, or PatchCore >= defect_min -> defect; <= clean_max -> clean; "
                          "between -> uncertain"),
                 "patchcore_clean_max": getattr(th, "clean_max", None), "patchcore_defect_min": getattr(th, "defect_min", None),

@@ -113,6 +113,23 @@ def _num(value, default, name, errors):
         return default
 
 
+ARC_MARGIN = 0.02          # m: places stay this far inside the workspace box (brick footprint)
+
+
+def widest_arc(r: float) -> float:
+    """Half-angle (deg) of the widest arc around the robot base at radius r that stays inside the workspace box."""
+    x0, y1 = WORKSPACE_X[0] + ARC_MARGIN, WORKSPACE_Y[1] - ARC_MARGIN
+    a = np.arccos(np.clip(x0 / r, -1, 1)) if r > x0 else 0.0
+    b = np.arcsin(np.clip(y1 / r, -1, 1))
+    return float(np.degrees(min(a, b)))
+
+
+def best_arc_radius() -> float:
+    """The radius (m) whose widest arc is the longest (the most room between places): ~0.26 m, +-58 deg."""
+    rs = np.arange(max(REACH_R[0], 0.16), min(REACH_R[1], 0.36) + 1e-9, 0.005)
+    return float(max(rs, key=lambda r: r * np.radians(widest_arc(r))))
+
+
 def generate(ids, shape, places, *, center=None, radius_cm=None, start_deg=None, end_deg=None, start=None,
              end=None, rows=None, spacing_cm=None, orientation="across", errors=None):
     """Positions (xy) and brick yaws of ``places`` places on the shape. Returns (points, yaws, params)."""
@@ -147,9 +164,13 @@ def generate(ids, shape, places, *, center=None, radius_cm=None, start_deg=None,
             return None
         if c is None:
             return None
-        r = _num(radius_cm, 26.0 if shape == "arc" and not c.any() else 10.0, "radius_cm", errors) / 100
+        around_robot = shape == "arc" and not c.any()
+        r = _num(radius_cm, 100 * best_arc_radius() if around_robot else 10.0, "radius_cm", errors) / 100
         if shape == "arc":
-            a0, a1 = _num(start_deg, 50.0, "start_deg", errors), _num(end_deg, -50.0, "end_deg", errors)
+            # owner 2026-12-06 12:15 "the half circle doesn't spread over the half circle it has access to": an arc
+            # around the robot without given angles spans the widest arc the workspace allows at its radius (was +-50)
+            half = widest_arc(r) if around_robot and start_deg in (None, "") and end_deg in (None, "") else 50.0
+            a0, a1 = _num(start_deg, half, "start_deg", errors), _num(end_deg, -half, "end_deg", errors)
             angles = np.array([(a0 + a1) / 2]) if n == 1 else np.linspace(a0, a1, n)
         else:
             a0 = _num(start_deg, 0.0, "start_deg", errors)
@@ -311,14 +332,17 @@ def fit_layout(ids, shape, places, assignments, **given):
     candidates = []
     if kind == "arc":
         robot = given.get("center") in (None, "", "robot", "base")
-        r0 = float(given.get("radius_cm") or (24 if robot else 10))
+        free_angles = robot and "start_deg" not in given and "end_deg" not in given
+        r0 = float(given.get("radius_cm") or (100 * best_arc_radius() if robot else 10))
         a0, a1 = float(given.get("start_deg", 50 if robot else 90)), float(given.get("end_deg", -50 if robot else -90))
         mid, span = (a0 + a1) / 2, a0 - a1
         radii = sorted(range(15, 41) if robot else range(5, 19), key=lambda r: abs(r - r0))
         for r in radii:
-            for s in sorted(range(30, 181, 10), key=lambda s: abs(s - span)):
+            # no angles given: aim for the widest arc at this radius (owner 12:15: spread over all it can reach)
+            want = 2 * widest_arc(r / 100) if free_angles else span
+            for s in sorted(range(30, 181, 5), key=lambda s: abs(s - want)):
                 for shift in (0, 10, -10, 20, -20, 30, -30):
-                    candidates.append((abs(r - r0) / 2 + abs(s - span) / 10 + abs(shift) / 10,
+                    candidates.append((abs(r - r0) / 2 + abs(s - want) / 10 + abs(shift) / 10,
                                        {"radius_cm": r, "start_deg": mid + shift + s / 2, "end_deg": mid + shift - s / 2}))
     elif kind == "circle":
         r0 = float(given.get("radius_cm") or 10)
