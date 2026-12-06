@@ -85,7 +85,11 @@ cameras:
   # top = D415 fitted pose (joe_cal2 + factory intrinsics, fy 603.8 -> vfov 43.4); inspect = ChArUco-measured
   # pose (~1 mm spread over 134 views, fy 604.4). Previous sim values: top (0.24,0,0.68) straight down fovy 52;
   # inspect (0.43,-0.34,0.19) -> wrong side of the robot.
-  top: {pos: [0.5373, -0.2100, 0.6162], xyaxes: [0.2313, 0.9725, 0.0282, -0.8763, 0.1957, 0.4403], fovy: 43.4}
+  # top since 2026-12-05 = the Zurich rig as set up (src/sorter/camera_guide.py): pose from a 2x2 ArUco sheet, robot
+  # frame fitted to the base and the three bowls (residual ~1 cm), scale from that fit (marker 45.6 mm, check with a
+  # ruler), f 615 px assumed. Before: pos [0.5373, -0.2100, 0.6162], xyaxes [0.2313, 0.9725, 0.0282, -0.8763, 0.1957,
+  # 0.4403], fovy 43.4 (real kit).
+  top: {pos: [0.4444, -0.4525, 0.8816], xyaxes: [0.9963, 0.0721, -0.0471, -0.0294, 0.7989, 0.6007], fovy: 42.6}
   inspect: {pos: [0.3794, 0.1803, 0.0998], xyaxes: [-0.9764, 0.2149, -0.0186, -0.0470, -0.1275, 0.9907], fovy: 43.3}
   wrist: {fovy: 70.1}
   jitter_m: 0.006
