@@ -88,6 +88,12 @@ class AutoInspector:
         self.pc, self.pc_device = ov.Core().compile_model(model, device), device
         cal = xml.parent / "calibration.json"
         c = json.loads(cal.read_text()) if cal.is_file() else {}
+        # station models trained on masked crops (scripts/train_defect_models.py --mask): calibration.json
+        # "mask": "station" for PatchCore, preprocess.json {"mask": "station"} next to the classifier's best.pt
+        cls_pre = (self.cls_path if self.cls_path.is_dir() else self.cls_path.parent) / "preprocess.json"
+        cls_pre = cls_pre if cls_pre.is_file() else self.cls_path.parent / "preprocess.json"
+        self.pc_station_mask = c.get("mask") == "station"
+        self.cls_station_mask = cls_pre.is_file() and json.loads(cls_pre.read_text()).get("mask") == "station"
         self.clean_max = float(c.get("clean_max", c.get("clean", 0.49)))
         self.defect_min = float(c.get("defect_min", c.get("defect", 0.65)))
         self.label = (f"PatchCore {xml.parent.parent.name}/{xml.parent.name} ({self.pc_device}) + classifier "
@@ -103,11 +109,19 @@ class AutoInspector:
     def inspect(self, crop_rgb: np.ndarray) -> dict:
         t0 = time.perf_counter()
         masked = crop_rgb.copy()
-        if self.mask:
+        st = None
+        if self.pc_station_mask or self.cls_station_mask:
+            from src.perception.station_mask import station_mask
+            st = station_mask(cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2BGR))
+        if self.pc_station_mask:
+            masked[~st] = 0
+        elif self.mask:
             masked[~brick_mask(crop_rgb)] = 0
         anomaly = self.patchcore(cv2.resize(masked, (256, 256), interpolation=cv2.INTER_AREA))
         # Ultralytics reads numpy arrays as BGR (as cv2.imread gives, and as the classifier was trained from files)
         bgr = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2BGR)
+        if self.cls_station_mask:
+            bgr[~st] = 0
         res = self.cls.predict(cv2.resize(bgr, (224, 224), interpolation=cv2.INTER_AREA), verbose=False,
                                device=self.cls_device)[0]
         names = res.names

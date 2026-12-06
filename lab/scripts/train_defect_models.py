@@ -45,6 +45,23 @@ def view_index(tilt: int, roll: int) -> int:
     return (0 if tilt == 0 else 9) + int(round((roll + 140) / 35))
 
 
+def mask_items(items, cache: Path) -> None:
+    """--mask: every crop reduced to the held brick (src.perception.station_mask: its hue from the centre, filled to
+    the convex hull, so marks and dark faces stay; jaw, arm, table and other bricks black), as the chain does for a
+    model whose calibration.json says "mask": "station". Written as PNG; items point at the masked copies."""
+    sys.path.insert(0, str(HERE.parent))
+    from src.perception.station_mask import station_mask
+    for it in items:
+        dst = cache / it["run_label"] / (it["path"].stem + ".png")
+        if not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            bgr = cv2.imread(str(it["path"]))
+            m = station_mask(bgr)
+            bgr[~m] = 0
+            cv2.imwrite(str(dst), bgr)
+        it["path"] = dst
+
+
 def load_items(data: Path, labels: dict) -> list[dict]:
     """One entry per crop: path, brick id (label/run/bb), view, class for the classifier (None = left out), whether
     the mark is visible, split (val / train)."""
@@ -291,6 +308,7 @@ def main():
     p.add_argument("--cls-epochs", type=int, default=40)
     p.add_argument("--coreset", type=float, default=0.1)
     p.add_argument("--synth", type=int, default=150, help="synthetic marks per defect class (0: none)")
+    p.add_argument("--mask", action="store_true", help="mask every crop to the brick (background black)")
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--tmp", default=None)
     p.add_argument("--skip", default="", help="comma list: cls, patchcore, final_cls, final_patchcore")
@@ -299,6 +317,8 @@ def main():
     a.out.mkdir(parents=True, exist_ok=True)
     labels = json.loads(a.labels.read_text())
     items = load_items(a.data, labels)
+    if a.mask:
+        mask_items(items, a.out / "masked_crops")
     summary = json.loads((a.out / "summary.json").read_text()) if (a.out / "summary.json").exists() else {}
     summary["data"] = dict(source=str(a.data), labels=str(a.labels), crops=len(items),
                            per_class={c: sum(it["cls"] == c for it in items) for c in CLASSES},
@@ -361,6 +381,9 @@ def main():
         w = train_cls(a.out / "cls_data_all", a.out / "cls", "final", a)
         from ultralytics import YOLO
         ovdir = Path(YOLO(str(w)).export(format="openvino", imgsz=224, half=False))
+        if a.mask:  # src/chain/inspect_auto.py masks the classifier's input when this file says so
+            for d in (w.parent, ovdir):
+                (d / "preprocess.json").write_text(json.dumps({"mask": "station"}))
         summary["cls_final"] = dict(counts=counts, weights=str(w), openvino=str(ovdir),
                                     minutes=round((time.time() - t0) / 60, 1))
         save()
@@ -376,7 +399,8 @@ def main():
         cal_note = ("from the clean views of the defect bricks (normal) and the views with a mark; both were the "
                     "normalisation set of this model, so the split model's numbers are the honest ones")
         (xml.parent / "calibration.json").write_text(json.dumps(dict(clean_max=cal["clean_max"],
-                                                                    defect_min=cal["defect_min"], note=cal_note), indent=1))
+                                                                    defect_min=cal["defect_min"], note=cal_note,
+                                                                    **({"mask": "station"} if a.mask else {})), indent=1))
         summary["patchcore_final"] = dict(fit_on=len(good_all), openvino=str(xml), calibration=cal,
                                           auroc_views_on_its_val=auroc([0] * len(s_n) + [1] * len(s_b), np.r_[s_n, s_b]),
                                           minutes=round((time.time() - t0) / 60, 1))
