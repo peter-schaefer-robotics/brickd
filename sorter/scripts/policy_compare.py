@@ -92,6 +92,9 @@ BLOCKS = {
              ('Z6', 'green 2x2', 2, 2), ('O3', 'green 2x4', 1, 5), ('Z3', 'orange 2x2', 3, 3), ('Z8', 'green 2x4', 0, 0),
              ('O2', 'green 2x4', 2, 1), ('Z7', 'red 2x2', 0, 4), ('Z4', 'green 2x4', 1, 5), ('O4', 'orange 2x2', 3, 2)],
     'onebytwo': [('Z2', 'blue 1x2', 0, 0), ('Z5', 'blue 1x2', 1, 3), ('Z7', 'blue 1x2', 2, 4)],
+    # the 30-minute benchmark (user, 6.12. ~11:55): 3 bricks per policy, inside every policy's zone and the real-data
+    # range; the order rotates per slot
+    'quick': [('Z2', 'orange 2x2', 0, 0), ('Z5', 'green 2x4', 1, 3), ('Z7', 'red 2x2', 2, 4)],
     'warmup': [('Z2', 'orange 2x2', 0, 0)],
 }
 S4NEW = [str(H / 'so101-models/s4new_latest')]  # set by --s4new
@@ -112,8 +115,9 @@ def order(slot, k, active, round_no=1):
         o = [active[i] for i in PERM3_IDX[perm3]]
     elif len(active) == 2:
         o = active if (k - 1) % 4 in (0, 3) else active[::-1]
-    else:
-        o = active
+    else:  # five or more: rotate by two places per slot
+        r = (2 * (k - 1)) % len(active)
+        o = active[r:] + active[:r]
     return o if round_no % 2 else o[::-1]
 
 

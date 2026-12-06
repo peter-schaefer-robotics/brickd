@@ -230,7 +230,8 @@ Charts: `docs/bench/accel_charts/` (`latency_per_device`, `npu_offload`, `utiliz
 ## Offen
 
 - **GRAB+ mit der bf16-IR am Arm:**
-  - Zuerst eine Minute GPU für `policy_backend_check.py`, dann den Ordner umbenennen (Abschnitt „GRAB+ mit
+  - Entscheidung des Users (11:50): **erst nach dem HIL-Vergleich**. Bis dahin wird nichts umgestellt und nichts geprüft.
+  - Danach eine Minute GPU für `policy_backend_check.py`, dann den Ordner umbenennen (Abschnitt „GRAB+ mit
     OpenVINO fahren“).
   - Die Entscheidung liegt beim User und Julian.
 - **HIL-Auswertung:** `hil_report.py` laufen lassen, sobald der Vergleich Läufe hat; danach die Charts
