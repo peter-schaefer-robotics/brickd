@@ -1,0 +1,99 @@
+{
+ "host": {
+  "time": "2026-12-06 01:02:03",
+  "cpu": "Intel(R) Core(TM) Ultra X9 388H",
+  "machine": "intel-HP-OmniBook-Ultra-Laptop-14t-kd000",
+  "openvino": "2026.5.0-23836-f36b4c17f38-releases/2026/5",
+  "devices": [
+   "CPU",
+   "GPU",
+   "NPU"
+  ],
+  "power_source": "RAPL package-0+psys",
+  "ac": [
+   "1"
+  ],
+  "budget_s": 5.0
+ },
+ "idle": {
+  "package-0_W": 9.06,
+  "psys_W": 23.49,
+  "temp_C_max": 86.0
+ },
+ "parity_examples": {
+  "n": 24,
+  "real_frames": 24
+ },
+ "policy": [
+  {
+   "runtime": "PyTorch",
+   "device": "CPU",
+   "precision": "f32 (reference)",
+   "runs": 1,
+   "median_ms": 0.0,
+   "p90_ms": 0.0
+  },
+  {
+   "runtime": "PyTorch (deployed today)",
+   "device": "GPU (XPU)",
+   "precision": "bf16 autocast",
+   "err_vs_torch_f32": 0.0312,
+   "runs": 20,
+   "median_ms": 175.61,
+   "p90_ms": 185.21,
+   "package-0_W": 29.16,
+   "psys_W": 43.76,
+   "temp_C_max": 81.0,
+   "mJ_per_inference": 5120.8
+  },
+  {
+   "runtime": "OpenVINO",
+   "device": "CPU",
+   "precision": "f32",
+   "compile_s": 1.6,
+   "err_vs_torch_f32": 1.8605,
+   "err_vs_ov_cpu_f32": 0.0,
+   "parity_ok": true,
+   "runs": 6,
+   "median_ms": 929.71,
+   "p90_ms": 939.9,
+   "package-0_W": 29.95,
+   "psys_W": 48.36,
+   "temp_C_max": 94.0,
+   "mJ_per_inference": 27844.8
+  },
+  {
+   "runtime": "OpenVINO",
+   "device": "GPU",
+   "precision": "f32",
+   "compile_s": 0.9,
+   "err_vs_torch_f32": 0.0022,
+   "err_vs_ov_cpu_f32": 1.8619,
+   "parity_ok": false,
+   "runs": 20,
+   "median_ms": 125.25,
+   "p90_ms": 174.79,
+   "package-0_W": 29.85,
+   "psys_W": 50.49,
+   "temp_C_max": 73.0,
+   "mJ_per_inference": 3738.7
+  },
+  {
+   "runtime": "OpenVINO",
+   "device": "GPU",
+   "precision": "f16",
+   "compile_s": 0.8,
+   "err_vs_torch_f32": 0.007,
+   "err_vs_ov_cpu_f32": 1.8609,
+   "parity_ok": false,
+   "runs": 20,
+   "median_ms": 54.4,
+   "p90_ms": 54.67,
+   "package-0_W": 30.11,
+   "psys_W": 49.9,
+   "temp_C_max": 72.0,
+   "mJ_per_inference": 1638.0,
+   "note": "known-bad mode on Panther Lake (openvino#40374): not for deployment"
+  }
+ ]
+}

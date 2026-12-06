@@ -1,0 +1,9 @@
+WARNING:lerobot.configs.policies:Device 'cuda' is not available. Switching to 'xpu'.
+Loading  HuggingFaceTB/SmolVLM2-500M-Video-Instruct weights ...
+[transformers] `torch_dtype` is deprecated! Use `dtype` instead!
+Loading weights:   0%|          | 0/489 [00:00<?, ?it/s]Loading weights: 100%|██████████| 489/489 [00:00<00:00, 8118.14it/s]
+Reducing the number of VLM layers to 16 ...
+Loading weights from local directory
+torch     on xpu: load 4.3 s, chunk (50, 6), ms first 1680 then 117; action[0] mean [ -6.5 -70.8  79.6  77.4  -2.1   7.3] spread [0.6 1.2 1.7 1.  0.9 0.2]; action[19] mean [ -6.4 -69.9  64.9 101.6  -2.1   9.2]
+WARNING:lerobot.configs.policies:Device 'cuda' is not available. Switching to 'xpu'.
+openvino  on OpenVINO GPU f32: load 0.9 s, chunk (50, 6), ms first 139 then 115; action[0] mean [ -6.8 -68.7  77.9  77.2  -2.1   7.4] spread [0.4 1.1 1.6 1.  1.  0.3]; action[19] mean [ -6.1 -70.1  65.2 101.6  -2.8   9.3]

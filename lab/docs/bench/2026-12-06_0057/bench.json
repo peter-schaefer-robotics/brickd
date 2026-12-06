@@ -1,0 +1,223 @@
+{
+ "host": {
+  "time": "2026-12-06 00:57:51",
+  "cpu": "Intel(R) Core(TM) Ultra X9 388H",
+  "machine": "intel-HP-OmniBook-Ultra-Laptop-14t-kd000",
+  "openvino": "2026.5.0-23836-f36b4c17f38-releases/2026/5",
+  "devices": [
+   "CPU",
+   "GPU",
+   "NPU"
+  ],
+  "power_source": "RAPL package-0+psys",
+  "ac": [
+   "1"
+  ],
+  "budget_s": 15
+ },
+ "idle": {
+  "psys_W": 13.3,
+  "package-0_W": 6.31,
+  "temp_C_max": 96.0
+ },
+ "policy": [
+  {
+   "runtime": "PyTorch",
+   "device": "CPU",
+   "precision": "f32 (reference)",
+   "runs": 15,
+   "median_ms": 859.99,
+   "p90_ms": 1564.32,
+   "psys_W": 57.88,
+   "package-0_W": 39.65,
+   "temp_C_max": 89.0,
+   "mJ_per_inference": 34098.6
+  },
+  {
+   "runtime": "PyTorch (deployed today)",
+   "device": "GPU (XPU)",
+   "precision": "bf16 autocast",
+   "err_vs_torch_f32": 0.023,
+   "runs": 60,
+   "median_ms": 142.65,
+   "p90_ms": 196.26,
+   "psys_W": 57.4,
+   "package-0_W": 38.58,
+   "temp_C_max": 97.0,
+   "mJ_per_inference": 5503.4
+  },
+  {
+   "runtime": "OpenVINO",
+   "device": "CPU",
+   "precision": "f32",
+   "compile_s": 7.5,
+   "err_vs_torch_f32": 0.0159,
+   "err_vs_ov_cpu_f32": 0.0,
+   "parity_ok": true,
+   "runs": 16,
+   "median_ms": 951.49,
+   "p90_ms": 961.77,
+   "psys_W": 51.91,
+   "package-0_W": 34.0,
+   "temp_C_max": 98.0,
+   "mJ_per_inference": 32350.7
+  },
+  {
+   "runtime": "OpenVINO",
+   "device": "GPU",
+   "precision": "f32",
+   "compile_s": 8.3,
+   "err_vs_torch_f32": 0.0018,
+   "err_vs_ov_cpu_f32": 0.0164,
+   "parity_ok": true,
+   "runs": 60,
+   "median_ms": 119.05,
+   "p90_ms": 127.76,
+   "psys_W": 59.36,
+   "package-0_W": 38.01,
+   "temp_C_max": 82.0,
+   "mJ_per_inference": 4525.1
+  },
+  {
+   "runtime": "OpenVINO",
+   "device": "GPU",
+   "precision": "f16",
+   "compile_s": 8.9,
+   "err_vs_torch_f32": 0.0044,
+   "err_vs_ov_cpu_f32": 0.0162,
+   "parity_ok": true,
+   "runs": 60,
+   "median_ms": 51.11,
+   "p90_ms": 51.34,
+   "psys_W": 59.11,
+   "package-0_W": 38.39,
+   "temp_C_max": 92.0,
+   "mJ_per_inference": 1962.1,
+   "note": "known-bad mode on Panther Lake (openvino#40374): not for deployment"
+  },
+  {
+   "runtime": "OpenVINO",
+   "device": "NPU",
+   "precision": "f16",
+   "error": "ult: ZE_RESULT_ERROR_INVALID_ARGUMENT, code 0x78000004 - generic error code for invalid arguments . [NPU_DRV] Driver reports a failure from vclAllocatedExecutableCreate4, return code: 2013265924 [NPU_VCL] Compiler returned msg: nGraph Bucketize output_type attribute 'si64' should have only SI32 type"
+  }
+ ],
+ "models": [
+  {
+   "model": "detector",
+   "device": "CPU",
+   "compile_s": 0.22,
+   "input": "1x3x640x640",
+   "runs": 714,
+   "median_ms": 20.75,
+   "p90_ms": 23.83,
+   "psys_W": 54.85,
+   "package-0_W": 34.82,
+   "temp_C_max": 89.0,
+   "mJ_per_inference": 722.5
+  },
+  {
+   "model": "detector",
+   "device": "GPU",
+   "compile_s": 0.88,
+   "input": "1x3x640x640",
+   "runs": 1000,
+   "median_ms": 2.05,
+   "p90_ms": 2.14,
+   "psys_W": 50.23,
+   "package-0_W": 30.87,
+   "temp_C_max": 97.0,
+   "mJ_per_inference": 63.3
+  },
+  {
+   "model": "detector",
+   "device": "NPU",
+   "compile_s": 1.21,
+   "input": "1x3x640x640",
+   "runs": 1000,
+   "median_ms": 2.08,
+   "p90_ms": 2.4,
+   "psys_W": 42.21,
+   "package-0_W": 23.53,
+   "temp_C_max": 97.0,
+   "mJ_per_inference": 48.9
+  },
+  {
+   "model": "patchcore",
+   "device": "CPU",
+   "compile_s": 0.21,
+   "input": "1x3x256x256",
+   "runs": 306,
+   "median_ms": 48.5,
+   "p90_ms": 54.61,
+   "psys_W": 51.53,
+   "package-0_W": 31.97,
+   "temp_C_max": 90.0,
+   "mJ_per_inference": 1550.5
+  },
+  {
+   "model": "patchcore",
+   "device": "GPU",
+   "compile_s": 0.99,
+   "input": "1x3x256x256",
+   "runs": 1000,
+   "median_ms": 3.08,
+   "p90_ms": 3.17,
+   "psys_W": 51.1,
+   "package-0_W": 31.99,
+   "temp_C_max": 79.0,
+   "mJ_per_inference": 98.5
+  },
+  {
+   "model": "patchcore",
+   "device": "NPU",
+   "compile_s": 2.87,
+   "input": "1x3x256x256",
+   "runs": 458,
+   "median_ms": 32.75,
+   "p90_ms": 33.09,
+   "psys_W": 30.66,
+   "package-0_W": 14.68,
+   "temp_C_max": 92.0,
+   "mJ_per_inference": 480.8
+  }
+ ],
+ "contention": [
+  {
+   "policy": "OpenVINO GPU f32",
+   "detector_on": "NPU",
+   "runs": 60,
+   "median_ms": 119.86,
+   "p90_ms": 121.45,
+   "psys_W": 60.9,
+   "package-0_W": 39.76,
+   "temp_C_max": 88.0,
+   "mJ_per_inference": 4765.6,
+   "detector_median_ms": 4.59
+  },
+  {
+   "policy": "OpenVINO GPU f32",
+   "detector_on": "GPU",
+   "runs": 60,
+   "median_ms": 125.01,
+   "p90_ms": 130.27,
+   "psys_W": 61.32,
+   "package-0_W": 39.84,
+   "temp_C_max": 98.0,
+   "mJ_per_inference": 4980.4,
+   "detector_median_ms": 62.38
+  },
+  {
+   "policy": "OpenVINO GPU f32",
+   "detector_on": "CPU",
+   "runs": 60,
+   "median_ms": 155.37,
+   "p90_ms": 158.45,
+   "psys_W": 51.74,
+   "package-0_W": 31.6,
+   "temp_C_max": 78.0,
+   "mJ_per_inference": 4909.7,
+   "detector_median_ms": 36.51
+  }
+ ]
+}
