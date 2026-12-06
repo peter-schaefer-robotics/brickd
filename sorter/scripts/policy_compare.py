@@ -1,10 +1,11 @@
 #!~/so101-vla-env/bin/python
-"""GRAB+, s4 and Pi0.5 on the real arm, with a human in the loop: the same bricks on the same fixed spots, every
-spot grasped by all three policies one after the other, in an order that rotates through all six permutations.
+"""GRAB+, s4, the retrained s4 (s4new) and Pi0.5 on the real arm, with a human in the loop: the same bricks on the same
+fixed spots, every spot grasped by all four policies one after the other, in the orders of a Williams square.
 
     ~/so101-vla-env/bin/python ~/compare/policy_compare.py warmup     # one uncounted run per policy (check it all works)
-    ~/so101-vla-env/bin/python ~/compare/policy_compare.py            # main block: 12 slots x 3 policies = 36 runs
-    ~/so101-vla-env/bin/python ~/compare/policy_compare.py onebytwo   # 3 slots with the blue 1x2 (9 runs), if there is time
+    ~/so101-vla-env/bin/python ~/compare/policy_compare.py --s4new ~/so101-models/<folder>   # main block: 12 x 4 = 48 runs
+    ~/so101-vla-env/bin/python ~/compare/policy_compare.py onebytwo   # 3 slots with the blue 1x2 (12 runs), if there is time
+    ~/so101-vla-env/bin/python ~/compare/policy_compare.py --without Pi0.5   # leave a policy out
     ~/so101-vla-env/bin/python ~/compare/policy_compare.py --from 7   # resume a block at slot 7
     ~/so101-vla-env/bin/python ~/compare/policy_compare.py --round 2  # the main block again
     ~/so101-vla-env/bin/python ~/compare/policy_compare.py --spots    # only draw the spots onto the reference top picture
@@ -26,15 +27,15 @@ Fixed beforehand: a challenger replaces the policy the demo uses only if it wins
 least 4:0; Pi0.5 joins only with >= 7 of 8 in the zone, no intervention and a script runner; Pi0.5 is left out after
 0 of its first 4.
 
-Order: each slot runs all three policies back to back; every one of the six orders is used twice in the main block,
-so every policy is first, second and third 4 times and follows each other policy equally often (also about balanced
-inside and outside the zone and per brick size; --round 2 reverses every order). All script runs are without the
+Order: each slot runs all four policies back to back, in the rows of a Williams square (each row three times in the
+main block): every policy is first, second, third and fourth 3 times and directly follows every other policy 3 times;
+outside the zone, among the 2x2s inside and among the 2x4s inside every policy holds every place once (--round 2
+reverses every order). All script runs are without the
 emergency close (--no-rescue-close).
 Log: ~/so101-data/grasp_tests/policy_compare_<date>.csv; evaluate with policy_compare_report.py.
 """
 import argparse
 import csv
-import itertools
 import subprocess
 import sys
 from datetime import datetime
@@ -47,6 +48,8 @@ COMMON = ['--go', '--trials', '1', '--no-rescue-close']
 POLICIES = {
     'GRAB+': dict(cmd=[str(GRASP), '-c', str(H / 'so101-models/grabplus_latest'), *COMMON]),
     's4': dict(cmd=[str(GRASP), '-c', 's4', *COMMON]),
+    # s4 retrained with +50 % simulation data (s4-retrain session); its folder comes from --s4new
+    's4new': dict(cmd=[str(GRASP), '-c', '{s4new}', *COMMON]),
     # Pi0.5 has no script runner yet: it is run by hand from Physical AI Studio (model pi05_pathA_early_lora32,
     # start pose and stop as fixed in the operator sheet) and the operator types the result. Once a runner exists,
     # put its command here (the brick's words are appended, so its prompt is the slot's, not the detection's).
@@ -62,24 +65,28 @@ SPOTS = {'Z1': (22.0, 0.0), 'Z2': (25.0, 0.0), 'Z3': (28.0, 0.0), 'Z4': (23.5, 4
 # boundary (x 29). The real-data range (the operators' grasps, x 24.8-31.7, |y| <= ~4.5) covers Z2 Z3 Z5 Z7 O1 O4.
 REAL_RANGE = {'Z2', 'Z3', 'Z5', 'Z7', 'O1', 'O4'}
 # the five bricks of the real recordings (Pi0.5's prompts name them): orange, red, green 2x2, green 2x4, blue 1x2
-NAMES = list(POLICIES)
-PERMS = [list(p) for p in itertools.permutations(NAMES)]  # 0 G-s4-P, 1 G-P-s4, 2 s4-G-P, 3 s4-P-G, 4 P-G-s4, 5 P-s4-G
-# (spot, brick, order): every order twice in the main block; inside and outside the zone and per brick size each
-# policy goes first about equally often (a second round reverses every order)
+NAMES = list(POLICIES)  # GRAB+, s4, s4new, Pi0.5
+# Williams square for four policies: every policy once in every place of each row set, and every policy directly
+# follows every other one exactly once per square
+WILLIAMS = [[0, 1, 3, 2], [1, 2, 0, 3], [2, 3, 1, 0], [3, 0, 2, 1]]
+# (spot, brick, row of the square): each row three times in the main block, and within each group of four slots
+# (outside the zone; 2x2 inside; 2x4 inside) every row once, so there every policy is first, second, third and
+# fourth once (a second round reverses every order)
 BLOCKS = {
-    'main': [('Z2', 'orange 2x2', 0), ('Z1', 'green 2x4', 3), ('O1', 'red 2x2', 4), ('Z5', 'green 2x4', 1),
-             ('Z6', 'green 2x2', 2), ('O3', 'green 2x4', 5), ('Z3', 'orange 2x2', 3), ('Z8', 'green 2x4', 0),
-             ('O2', 'green 2x4', 1), ('Z7', 'red 2x2', 4), ('Z4', 'green 2x4', 5), ('O4', 'orange 2x2', 2)],
-    'onebytwo': [('Z2', 'blue 1x2', 0), ('Z5', 'blue 1x2', 3), ('Z7', 'blue 1x2', 4)],
+    'main': [('Z2', 'orange 2x2', 1), ('Z1', 'green 2x4', 2), ('O1', 'red 2x2', 0), ('Z5', 'green 2x4', 3),
+             ('Z6', 'green 2x2', 2), ('O3', 'green 2x4', 1), ('Z3', 'orange 2x2', 3), ('Z8', 'green 2x4', 0),
+             ('O2', 'green 2x4', 2), ('Z7', 'red 2x2', 0), ('Z4', 'green 2x4', 1), ('O4', 'orange 2x2', 3)],
+    'onebytwo': [('Z2', 'blue 1x2', 0), ('Z5', 'blue 1x2', 1), ('Z7', 'blue 1x2', 2)],
     'warmup': [('Z2', 'orange 2x2', 0)],
 }
+S4NEW = [str(H / 'so101-models/s4new_latest')]  # set by --s4new
 DROP_AFTER = {'Pi0.5': 4}  # fixed beforehand: a challenger with 0 of its first 4 held is left out
 INTERVENTIONS = {'s': 'stopped the run', 'p': 'moved or held the brick', 'a': 'helped the arm or gripper',
                  'd': 'detection or prompt wrong'}
 
 
-def order(perm, round_no=1):
-    o = PERMS[perm]
+def order(row, round_no=1):
+    o = [NAMES[i] for i in WILLIAMS[row]]
     return o if round_no % 2 else o[::-1]
 
 
@@ -129,7 +136,8 @@ def run_policy(name, brick):
         print(f'  {name} has no script runner here: {pol["how"].format(brick=brick)}')
         input(f'  Run {name} now by hand (Studio), then Enter here: ')
         return None, False, None
-    proc = subprocess.Popen(pol['cmd'] + brick.split())  # a fixed prompt for real-data policies
+    cmd = [c.format(s4new=S4NEW[0]) for c in pol['cmd']]
+    proc = subprocess.Popen(cmd + brick.split())  # a fixed prompt for real-data policies
     stopped = False
     while True:  # never kill ~/grasp: on Ctrl+C it gets the same signal and parks the arm itself
         try:
@@ -145,14 +153,18 @@ def main():
     p.add_argument('--round', type=int, default=1)
     p.add_argument('--from', dest='first', type=int, default=1, help='first slot of the block')
     p.add_argument('--without', nargs='*', default=[], help='leave these policies out (e.g. Pi0.5)')
+    p.add_argument('--s4new', default=S4NEW[0], help='folder of the retrained s4 (default ~/so101-models/s4new_latest)')
     p.add_argument('--spots', action='store_true', help='only draw the spots onto the reference top picture')
     a = p.parse_args()
     if a.spots:
         draw_spots()
         return
+    S4NEW[0] = str(Path(a.s4new).expanduser())
+    left_out = set(a.without)
+    if 's4new' not in left_out and not (Path(S4NEW[0]) / 'config.json').exists():
+        sys.exit(f'no retrained s4 at {S4NEW[0]}: give its folder with --s4new, or leave it out with --without s4new')
     log = H / f'so101-data/grasp_tests/policy_compare_{datetime.now():%Y-%m-%d}.csv'
     new = [not log.exists()]
-    left_out = set(a.without)
     tally = {n: [0, 0] for n in NAMES}  # counted runs, held, this session (for the drop rule)
 
     def write(row):
@@ -173,7 +185,7 @@ def main():
             if name in left_out:
                 continue
             for attempt in (1, 2):  # a run spoiled by a wrong detection or prompt is repeated once
-                ans = input(f'\n[{a.block} {a.round}, slot {k}/{len(slots)}, run {i + 1}/3: {name}] Lay the {brick} '
+                ans = input(f'\n[{a.block} {a.round}, slot {k}/{len(slots)}, run {i + 1}/{len(NAMES)}: {name}] Lay the {brick} '
                             f'{"again " if i or attempt > 1 else ""}on {spot} (x {x:g}, y {y:+g} cm), studs up, hands out; '
                             'Enter = go, s = skip, q = quit: ').strip().lower()
                 if ans == 'q':

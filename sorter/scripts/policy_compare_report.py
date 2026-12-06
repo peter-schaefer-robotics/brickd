@@ -1,5 +1,5 @@
 #!~/so101-vla-env/bin/python
-"""Evaluation of policy_compare.py (GRAB+, s4 and Pi0.5 on fixed spots, human in the loop). No arm, no camera.
+"""Evaluation of policy_compare.py (GRAB+, s4, s4new and Pi0.5 on fixed spots, human in the loop). No arm, no camera.
 
     ~/so101-vla-env/bin/python ~/compare/policy_compare_report.py            # the newest policy_compare_<date>.csv
     ~/so101-vla-env/bin/python ~/compare/policy_compare_report.py --log X.csv
@@ -31,7 +31,7 @@ import numpy as np
 H = Path.home()
 G = H / 'so101-data/grasp_tests'
 J = ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll', 'gripper']
-KIND = {'GRAB+': 'sim', 's4': 'sim', 'Pi0.5': 'real', 'A': 'real'}
+KIND = {'GRAB+': 'sim', 's4': 'sim', 's4new': 'sim', 'Pi0.5': 'real', 'A': 'real'}
 REF = {'sim': (0.57, 0.42), 'real': (0.57, 0.62)}  # brick centre in the hand picture at the training start
 CLOSE = {'sim': (22.0, 2.0), 'real': (10.0, 3.0)}  # command that counts as closing; highest z the jaws are shut at
 HUE = {'orange': ((0, 20), (165, 180)), 'red': ((0, 20), (165, 180)), 'yellow': ((20, 35),), 'green': ((40, 90),),
@@ -195,6 +195,11 @@ def main():
         both = [v for v in slots.values() if x in v and a.incumbent in v]
         wins, losses = sum(v[x] and not v[a.incumbent] for v in both), sum(v[a.incumbent] and not v[x] for v in both)
         print(f'  {x} replaces {a.incumbent} only if it wins the differing slots by at least 4:0 -> {wins}:{losses} '
+              f'{"MET" if wins >= 4 and losses == 0 else "not met"}')
+    if 's4' in policies and 's4new' in policies:  # does the retraining help?
+        both = [v for v in slots.values() if 's4' in v and 's4new' in v]
+        wins, losses = sum(v['s4new'] and not v['s4'] for v in both), sum(v['s4'] and not v['s4new'] for v in both)
+        print(f'  s4new replaces s4 only if it wins the differing slots by at least 4:0 -> {wins}:{losses} '
               f'{"MET" if wins >= 4 and losses == 0 else "not met"}')
     pi = [r for r in counted if r['policy'] == 'Pi0.5']
     if pi:
