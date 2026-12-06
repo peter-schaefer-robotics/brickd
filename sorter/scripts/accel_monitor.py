@@ -732,13 +732,15 @@ function frame(svg,H,ymax,ticks,unit,key){const W=svg.clientWidth||900,L=34,R=86
  for(const g of ticks){o+=`<line x1="${L}" x2="${L+iw}" y1="${y(g)}" y2="${y(g)}" stroke="${g?C.grid:C.axis}"/><text x="${L-6}" y="${y(g)+4}" fill="${C.mut}" font-size="11" text-anchor="end">${g}${unit}</text>`}
  for(const m of [-300,-240,-180,-120,-60,0])o+=`<text x="${x(t1+m)}" y="${H-2}" fill="${C.mut}" font-size="11" text-anchor="middle">${m?(m/60)+' min':'now'}</text>`;
  return {o,h,x,y,L,iw,t0,W}}
-function series(f,h,key,color,label,ymax){const pts=h.filter(s=>s[key]!=null&&s.t>=f.t0);if(!pts.length)return '';
+function series(f,h,key,color,label,ymax,ends){const pts=h.filter(s=>s[key]!=null&&s.t>=f.t0);if(!pts.length)return '';
  const p=pts.map(s=>`${f.x(s.t).toFixed(1)},${f.y(Math.min(s[key],ymax)).toFixed(1)}`).join(' ');const e=pts[pts.length-1];
- return `<polyline points="${p}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round"/>`+
-  (label?`<text x="${f.x(e.t)+6}" y="${f.y(Math.min(e[key],ymax))+4}" fill="${C.fg}" font-size="12">${label} ${fmt(e[key],e[key]<10?1:0)}</text>`:'')}
-function timeline(){const tl=$('tl'),f=frame(tl,190,100,[0,50,100],'%');
- // direct labels: keep them apart vertically
- tl.innerHTML=f.o+series(f,f.h,'npu',C.npu,'NPU',100)+series(f,f.h,'cpu',C.cpu,'CPU',100)+series(f,f.h,'gpu',C.gpu,'iGPU',100)+'<g id="xh"></g>';
+ if(label&&ends)ends.push({x:f.x(e.t)+6,y:f.y(Math.min(e[key],ymax))+4,t:`${label} ${fmt(e[key],e[key]<10?1:0)}`});
+ else if(label)return `<polyline points="${p}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round"/><text x="${f.x(e.t)+6}" y="${f.y(Math.min(e[key],ymax))+4}" fill="${C.fg}" font-size="12">${label} ${fmt(e[key],e[key]<10?1:0)}</text>`;
+ return `<polyline points="${p}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round"/>`}
+function labels(ends){ends.sort((a,b)=>b.y-a.y);for(let i=1;i<ends.length;i++)ends[i].y=Math.min(ends[i].y,ends[i-1].y-13);  // keep them 13 px apart
+ return ends.map(e=>`<text x="${e.x}" y="${e.y}" fill="${C.fg}" font-size="12">${e.t}</text>`).join('')}
+function timeline(){const tl=$('tl'),f=frame(tl,190,100,[0,50,100],'%'),ends=[];
+ tl.innerHTML=f.o+series(f,f.h,'npu',C.npu,'NPU',100,ends)+series(f,f.h,'cpu',C.cpu,'CPU',100,ends)+series(f,f.h,'gpu',C.gpu,'iGPU',100,ends)+labels(ends)+'<g id="xh"></g>';
  const pw=$('pw'),vals=f.h.map(s=>s.package_W||0),mx=Math.max(60,...vals),g=frame(pw,64,mx,[0,Math.round(mx/2)],' W');
  pw.innerHTML=g.o+series(g,g.h,'package_W','#c8c8c8','SoC',mx)+'<g id="xh2"></g>';tl._f=f;pw._f=g}
 function hover(ev){const tl=$('tl'),f=tl._f;if(!f)return;const r=tl.getBoundingClientRect(),mx=ev.clientX-r.left;
@@ -761,7 +763,7 @@ function polname(n){const s=((n.chain||{}).stages||[]).find(s=>s.id==='policy');
 function models(n){const b=n.bench&&n.bench.mapping||[];const L=n.loaded||{};const rows=[];
  const pol=n.policy;const pl=(n.plans||[]).filter(p=>p.tok_s).slice(-1)[0];const ch=(L.chunk_ms||[]).slice(1);
  for(const m of b){let live='';
-  if(m.live==='policy'&&(ch.length||pol))live=(ch.length?`<b>${fmt(med(ch.map(c=>c.ms)))} ms</b>/chunk in the loop <span class="note">(${esc(polname(n))}, ${esc(L.policy_backend||'?')}, ${ch.length} trials)</span><br>`:'')+
+  if(m.live==='policy'&&(ch.length||pol))live=(ch.length?`<b>${fmt(med(ch.map(c=>c.ms)))} ms</b>/chunk in the loop <span class="note">(${[polname(n),L.policy_backend||'?'].filter(Boolean).map(esc).join(', ')}, ${ch.length} trials)</span><br>`:'')+
    (pol?`arm waits <b>${fmt(pol.pause_median_ms)} ms</b> between chunks <span class="note">(${esc(pol.trial.split('/')[1])})</span>`:'');
   if(m.live==='gemma'&&pl)live=`<b>${fmt(pl.tok_s,1)} tok/s</b>, ${fmt(pl.ms/1000,1)} s per tool call <span class="note">(${esc(pl.clock)})</span>`;
   if(m.live==='detector'&&L.detector_device)live=`loaded on ${esc(L.detector_device)}`;

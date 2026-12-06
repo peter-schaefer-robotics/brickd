@@ -26,6 +26,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 DEV = {'CPU': '#257de0', 'GPU': '#f47230', 'NPU': '#00b894'}
 WRONG = {}   # 'key:DEVICE:prec' -> why (from --wrong), e.g. 'grabplus:GPU:f16' -> 'max error 4.5 vs PyTorch'
+STATUS = {}  # key -> text instead of 'deployed' for the marked row (from --status), e.g. 'grabplus_bf16=ready'
 INK, INK2, GRID, AXIS = '#191919', '#666666', '#e7e7e7', '#c2c2c2'
 plt.rcParams.update({'font.family': ['Helvetica Neue', 'Arial', 'DejaVu Sans'], 'font.size': 11, 'axes.edgecolor': AXIS,
                      'axes.labelcolor': INK2, 'xtick.color': INK2, 'ytick.color': INK2, 'text.color': INK,
@@ -63,11 +64,13 @@ def rows_from(bench, old):
                 continue
             rt = r.get('runtime', 'OpenVINO')
             label = f"{dev if dev != 'GPU' else 'iGPU'} · {'PyTorch XPU' if rt == 'PyTorch' else 'OpenVINO'} {r.get('precision', '').replace(' autocast', '')}"
-            if key == 'grabplus_int8w':                   # the INT8-weight experiment goes into GRAB+'s panel
-                label += ', INT8 weights'
+            if key.startswith('grabplus_'):              # GRAB+ IR variants (INT8 weights, bf16 export) go into its panel
+                label += ', ' + r.get('variant', key.split('_', 1)[1])
                 r = {**r, 'model': next(x['model'] for x in bench['rows'] if x.get('key') == 'grabplus')}
             d_dev, d_prec = deployed.get(key, (None, None))
             dep = rt == 'OpenVINO' and dev == d_dev and (dev == 'NPU' or r.get('precision') == d_prec)
+            if dep and STATUS.get(key):                   # e.g. 'ready (checked, not yet on the arm)'
+                dep = STATUS[key]
             wk = f"{key}:{dev}:{r.get('precision')}"
             if wk in WRONG:                                           # numerically wrong: shown, never deployed
                 label += f'  (wrong: {WRONG[wk]})'
@@ -116,7 +119,8 @@ def latency_chart(panels, out, subtitle):
                 continue
             ax.barh(y, ms, height=0.62, color=DEV[dev], edgecolor='white', linewidth=2)
             txt = f'{ms:,.1f} ms' if ms < 100 else f'{ms:,.0f} ms'
-            ax.text(ms + top * 0.012, y, f'{txt}   {label}' + ('   ◀ deployed' if dep else ''), va='center', ha='left',
+            ax.text(ms + top * 0.012, y, f'{txt}   {label}' + (f'   ◀ {dep if isinstance(dep, str) else "deployed"}' if dep else ''),
+                    va='center', ha='left',
                     color=INK, fontsize=10, fontweight='bold' if dep else 'normal')
         ax.set_xlim(0, top * 1.8)
         ax.set_ylim(-0.6, len(bars) - 0.4)
@@ -302,8 +306,10 @@ def main():
     p.add_argument('--out', type=Path, default=Path('charts'))
     p.add_argument('--wrong', action='append', default=[], help="key:DEVICE:prec=why, a numerically wrong row (labelled, never 'deployed')")
     p.add_argument('--hil', type=Path, help="hil_report.py's hil_report.json: success and cost per policy")
+    p.add_argument('--status', action='append', default=[], help="key=text shown instead of 'deployed', e.g. grabplus_bf16=ready")
     a = p.parse_args()
     WRONG.update(dict(w.split('=', 1) for w in a.wrong))
+    STATUS.update(dict(x.split('=', 1) for x in a.status))
     bench = json.loads(a.bench.read_text()) if a.bench else None
     old = json.loads(a.bench_old.read_text()) if a.bench_old else None
     if bench or old:

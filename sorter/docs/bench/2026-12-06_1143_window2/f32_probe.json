@@ -1,0 +1,11 @@
+[
+ {
+  "variant": "base",
+  "device": "GPU",
+  "precision": "f32",
+  "compile_s": 7.6,
+  "max_err": 0.0018,
+  "median_err": 0.0013,
+  "p50_ms": 172.7
+ }
+]

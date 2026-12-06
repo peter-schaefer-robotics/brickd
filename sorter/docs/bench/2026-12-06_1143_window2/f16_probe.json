@@ -1,0 +1,59 @@
+[
+ {
+  "variant": "base",
+  "device": "GPU",
+  "precision": "f16",
+  "compile_s": 8.4,
+  "max_err": 4.4581,
+  "median_err": 3.6799,
+  "p50_ms": 84.6
+ },
+ {
+  "variant": "nosdpa",
+  "device": "GPU",
+  "precision": "f16",
+  "props": {
+   "GPU_ENABLE_SDPA_OPTIMIZATION": "NO"
+  },
+  "compile_s": 7.4,
+  "max_err": 4.4581,
+  "median_err": 3.6799,
+  "p50_ms": 84.8
+ },
+ {
+  "variant": "vlm_f32",
+  "device": "GPU",
+  "precision": "f16",
+  "compile_s": 7.7,
+  "max_err": 4.4581,
+  "median_err": 3.6799,
+  "p50_ms": 92.5
+ },
+ {
+  "variant": "attn_f32",
+  "device": "GPU",
+  "precision": "f16",
+  "compile_s": 7.7,
+  "max_err": 4.4581,
+  "median_err": 3.6799,
+  "p50_ms": 84.5
+ },
+ {
+  "variant": "bf16",
+  "device": "GPU",
+  "precision": "f16",
+  "compile_s": 9.1,
+  "max_err": 0.0122,
+  "median_err": 0.0074,
+  "p50_ms": 88.7
+ },
+ {
+  "variant": "int8w",
+  "device": "GPU",
+  "precision": "f16",
+  "compile_s": 7.6,
+  "max_err": 0.0962,
+  "median_err": 0.0539,
+  "p50_ms": 107.2
+ }
+]

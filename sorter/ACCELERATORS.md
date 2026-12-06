@@ -6,18 +6,21 @@ beim Planer: Gemma läuft über llama.cpp Vulkan.
 
 ## Kurzfassung
 
-| Modell im Demo-Loop | Gerät | Laufzeit, Präzision | Latenz (p50) | statt CPU | Warum dieses Gerät |
+| Modell im Demo-Loop | Gerät | Laufzeit, Präzision | p50 / p95 | auf der CPU | Warum dieses Gerät |
 |---|---|---|---|---|---|
-| SmolVLA s4, Greifen und Ablegen | **iGPU** | OpenVINO FP16 | 51 ms pro Chunk (50 Aktionen) | 951 ms | Nur die iGPU ist schnell genug für 20 Aktionen pro 667 ms. Auf der NPU kompiliert das Modell nicht (Bucketize si64) |
-| SmolVLA GRAB+, Greifen und Ablegen | **iGPU** | heute PyTorch XPU bf16, 143 ms; OpenVINO-IR: GPU f32 richtig, **GPU f16 falsch** (4,46) | in der Chain gemessen: 200–400 ms pro Chunk | – | wie s4 |
-| YOLO11n-seg Stein-Detektor (Top-Kamera) | **NPU** | OpenVINO FP16 | 2,1 ms | 20,8 ms | Bleibt schnell (4,6 ms), während die Policy die iGPU hält. Auf der iGPU wären es 62 ms, auf der CPU 36 ms |
-| YOLO11n-cls Markierungs-Klassifikator | **NPU** | OpenVINO FP16 | (Messung folgt) | | klein, statisch, läuft neben der Policy |
-| PatchCore v2_masked (Station) | **iGPU** | OpenVINO FP16 | 3,1 ms | 48,5 ms | Während der Inspektion steht die Policy still; auf der NPU 33 ms |
-| Gemma 4 E4B, Planer (Q4_0) | **iGPU** | llama.cpp Vulkan | 19,6–21,7 Token/s, ~140 Token pro Tool-Call in 7–10 s | | Läuft nur, solange der Arm wartet. Gegen OpenVINO GenAI (INT4) misst das Team gerade, Ergebnis: OpenVINO langsamer (Zahlen folgen). Das Vision-Build läuft nicht auf der NPU |
+| SmolVLA GRAB+, Greifen und Ablegen | **iGPU** | heute PyTorch XPU bf16: 191 / 233 ms, im Loop 200–400 ms. Bereit: OpenVINO FP16 mit bf16-IR, **89 ms**, Fehler 0,012; nicht am Arm | 89 ms | 1070 ms | Nur die iGPU ist schnell genug. Die NPU kompiliert das Modell nicht (Bucketize si64) |
+| SmolVLA s4, Greifen und Ablegen | **iGPU** | OpenVINO FP16, deployt | 77 / 80 ms (nachts 51 ms) | ~1000 ms | wie GRAB+ |
+| YOLO11n-seg Stein-Detektor (Top-Kamera) | **NPU** | OpenVINO FP16 | 2,4 / 2,7 ms | 24,8 ms | Bleibt schnell, während die Policy die iGPU hält: 4,6 ms auf der NPU, 62 ms auf der iGPU |
+| YOLO11n-cls Markierungs-Klassifikator | **NPU** | OpenVINO FP16 | 0,24 / 0,44 ms | 2,2 ms | klein, statisch, läuft neben der Policy |
+| PatchCore v2_masked (Station) | **iGPU** | OpenVINO FP16 | 3,6 / 10,7 ms | 60,8 ms | Während der Inspektion steht die Policy still. Auf der NPU 24 ms |
+| Gemma 4 E4B, Planer (Q4_0) | **iGPU** | llama.cpp Vulkan | 19,6–21,7 Token/s im Loop, 7–10 s pro Tool-Call | | Läuft nur, solange der Arm wartet. Gegen OpenVINO GenAI misst das Team (OpenVINO langsamer, Zahlen folgen) |
 | Parakeet TDT 0.6B v3, Sprache | CPU | ONNX | | | kurze Einzelaufgaben |
 
-Die Zahlen sind Netzzeit auf festem Input, gemessen am 6.12. um 00:57 (`docs/bench/2026-12-06_0057`). Ausnahmen:
-GRAB+ und Gemma sind live aus der laufenden Chain (Journal, 6.12. 10:30–10:58).
+- **Quelle:** sauberes Messfenster am 6.12. um 11:45 (`docs/bench/2026-12-06_1143_window2/`), Netzzeit auf festem
+  Input. Auf der iGPU lief nur der Benchmark, die CPU lag im Median bei 12 %.
+- **s4 schwankt:** In der Nacht (00:57) brauchte es 51 ms pro Chunk. Mittags war der Laptop wärmer (78 °C Median),
+  OVMS hielt Gemma im Speicher, und kswapd lief.
+- **Live gemessen:** Die Werte für GRAB+ in der Chain und für Gemma stammen aus dem Chain-Journal (6.12., 10:30–10:58).
 
 ## Neu heute
 
@@ -101,26 +104,42 @@ ln -sfn ~/so101-accel/bench/<ordner> ~/so101-accel/bench/latest && systemctl --u
     --skip-convert --devices GPU:f16,GPU:f32 --noise-spread --frames '~/so101-data/grasp_tests/2026-12-06/1033*/p00_hand.jpg'
   ```
 
-## GRAB+ mit OpenVINO fahren: nur f32 (f16 ist auf der GPU falsch)
+## GRAB+ mit OpenVINO fahren: die bf16-IR (f16 richtig, 89 ms)
 
-- Die IR liegt **absichtlich** in `~/so101-models/grabplus10k_ov/openvino_gpu_f16_wrong/` und nicht in `openvino/`.
-  - So findet weder das Sortier-Skript noch die Chain sie von selbst.
-  - Die Chain gibt f16 vor; mit dieser IR wären die Aktionen 8–12 Einheiten daneben.
-- **Nur mit f32 und nur bewusst:** den Ordner zurückbenennen und f32 setzen.
+Messfenster 11:45. Fehler gegen PyTorch f32, zum Vergleich liegt die Rausch-Streuung der Policy bei 1,51:
 
-  ```bash
-  mv ~/so101-models/grabplus10k_ov/openvino_gpu_f16_wrong ~/so101-models/grabplus10k_ov/openvino
-  ```
+| IR auf der iGPU | Fehler | ms pro Chunk |
+|---|---|---|
+| f32-Export in GPU f16 | 4,46 (falsch) | 90 |
+| derselbe mit `GPU_ENABLE_SDPA_OPTIMIZATION=NO` | 4,46 (falsch) | 85 |
+| derselbe mit VLM bzw. Attention in f32 (rt_info) | 4,46 (falsch) | 85–93 |
+| **Export mit bf16-Gewichten wie s4 (`--keep-dtype`), GPU f16** | **0,012** | **89** |
+| INT8-Gewichte, GPU f16 | 0,096 | 84 |
+| f32-Export, GPU f32 | 0,0018 | 192 |
+| PyTorch XPU bf16 (heute in der Chain) | – | 191 |
 
-  ```bash
-  SO101_OV_PRECISION=f32 ~/smolvla_grasp_test.py -c ~/so101-models/grabplus10k_ov --backend openvino ...
-  ```
+**Ordner:**
+- `~/so101-models/grabplus10k_ov_bf16/openvino_untested/`: die richtige f16-Variante.
+- `~/so101-models/grabplus10k_ov/openvino_gpu_f16_wrong/`: die falsche f16-Variante, nur für f32 brauchbar.
 
-  - In der Chain setzt dieselbe Env-Variable vor dem Start f32: Die Chain setzt ihre Werte mit `setdefault`, ein
-    vorhandener Wert gewinnt.
-  - Danach den Ordner wieder umbenennen.
-- `grabplus` selbst bleibt PyTorch XPU, solange es keine geprüfte f16-Variante gibt. `grabplus_latest` nicht anfassen,
-  sonst ändert sich Julians Chain beim nächsten Start.
+**Vor dem Einsatz am Arm:**
+1. Eine Minute GPU für den Check im Sortier-Skript (PyTorch XPU gegen OpenVINO GPU f16, echtes Handbild):
+
+   ```bash
+   ~/so101-vla-env/bin/python ~/so101-accel/policy_backend_check.py ~/so101-models/grabplus10k_ov_bf16 <hand.jpg> \
+     --script ~/so101-accel/smolvla_grasp_test_peterdev.py --ov GPU:f16
+   ```
+
+   Vorher den Ordner `openvino_untested` in `openvino` umbenennen.
+2. Danach entweder das Sortier-Skript direkt:
+
+   ```bash
+   ~/smolvla_grasp_test.py -c ~/so101-models/grabplus10k_ov_bf16 --backend openvino --ov-precision f16
+   ```
+
+   Oder die Chain mit `--sort-policy ~/so101-models/grabplus10k_ov_bf16`. Ihr f16-Standard ist für diese IR
+   richtig.
+3. `grabplus_latest` nicht anfassen. Ob GRAB+ in der Demo mit OpenVINO fährt, entscheiden der User und Julian.
 
 ## Vorschlag für Julians Chain-Seite (nicht umgesetzt)
 
@@ -158,25 +177,23 @@ Die Chain-Seite (`src/chain/chain.html`) ist Julians Code. Zwei Varianten, beide
 - **Live:** Die Seite `:18805` zeigt während des Vergleichs eine Karte mit Erfolg pro Policy (innen/außen, ms pro
   Vorhersage), dem laufenden Prozess und dem RAM.
 
-## Folientext (Entwurf, Englisch; Zahlen nach dem Benchmark-Fenster aktualisieren)
+## Folientext (Englisch; Zahlen aus dem sauberen Fenster 11:45)
 
 **The right model on the right engine, all on one Intel Core Ultra laptop**
-- **Arc B390 iGPU:** the SmolVLA grasp/release policy, as an OpenVINO FP16 IR.
-  - 51 ms per 50-action chunk, against 143 ms with PyTorch XPU and 951 ms on the CPU.
-  - Also on the iGPU: the Gemma 4 E4B planner through llama.cpp Vulkan (~20 tokens/s generation, measured live in the
-    loop) and PatchCore inspection (3 ms).
-  - Gemma: llama.cpp Vulkan vs OpenVINO GenAI INT4 measured by the team; OpenVINO was slower (numbers follow).
-    Until they are in, cite only: llama.cpp Vulkan on the same Arc B390, 625 tok/s prompt and 33 tok/s generation
-    for a 3B-active model [cited: grigio.org]; OpenVINO INT8 E4B ~8 tok/s on unnamed hardware [cited: NoLlama]
-    (sources: `docs/experiments/2026-12-05-openvino-speedups.md`).
-- **NPU:** the YOLO11n-seg brick detector (2.1 ms) and the mark classifier.
-  - Placing the detector there keeps the iGPU free for the policy: 4.6 ms on the NPU next to the running policy,
-    62 ms when it shares the iGPU.
+- **Arc B390 iGPU:** the SmolVLA grasp/release policy as an OpenVINO FP16 IR.
+  - GRAB+: 89 ms per 50-action chunk, against 191 ms with PyTorch XPU and 1070 ms on the CPU.
+  - Checked against PyTorch: max error 0.012, against a sampling spread of 1.5.
+  - The same iGPU runs PatchCore inspection (3.6 ms) and the Gemma 4 E4B planner through llama.cpp Vulkan
+    (~20 tokens/s, measured live in the loop).
+- **NPU:** the YOLO11n-seg brick detector (2.4 ms, CPU 24.8 ms) and the mark classifier (0.24 ms).
+  - On the NPU the detector stays at 4.6 ms while the policy runs on the iGPU; on the iGPU it would take 62 ms.
 - **CPU:** the 30 Hz control loop, IK, cameras and speech (Parakeet).
-- **Checked:** every model in the loop is an OpenVINO IR and was checked numerically against PyTorch.
-  - GRAB+: max error 0.0018, against a run-to-run sampling spread of 1.5.
-- **Shown live during the demo:** per-device utilisation, iGPU share per process, SoC power and model latency,
-  on our accelerator page.
+- **Verified, not assumed:** every IR is checked numerically against PyTorch.
+  - One export was wrong in GPU f16 (a known Panther Lake GPU issue).
+  - Re-exporting it with the checkpoint's bf16 weights fixed it, at the same speed.
+- **Shown live:** per-device utilisation, iGPU share per process, SoC power and model latency on our accelerator
+  page, joined with every hardware-in-the-loop grasp.
+- **Gemma:** llama.cpp Vulkan vs OpenVINO GenAI was measured by the team; OpenVINO was slower (numbers follow).
 
 Charts: `docs/bench/accel_charts/` (`latency_per_device`, `npu_offload`, `utilization_cycle`; PNG and SVG).
 
@@ -212,21 +229,17 @@ Charts: `docs/bench/accel_charts/` (`latency_per_device`, `npu_offload`, `utiliz
 
 ## Offen
 
-- GRAB+ in GPU f16 reparieren. Die Varianten liegen in `~/so101-accel/f16probe/`:
-  - VLM-Präfix in f32 (rt_info);
-  - Attention in f32;
-  - Export mit bf16-Gewichten wie s4;
-  - Laufzeit-Option `GPU_ENABLE_SDPA_OPTIMIZATION=NO`.
-  - Test mit `ov_f16_probe.py run`, etwa 2 min GPU.
-- GRAB+ mit OpenVINO **GPU f32** am Arm: numerisch richtig. Die Latenz ohne Last fehlt noch; s4 lag um 00:57 in f32
-  bei 119 ms, PyTorch XPU bei 143 ms.
-- Benchmark über alle Modelle in einem Fenster mit gestoppter Chain, inklusive Klassifikator.
-- Gemma llama.cpp gegen OpenVINO GenAI: kommt vom Team (`git fetch`, dann `handin/` und `findings/`). Hier nicht nachmessen.
+- **GRAB+ mit der bf16-IR am Arm:**
+  - Zuerst eine Minute GPU für `policy_backend_check.py`, dann den Ordner umbenennen (Abschnitt „GRAB+ mit
+    OpenVINO fahren“).
+  - Die Entscheidung liegt beim User und Julian.
+- **HIL-Auswertung:** `hil_report.py` laufen lassen, sobald der Vergleich Läufe hat; danach die Charts
+  `hil_success` und `hil_cost`.
+- **Gemma llama.cpp gegen OpenVINO GenAI:** kommt vom Team (`git fetch`, dann `handin/` und `findings/`). Hier nicht
+  nachmessen.
 - **INT8-Gewichte für GRAB+** (`scripts/ov_compress_weights.py`, NNCF ohne Kalibrierdaten), Ordner
-  `~/so101-models/grabplus10k_ov_int8w`:
-  - Das IR schrumpft von 751 auf 377 MB und ist auf der CPU doppelt so schnell (839 statt 1647 ms).
-  - Der Fehler gegenüber PyTorch steigt von 0,0018 auf 0,13.
-  - Maßstab: Zwei Rausch-Ziehungen derselben PyTorch-Policy liegen im Median 1,51 auseinander, mindestens 0,89.
-    FP16 liegt also bei 0,1 % der Sampling-Streuung, INT8 bei etwa 9 %.
-  - Auf der iGPU noch nicht gemessen. Für die Demo bleibt es bei FP16.
+  `~/so101-models/grabplus10k_ov_int8w/openvino_untested`:
+  - Das IR schrumpft von 751 auf 377 MB.
+  - Auf der iGPU in f16: 84 ms, Fehler 0,096. Das ist kaum schneller als die bf16-IR (89 ms, Fehler 0,012).
+  - Nicht für die Demo.
 - SmolVLA auf der NPU scheitert am Bucketize-Ausgang (si64). Das ließe sich im Graphen auf i32 umbauen; nicht vor der Demo.
