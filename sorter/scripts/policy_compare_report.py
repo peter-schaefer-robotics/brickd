@@ -142,9 +142,10 @@ def main():
                 r['cls'] = 'auto: held'
         iv = row['intervention'].strip()
         r['repeated'] = iv.endswith('(repeated)')
-        r['ok'] = row['operator'] == 'held' and not iv
+        r['ok'] = row['operator'].startswith('held') and not iv
         r['result'] = ('repeated' if r['repeated'] else f'intervened: {iv}' if iv else
-                       {'held': 'HELD', 'missed': 'missed', 'fell': 'fell'}[row['operator']])
+                       {'held': 'HELD', 'missed': 'missed', 'fell': 'fell'}[row['operator'].split()[0]]
+                       + (' (auto)' if 'auto' in row['operator'] else ''))
         if r.get('seen') and r['seen'] != row['brick'] and not r['seen'].startswith('?'):
             r['flags'].append(f"seen as {r['seen']}" + (f" (prompt '{r['prompt']}')" if r['kind'] == 'real' else ''))
         if r.get('ik_mm') is not None and r['ik_mm'] > 5:
@@ -171,7 +172,7 @@ def main():
         for r in rs:
             kinds[r['cls']] = kinds.get(r['cls'], 0) + 1
         auto = [r for r in rs if r['auto'] is not None]
-        agree = sum(r['auto'] == (r['operator'] == 'held') for r in auto)
+        agree = sum(r['auto'] == r['operator'].startswith('held') for r in auto)
         part = lambda f: f"{sum(r['ok'] for r in rs if f(r))}/{sum(1 for r in rs if f(r))}"
         print(f"{pol:>6}: {sum(r['ok'] for r in rs)}/{len(rs)}   zone {part(lambda r: r['spot'][0] == 'Z')}, outside "
               f"{part(lambda r: r['spot'][0] == 'O')}; 2x2 {part(lambda r: '2x2' in r['brick'])}, 2x4 "

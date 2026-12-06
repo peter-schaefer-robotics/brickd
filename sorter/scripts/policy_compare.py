@@ -109,6 +109,15 @@ AT = [None]  # (x, y) cm of the brick this run targets (table block): every comm
 RUN_LIMIT = [90.0]  # s: a run that is still waiting (e.g. a start out of reach) gets Ctrl+C (it parks itself)
 
 
+def auto_verdict(since):
+    """The grasp test's own verdict for the run that began at `since` (its CSV line), or None."""
+    f = H / f'so101-data/grasp_tests/{since:%Y-%m-%d}.csv'
+    if not f.exists():
+        return None
+    rows = [r for r in csv.reader(open(f)) if r and r[0][:4].isdigit() and r[0] >= since.isoformat(timespec='seconds')]
+    return (rows[-1][4] == 'True') if rows else None
+
+
 def table_block():
     import json as js
     bricks = js.loads(TABLE.read_text())
@@ -262,6 +271,9 @@ def main():
                    help='more checkpoints run through ~/grasp like s4, e.g. --add s4v5=~/so101-models/X s4v5b=~/so101-models/Y')
     p.add_argument('--s4new', default=S4NEW[0], help='folder of the retrained s4 (default ~/so101-models/s4new_latest)')
     p.add_argument('--chain-url', default=CHAIN_URL[0], help='the chain\'s page, for xo (default %(default)s)')
+    p.add_argument('--auto', action='store_true', help='no questions: the script\'s verdict is the result (marked auto), '
+                   'runs follow each other after a 3 s countdown (Ctrl+C stops)')
+    p.add_argument('--skip-done', action='store_true', help='skip the runs of this block and round already in today\'s log')
     p.add_argument('--spots', action='store_true', help='only draw the spots onto the reference top picture')
     a = p.parse_args()
     CHAIN_URL[0] = a.chain_url
@@ -303,6 +315,11 @@ def main():
                 new[0] = False
             w.writerow(row)
 
+    done = set()
+    if a.skip_done and log.exists():
+        for r in csv.DictReader(open(log)):
+            if not r['intervention'].endswith('(repeated)'):
+                done.add((r['block'], r['round'], r['slot'], r['policy']))
     print(__doc__.split('\n\n')[2])
     slots = table_block() if a.block == 'table' else BLOCKS[a.block]
     if a.block == 'table':
@@ -315,7 +332,19 @@ def main():
             if name in left_out:
                 continue
             for attempt in (1, 2):  # a run spoiled by a wrong detection or prompt is repeated once
-                if a.block == 'table':
+                if (a.block, str(a.round), str(k), name) in done:
+                    print(f'  slot {k}, {name}: already in the log, skipped')
+                    ans = 's'
+                elif a.auto:
+                    print(f'\n[{a.block} {a.round}, brick {k}/{len(slots)} = {brick} at ({x:g}, {y:+g}) cm, run {i + 1}/{len(active)}: '
+                          f'{name}] starts in 3 s (Ctrl+C stops)', flush=True)
+                    try:
+                        time.sleep(3.0)
+                        ans = ''
+                    except KeyboardInterrupt:
+                        print('  stopped before the run')
+                        return
+                elif a.block == 'table':
                     ans = input(f'\n[table, brick {k}/{len(slots)} = {brick} at ({x:g}, {y:+g}) cm, run {i + 1}/{len(active)}: '
                                 f'{name}] the brick lies where it is (put it back if it was pushed far); hands out, '
                                 'Enter = go, s = skip, q = quit: ').strip().lower()
@@ -333,12 +362,17 @@ def main():
                 t0 = datetime.now()
                 rc, stopped, _ = run_policy(name, brick)
                 t1 = datetime.now()
-                held = ''
+                held, iv = '', ''
+                if a.auto:  # the script's verdict for this run (its log line), as the result
+                    got = auto_verdict(t0)
+                    held = 'y' if got else 'n'
+                    print(f'  auto verdict: {"held" if got else "missed" if got is False else "no verdict (not run to the end)"}')
                 while held not in ('y', 'n', 'f'):
                     held = input('  Held? y = lifted clear (>= 2.5 cm) and held until it was set down (or 3 s by hand), '
                                  'n = not, f = held, then fell: ').strip().lower()
-                iv = input('  Intervened during the run? Enter = no, s = stopped it (stop rule), p = moved/held the '
-                           'brick, a = helped the arm/gripper, d = detection/prompt wrong (run repeated once), or words: ').strip()
+                if not a.auto:
+                    iv = input('  Intervened during the run? Enter = no, s = stopped it (stop rule), p = moved/held the '
+                               'brick, a = helped the arm/gripper, d = detection/prompt wrong (run repeated once), or words: ').strip()
                 if stopped and not iv:
                     iv = 's'
                 repeat = iv.lower() == 'd' and attempt == 1
@@ -346,7 +380,7 @@ def main():
                 write([a.block, a.round, k, spot, x, y, brick, name, i + 1, t0.isoformat(timespec='seconds'),
                        t1.isoformat(timespec='seconds'), '' if rc is None else rc,
                        'chain' if POLICIES[name].get('chain') else 'manual' if POLICIES[name]['cmd'] is None else 'script',
-                       {'y': 'held', 'n': 'missed', 'f': 'fell'}[held], iv_text])
+                       {'y': 'held', 'n': 'missed', 'f': 'fell'}[held] + (' (auto)' if a.auto else ''), iv_text])
                 if stopped:
                     print(f'  stopped by Ctrl+C; resume with --from {k}')
                     return
