@@ -1,0 +1,55 @@
+{
+ "K": [
+  [
+   907.1770629882812,
+   0.0,
+   634.7757568359375
+  ],
+  [
+   0.0,
+   905.7380981445312,
+   365.42132568359375
+  ],
+  [
+   0.0,
+   0.0,
+   1.0
+  ]
+ ],
+ "R_world_to_cam": [
+  [
+   -0.9928118338718559,
+   0.10485566426937208,
+   -0.05770573796972618
+  ],
+  [
+   0.11917285743100567,
+   0.8214825322504242,
+   -0.5576417122661816
+  ],
+  [
+   -0.011067636411230465,
+   -0.5605102486824467,
+   -0.8280735284660478
+  ]
+ ],
+ "t_world_to_cam": [
+  0.36140654654219545,
+  -0.09166640268986401,
+  0.7668589494193031
+ ],
+ "size": [
+  1280,
+  720
+ ],
+ "rms_px": 0.0,
+ "source": "factory D415 349222060289 intrinsics (colour 1280x720) + pose = rigid fit of the depth table (stills top_2026-12-05 17:35-17:47, median of 5) to configs/real_v3/calib.json H_raw_to_topdown (z=0)",
+ "residual_xy_mm_median": 4.2,
+ "reference_image": "configs/calibration/top_ref_2026-12-05_nodepth.jpg",
+ "reference_note": "NoDepth_1705 top video file-000 frame 5000: the view configs/real_v3/calib.json was fitted on. Live frames are aligned to it (ORB homography on the static scene, as ik_teacher_lib.view_shift) before any geometry. The camera pose itself was fitted on the 17:47 stills, 2-4 px from this view (tags).",
+ "measured": {
+  "depth_table_height_mm": 604,
+  "axis_from_vertical_deg": 34.3,
+  "replaces": "PlaneCamera from the blob homography with the rig f=801 px (569 mm, 30.1 deg; table depth error +69 mm)"
+ }
+}

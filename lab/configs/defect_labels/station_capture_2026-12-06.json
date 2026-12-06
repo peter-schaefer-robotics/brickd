@@ -1,0 +1,26 @@
+{
+ "about": "Per-crop mark visibility for ~/so101-data/station_capture (robot laptop), checked by eye on every 256 px crop (2026-12-06 01:30-02:00 CET). Views are numbered 0-17: 0-8 = tilt 0, rolls -140..+140 in 35 deg steps; 9-17 = tilt -15, same rolls. 'visible' = the drawn mark can be seen (also partly, under a jaw); 'ambiguous' = maybe, left out of training; every other view of a defect brick shows only clean faces. 'good' bricks: all views clean (captured 23:46-00:25, before marks were drawn).",
+ "val_bricks": ["good/1206_002232/01", "good/1205_235819/02", "circle/1206_010527/01", "circle/1206_003335/04", "cross/1206_011916/02", "cross/1206_011114/01"],
+ "bricks": {
+  "circle/1206_003335/01": {"visible": [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17], "note": "orange 2x2 (named red2x2 by the top camera); circle drawn on the stud face, seen in every view"},
+  "circle/1206_003335/02": {"visible": [0,1,9,10], "ambiguous": [2,11]},
+  "circle/1206_003335/03": {"visible": [0,1,9,10], "ambiguous": [2]},
+  "circle/1206_003335/04": {"visible": [6,7,8,16,17]},
+  "circle/1206_004750/01": {"visible": [2,3]},
+  "circle/1206_004750/02": {"visible": [], "note": "green 2x2: no mark in any view (unmarked brick in a circle run, or the mark only on a face the jaws/studs hide)"},
+  "circle/1206_005759/01": {"visible": [7,8,17], "ambiguous": [16]},
+  "circle/1206_005759/02": {"visible": [], "note": "green 2x2: no mark in any view"},
+  "circle/1206_005759/03": {"visible": [], "note": "green 2x4: no mark in any view"},
+  "circle/1206_010244/01": {"visible": [0,1]},
+  "circle/1206_010527/01": {"visible": [0,1,2,9,10,11]},
+  "cross/1206_011114/01": {"visible": [5,6,14,15]},
+  "cross/1206_011114/02": {"visible": [6,13,15,16,17]},
+  "cross/1206_011114/03": {"visible": [], "note": "green 2x4: no mark in any view"},
+  "cross/1206_011114/04": {"visible": [0,1,9,10], "note": "cross mostly under the jaw, strokes visible"},
+  "cross/1206_011114/05": {"visible": [], "note": "blue 2x4: no mark in any view (the blue 2x4 shows a cross in 1206_011916/01 and a circle in 1206_005759/01)"},
+  "cross/1206_011916/01": {"visible": [7,8,16,17]},
+  "cross/1206_011916/02": {"visible": [6,7,8,16,17]},
+  "cross/1206_011916/03": {"visible": [1,2,3,4,10,11,12,13]},
+  "cross/1206_011916/04": {"visible": [], "note": "green 2x4: no mark in any view"}
+ }
+}
