@@ -1,0 +1,312 @@
+[
+ {
+  "backend": "openvino",
+  "rep": 0,
+  "instruction": "put the red brick into the good bin",
+  "status": "ok",
+  "commands": [
+   "Pick up brick B1",
+   "Drop off at goal object G1"
+  ],
+  "error": null,
+  "plan_s": 8.25,
+  "calls": 6,
+  "prompt_tokens": 24278,
+  "completion_tokens": 128,
+  "per_call": [
+   {
+    "s": 0.797,
+    "prompt_tokens": 3552,
+    "completion_tokens": 12,
+    "timings": null,
+    "tool_calls": 0,
+    "content_head": "What is the color of the good bin G1?"
+   },
+   {
+    "s": 0.699,
+    "prompt_tokens": 3600,
+    "completion_tokens": 9,
+    "timings": null,
+    "tool_calls": 1,
+    "content_head": "<eos>"
+   },
+   {
+    "s": 1.049,
+    "prompt_tokens": 4171,
+    "completion_tokens": 1,
+    "timings": null,
+    "tool_calls": 0,
+    "content_head": ""
+   },
+   {
+    "s": 2.598,
+    "prompt_tokens": 4206,
+    "completion_tokens": 52,
+    "timings": null,
+    "tool_calls": 1,
+    "content_head": "<eos>"
+   },
+   {
+    "s": 0.458,
+    "prompt_tokens": 4357,
+    "completion_tokens": 1,
+    "timings": null,
+    "tool_calls": 0,
+    "content_head": ""
+   },
+   {
+    "s": 2.636,
+    "prompt_tokens": 4392,
+    "completion_tokens": 53,
+    "timings": null,
+    "tool_calls": 1,
+    "content_head": "<eos>"
+   }
+  ]
+ },
+ {
+  "backend": "openvino",
+  "rep": 0,
+  "instruction": "move both blue bricks to the reject bin",
+  "status": "ok",
+  "commands": [
+   "Pick up brick B2",
+   "Drop off at goal object G2",
+   "Pick up brick B5",
+   "Drop off at goal object G2"
+  ],
+  "error": null,
+  "plan_s": 7.56,
+  "calls": 3,
+  "prompt_tokens": 11129,
+  "completion_tokens": 141,
+  "per_call": [
+   {
+    "s": 3.671,
+    "prompt_tokens": 3552,
+    "completion_tokens": 69,
+    "timings": null,
+    "tool_calls": 1,
+    "content_head": "<eos>"
+   },
+   {
+    "s": 0.43,
+    "prompt_tokens": 3771,
+    "completion_tokens": 1,
+    "timings": null,
+    "tool_calls": 0,
+    "content_head": ""
+   },
+   {
+    "s": 3.452,
+    "prompt_tokens": 3806,
+    "completion_tokens": 71,
+    "timings": null,
+    "tool_calls": 1,
+    "content_head": "<eos>"
+   }
+  ]
+ },
+ {
+  "backend": "openvino",
+  "rep": 0,
+  "instruction": "the green brick goes to the reject bin and the red one to the good bin",
+  "status": "ok",
+  "commands": [
+   "Pick up brick B1",
+   "Drop off at goal object G1",
+   "Pick up brick B3",
+   "Drop off at goal object G2"
+  ],
+  "error": null,
+  "plan_s": 11.3,
+  "calls": 4,
+  "prompt_tokens": 14976,
+  "completion_tokens": 206,
+  "per_call": [
+   {
+    "s": 3.046,
+    "prompt_tokens": 3560,
+    "completion_tokens": 49,
+    "timings": null,
+    "tool_calls": 0,
+    "content_head": "I need to move the red brick (B1) to the good bin (G1) and the green brick (B3) to the reject bin (G2). I will use `choose_targets` to plan these movements."
+   },
+   {
+    "s": 3.671,
+    "prompt_tokens": 3645,
+    "completion_tokens": 73,
+    "timings": null,
+    "tool_calls": 1,
+    "content_head": "<eos>"
+   },
+   {
+    "s": 0.468,
+    "prompt_tokens": 3868,
+    "completion_tokens": 1,
+    "timings": null,
+    "tool_calls": 0,
+    "content_head": ""
+   },
+   {
+    "s": 4.095,
+    "prompt_tokens": 3903,
+    "completion_tokens": 83,
+    "timings": null,
+    "tool_calls": 1,
+    "content_head": "<eos>"
+   }
+  ]
+ },
+ {
+  "backend": "openvino",
+  "rep": 1,
+  "instruction": "put the red brick into the good bin",
+  "status": "ok",
+  "commands": [
+   "Pick up brick B1",
+   "Drop off at goal object G1"
+  ],
+  "error": null,
+  "plan_s": 8.08,
+  "calls": 6,
+  "prompt_tokens": 24278,
+  "completion_tokens": 128,
+  "per_call": [
+   {
+    "s": 0.832,
+    "prompt_tokens": 3552,
+    "completion_tokens": 12,
+    "timings": null,
+    "tool_calls": 0,
+    "content_head": "What is the color of the good bin G1?"
+   },
+   {
+    "s": 0.688,
+    "prompt_tokens": 3600,
+    "completion_tokens": 9,
+    "timings": null,
+    "tool_calls": 1,
+    "content_head": "<eos>"
+   },
+   {
+    "s": 0.419,
+    "prompt_tokens": 4171,
+    "completion_tokens": 1,
+    "timings": null,
+    "tool_calls": 0,
+    "content_head": ""
+   },
+   {
+    "s": 2.816,
+    "prompt_tokens": 4206,
+    "completion_tokens": 52,
+    "timings": null,
+    "tool_calls": 1,
+    "content_head": "<eos>"
+   },
+   {
+    "s": 0.462,
+    "prompt_tokens": 4357,
+    "completion_tokens": 1,
+    "timings": null,
+    "tool_calls": 0,
+    "content_head": ""
+   },
+   {
+    "s": 2.849,
+    "prompt_tokens": 4392,
+    "completion_tokens": 53,
+    "timings": null,
+    "tool_calls": 1,
+    "content_head": "<eos>"
+   }
+  ]
+ },
+ {
+  "backend": "openvino",
+  "rep": 1,
+  "instruction": "move both blue bricks to the reject bin",
+  "status": "ok",
+  "commands": [
+   "Pick up brick B2",
+   "Drop off at goal object G2",
+   "Pick up brick B5",
+   "Drop off at goal object G2"
+  ],
+  "error": null,
+  "plan_s": 7.58,
+  "calls": 3,
+  "prompt_tokens": 11129,
+  "completion_tokens": 137,
+  "per_call": [
+   {
+    "s": 3.585,
+    "prompt_tokens": 3552,
+    "completion_tokens": 69,
+    "timings": null,
+    "tool_calls": 1,
+    "content_head": "<eos>"
+   },
+   {
+    "s": 0.405,
+    "prompt_tokens": 3771,
+    "completion_tokens": 1,
+    "timings": null,
+    "tool_calls": 0,
+    "content_head": ""
+   },
+   {
+    "s": 3.578,
+    "prompt_tokens": 3806,
+    "completion_tokens": 67,
+    "timings": null,
+    "tool_calls": 1,
+    "content_head": "<eos>"
+   }
+  ]
+ },
+ {
+  "backend": "openvino",
+  "rep": 1,
+  "instruction": "the green brick goes to the reject bin and the red one to the good bin",
+  "status": "ok",
+  "commands": [
+   "Pick up brick B3",
+   "Drop off at goal object G2",
+   "Pick up brick B1",
+   "Drop off at goal object G1"
+  ],
+  "error": null,
+  "plan_s": 9.32,
+  "calls": 3,
+  "prompt_tokens": 11179,
+  "completion_tokens": 167,
+  "per_call": [
+   {
+    "s": 4.537,
+    "prompt_tokens": 3560,
+    "completion_tokens": 83,
+    "timings": null,
+    "tool_calls": 1,
+    "content_head": "<eos>"
+   },
+   {
+    "s": 0.519,
+    "prompt_tokens": 3792,
+    "completion_tokens": 1,
+    "timings": null,
+    "tool_calls": 0,
+    "content_head": ""
+   },
+   {
+    "s": 4.251,
+    "prompt_tokens": 3827,
+    "completion_tokens": 83,
+    "timings": null,
+    "tool_calls": 1,
+    "content_head": "<eos>"
+   }
+  ]
+ }
+]

@@ -1,0 +1,382 @@
+[
+ {
+  "backend": "llamacpp",
+  "rep": 0,
+  "instruction": "put the red brick into the good bin",
+  "status": "ok",
+  "commands": [
+   "Pick up brick B1",
+   "Drop off at goal object G1"
+  ],
+  "error": null,
+  "plan_s": 5.19,
+  "calls": 2,
+  "prompt_tokens": 6978,
+  "completion_tokens": 105,
+  "per_call": [
+   {
+    "s": 2.493,
+    "prompt_tokens": 3415,
+    "completion_tokens": 52,
+    "timings": {
+     "cache_n": 3414,
+     "prompt_n": 1,
+     "prompt_ms": 51.096,
+     "prompt_per_token_ms": 51.096,
+     "prompt_per_second": 19.571003601064664,
+     "predicted_n": 52,
+     "predicted_ms": 2415.621,
+     "predicted_per_token_ms": 47.365117647058824,
+     "predicted_per_second": 21.11258347232451
+    },
+    "tool_calls": 1,
+    "content_head": ""
+   },
+   {
+    "s": 2.691,
+    "prompt_tokens": 3563,
+    "completion_tokens": 53,
+    "timings": {
+     "cache_n": 3466,
+     "prompt_n": 97,
+     "prompt_ms": 180.661,
+     "prompt_per_token_ms": 1.8624845360824742,
+     "prompt_per_second": 536.9172095803743,
+     "predicted_n": 53,
+     "predicted_ms": 2481.06,
+     "predicted_per_token_ms": 47.71269230769231,
+     "predicted_per_second": 20.958783745657097
+    },
+    "tool_calls": 1,
+    "content_head": ""
+   }
+  ]
+ },
+ {
+  "backend": "llamacpp",
+  "rep": 0,
+  "instruction": "move both blue bricks to the reject bin",
+  "status": "ok",
+  "commands": [
+   "Pick up brick B2",
+   "Drop off at goal object G2",
+   "Pick up brick B5",
+   "Drop off at goal object G2"
+  ],
+  "error": null,
+  "plan_s": 11.11,
+  "calls": 3,
+  "prompt_tokens": 10835,
+  "completion_tokens": 201,
+  "per_call": [
+   {
+    "s": 4.162,
+    "prompt_tokens": 3415,
+    "completion_tokens": 69,
+    "timings": {
+     "cache_n": 2650,
+     "prompt_n": 765,
+     "prompt_ms": 893.566,
+     "prompt_per_token_ms": 1.1680601307189542,
+     "prompt_per_second": 856.120308964307,
+     "predicted_n": 69,
+     "predicted_ms": 3247.943,
+     "predicted_per_token_ms": 47.763867647058824,
+     "predicted_per_second": 20.936328008219355
+    },
+    "tool_calls": 1,
+    "content_head": ""
+   },
+   {
+    "s": 2.928,
+    "prompt_tokens": 3631,
+    "completion_tokens": 57,
+    "timings": {
+     "cache_n": 3483,
+     "prompt_n": 148,
+     "prompt_ms": 206.599,
+     "prompt_per_token_ms": 1.395939189189189,
+     "prompt_per_second": 716.3635835604239,
+     "predicted_n": 57,
+     "predicted_ms": 2691.602,
+     "predicted_per_token_ms": 48.064321428571425,
+     "predicted_per_second": 20.805453406558623
+    },
+    "tool_calls": 1,
+    "content_head": ""
+   },
+   {
+    "s": 4.009,
+    "prompt_tokens": 3789,
+    "completion_tokens": 75,
+    "timings": {
+     "cache_n": 3687,
+     "prompt_n": 102,
+     "prompt_ms": 212.381,
+     "prompt_per_token_ms": 2.0821666666666667,
+     "prompt_per_second": 480.2689506123429,
+     "predicted_n": 75,
+     "predicted_ms": 3772.035,
+     "predicted_per_token_ms": 50.97344594594595,
+     "predicted_per_second": 19.618057626718734
+    },
+    "tool_calls": 1,
+    "content_head": ""
+   }
+  ]
+ },
+ {
+  "backend": "llamacpp",
+  "rep": 0,
+  "instruction": "the green brick goes to the reject bin and the red one to the good bin",
+  "status": "ok",
+  "commands": [
+   "Pick up brick B3",
+   "Drop off at goal object G2",
+   "Pick up brick B1",
+   "Drop off at goal object G1"
+  ],
+  "error": null,
+  "plan_s": 15.46,
+  "calls": 3,
+  "prompt_tokens": 10941,
+  "completion_tokens": 261,
+  "per_call": [
+   {
+    "s": 5.499,
+    "prompt_tokens": 3423,
+    "completion_tokens": 83,
+    "timings": {
+     "cache_n": 2650,
+     "prompt_n": 773,
+     "prompt_ms": 1145.235,
+     "prompt_per_token_ms": 1.4815459249676584,
+     "prompt_per_second": 674.970639213786,
+     "predicted_n": 83,
+     "predicted_ms": 4309.564,
+     "predicted_per_token_ms": 52.55565853658537,
+     "predicted_per_second": 19.02744686005359
+    },
+    "tool_calls": 1,
+    "content_head": ""
+   },
+   {
+    "s": 4.95,
+    "prompt_tokens": 3652,
+    "completion_tokens": 89,
+    "timings": {
+     "cache_n": 3505,
+     "prompt_n": 147,
+     "prompt_ms": 226.907,
+     "prompt_per_token_ms": 1.5435850340136055,
+     "prompt_per_second": 647.8425081641377,
+     "predicted_n": 89,
+     "predicted_ms": 4694.611,
+     "predicted_per_token_ms": 53.34785227272727,
+     "predicted_per_second": 18.7448970745393
+    },
+    "tool_calls": 1,
+    "content_head": ""
+   },
+   {
+    "s": 4.992,
+    "prompt_tokens": 3866,
+    "completion_tokens": 89,
+    "timings": {
+     "cache_n": 3740,
+     "prompt_n": 126,
+     "prompt_ms": 248.029,
+     "prompt_per_token_ms": 1.968484126984127,
+     "prompt_per_second": 508.0051123054159,
+     "predicted_n": 89,
+     "predicted_ms": 4710.877,
+     "predicted_per_token_ms": 53.53269318181819,
+     "predicted_per_second": 18.680173564285376
+    },
+    "tool_calls": 1,
+    "content_head": ""
+   }
+  ]
+ },
+ {
+  "backend": "llamacpp",
+  "rep": 1,
+  "instruction": "put the red brick into the good bin",
+  "status": "ok",
+  "commands": [
+   "Pick up brick B1",
+   "Drop off at goal object G1"
+  ],
+  "error": null,
+  "plan_s": 6.1,
+  "calls": 2,
+  "prompt_tokens": 6978,
+  "completion_tokens": 107,
+  "per_call": [
+   {
+    "s": 3.321,
+    "prompt_tokens": 3415,
+    "completion_tokens": 52,
+    "timings": {
+     "cache_n": 2650,
+     "prompt_n": 765,
+     "prompt_ms": 883.585,
+     "prompt_per_token_ms": 1.1550130718954248,
+     "prompt_per_second": 865.7910670733432,
+     "predicted_n": 52,
+     "predicted_ms": 2399.549,
+     "predicted_per_token_ms": 47.04998039215686,
+     "predicted_per_second": 21.253993979702017
+    },
+    "tool_calls": 1,
+    "content_head": ""
+   },
+   {
+    "s": 2.749,
+    "prompt_tokens": 3563,
+    "completion_tokens": 55,
+    "timings": {
+     "cache_n": 3466,
+     "prompt_n": 97,
+     "prompt_ms": 175.713,
+     "prompt_per_token_ms": 1.8114742268041237,
+     "prompt_per_second": 552.036559617103,
+     "predicted_n": 55,
+     "predicted_ms": 2545.184,
+     "predicted_per_token_ms": 47.13303703703704,
+     "predicted_per_second": 21.216540729471816
+    },
+    "tool_calls": 1,
+    "content_head": ""
+   }
+  ]
+ },
+ {
+  "backend": "llamacpp",
+  "rep": 1,
+  "instruction": "move both blue bricks to the reject bin",
+  "status": "ok",
+  "commands": [
+   "Pick up brick B2",
+   "Drop off at goal object G2",
+   "Pick up brick B5",
+   "Drop off at goal object G2"
+  ],
+  "error": null,
+  "plan_s": 11.0,
+  "calls": 3,
+  "prompt_tokens": 10841,
+  "completion_tokens": 207,
+  "per_call": [
+   {
+    "s": 4.102,
+    "prompt_tokens": 3415,
+    "completion_tokens": 69,
+    "timings": {
+     "cache_n": 2650,
+     "prompt_n": 765,
+     "prompt_ms": 863.211,
+     "prompt_per_token_ms": 1.1283803921568627,
+     "prompt_per_second": 886.2259632928681,
+     "predicted_n": 69,
+     "predicted_ms": 3210.168,
+     "predicted_per_token_ms": 47.20835294117647,
+     "predicted_per_second": 21.182691996182132
+    },
+    "tool_calls": 1,
+    "content_head": ""
+   },
+   {
+    "s": 3.149,
+    "prompt_tokens": 3631,
+    "completion_tokens": 63,
+    "timings": {
+     "cache_n": 3483,
+     "prompt_n": 148,
+     "prompt_ms": 195.666,
+     "prompt_per_token_ms": 1.3220675675675675,
+     "prompt_per_second": 756.3909928142856,
+     "predicted_n": 63,
+     "predicted_ms": 2931.737,
+     "predicted_per_token_ms": 47.28608064516129,
+     "predicted_per_second": 21.14787240465294
+    },
+    "tool_calls": 1,
+    "content_head": ""
+   },
+   {
+    "s": 3.741,
+    "prompt_tokens": 3795,
+    "completion_tokens": 75,
+    "timings": {
+     "cache_n": 3693,
+     "prompt_n": 102,
+     "prompt_ms": 184.239,
+     "prompt_per_token_ms": 1.8062647058823529,
+     "prompt_per_second": 553.6287105336004,
+     "predicted_n": 75,
+     "predicted_ms": 3527.824,
+     "predicted_per_token_ms": 47.673297297297296,
+     "predicted_per_second": 20.97610311625523
+    },
+    "tool_calls": 1,
+    "content_head": ""
+   }
+  ]
+ },
+ {
+  "backend": "llamacpp",
+  "rep": 1,
+  "instruction": "the green brick goes to the reject bin and the red one to the good bin",
+  "status": "ok",
+  "commands": [
+   "Pick up brick B3",
+   "Drop off at goal object G2",
+   "Pick up brick B1",
+   "Drop off at goal object G1"
+  ],
+  "error": null,
+  "plan_s": 8.71,
+  "calls": 2,
+  "prompt_tokens": 7071,
+  "completion_tokens": 153,
+  "per_call": [
+   {
+    "s": 4.873,
+    "prompt_tokens": 3423,
+    "completion_tokens": 79,
+    "timings": {
+     "cache_n": 2650,
+     "prompt_n": 773,
+     "prompt_ms": 988.713,
+     "prompt_per_token_ms": 1.2790595084087968,
+     "prompt_per_second": 781.8244525964561,
+     "predicted_n": 79,
+     "predicted_ms": 3859.026,
+     "predicted_per_token_ms": 49.47469230769231,
+     "predicted_per_second": 20.212354101786307
+    },
+    "tool_calls": 1,
+    "content_head": ""
+   },
+   {
+    "s": 3.822,
+    "prompt_tokens": 3648,
+    "completion_tokens": 74,
+    "timings": {
+     "cache_n": 3501,
+     "prompt_n": 147,
+     "prompt_ms": 212.229,
+     "prompt_per_token_ms": 1.443734693877551,
+     "prompt_per_second": 692.6480358480698,
+     "predicted_n": 74,
+     "predicted_ms": 3583.852,
+     "predicted_per_token_ms": 49.09386301369863,
+     "predicted_per_second": 20.369144707984596
+    },
+    "tool_calls": 1,
+    "content_head": ""
+   }
+  ]
+ }
+]

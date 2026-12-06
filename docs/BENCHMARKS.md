@@ -77,3 +77,17 @@ In the grasp script itself, with pre- and post-processing included, on one real 
 | 2 steps, no training | 0.034 | 0.067 | 18/24 |
 
 Robot-laptop latency of the 1- and 2-step variants: not measured yet. Full write-up: `experiments/2026-12-06-snapflow-s4.md`.
+
+## Gemma 4 E4B planner: llama.cpp Vulkan vs OpenVINO Model Server, both on the iGPU (2026-12-06 11:37–11:45)
+
+Same model size class (INT4 vs Q4_0), same laptop, arm idle, no other accelerator job running. OpenVINO: `OpenVINO/gemma-4-E4B-it-int4-ov` on OpenVINO Model Server 2026.5 (Docker, `--target_device GPU --tool_parser gemma4`), loads in 17 s. llama.cpp: b13004 Vulkan, Gemma 4 E4B Q4_0 + mmproj.
+
+| | llama.cpp Vulkan | OpenVINO Model Server |
+|---|---|---|
+| Real planner (`lab/scripts/gemma_backend_bench.py`: tools + overhead image, 3 instructions × 2): valid plans | 6/6 | 6/6, same commands |
+| Median seconds per plan | 9.9 | **8.2** |
+| Decode, 3 × 200 tokens (`gemma_micro.py`, `gemma_energy.py`, two runs) | 20.0–21.6 tok/s | **22.3–23.9 tok/s** |
+| Prefill, 2,639-token prompt, no prefix cache | 1,668 tok/s | **1,901 tok/s** |
+| Package energy per token (two runs, order swapped) | 1.63 / 1.26 J | 1.29 / 1.42 J (no clear difference) |
+
+OpenVINO is about 10 % faster at decoding and 14 % faster at prefill. Quirks seen with OpenVINO Model Server: after a tool result the model often returns an empty turn, so the planner sends its "respond with a tool call" nudge (costs ~0.4 s, more calls per plan: 4.2 vs 2.5); `<eos>` is left in the content next to tool calls; once the model asked a question in text before calling a tool. All plans still validated.
