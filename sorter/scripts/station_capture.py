@@ -543,7 +543,7 @@ def inside(poly, xy):
 
 def detect(top_rgb, view, hull, a, done, misses):
     """Bricks on the table with why they are left alone (None = usable), and the plates."""
-    found, _, _ = iks.find_bricks(top_rgb, view, iks.BRICK_HEIGHT)
+    found, td, mask = iks.find_bricks(top_rgb, view, iks.BRICK_HEIGHT)
     for b in found:  # find_bricks calls everything over 47.7 mm long a 2x4, but the oblique view makes a 2x2 read 43-51
         L_, W_ = b['size_mm']  # mm (aspect 1.0-1.55) and a 2x4 59-75 mm (aspect 1.55-2.5): length and aspect together
         long_ = (L_ >= 55 and L_ / max(W_, 1) >= 1.3) or L_ / max(W_, 1) >= 1.7
@@ -552,9 +552,12 @@ def detect(top_rgb, view, hull, a, done, misses):
     plates = plates_in(top_rgb, view)
     for b in found:  # half the long side, m: nominal Duplo sizes (the oblique view adds the side faces: a 2x2 reads
         b['r'] = HALF_LONG.get(b['shape'], max(b['size_mm']) / 2000.0)  # 43-47 mm instead of 32)
+    found += merged_blobs(td, mask, view, found, plates)
     for b in found:
         xy, why = b['xy'], None
-        if any(inside(pl['poly'], xy) > -0.02 for pl in plates):
+        if b.get('merged'):
+            why = f"touching bricks, seen as one blob {b['size_mm'][0]} mm long: lay them ~5 cm apart"
+        elif any(inside(pl['poly'], xy) > -0.02 for pl in plates):
             why = 'in or at a plate'
         elif inside(hull, xy) < 0.005 - a.area_margin_cm / 100:
             why = 'outside the grasp area (x 21-36 cm, |y| < 9 cm)'
@@ -568,6 +571,39 @@ def detect(top_rgb, view, hull, a, done, misses):
                 why = f'another brick {max(min(gaps), 0) * 100:.1f} cm away (edges)'
         b['why'] = why
     return found, plates
+
+
+def merged_blobs(td, mask, view, found, plates):
+    """The brick-coloured blobs find_bricks drops because they are too big or not box-shaped: bricks touching each
+    other (00:56 on the arm: a blue and a green 2x2 side by side read as one blob 103 mm long, over its 95 mm, and a red
+    and an orange 2x2 merged in some frames only, so a brick seen at the survey was gone 2 s later, both without a
+    word). Not taken; listed with the reason, and the gap test keeps their neighbours waiting too."""
+    px_mm = view.s * 1000
+    hsv = cv2.cvtColor(td, cv2.COLOR_RGB2HSV)
+    known = [np.asarray(b['px']) for b in found]
+    out = []
+    for c in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        area = cv2.contourArea(c) * px_mm ** 2
+        rect = cv2.minAreaRect(c)
+        (cu, cv_), (w, h), _ = rect
+        L, W = max(w, h) * px_mm, min(w, h) * px_mm
+        # bigger than one brick, smaller than a plate (~15000 mm2 and more); thin rims and slivers are not bricks
+        if not 1000 <= area <= 9000 or L > 200 or area / max(L * W, 1) < 0.4:
+            continue
+        if any(np.hypot(*(k - (cu, cv_))) < 3 for k in known):
+            continue  # find_bricks kept it
+        seen = view.to_xy(cu, cv_)
+        xy = view.lift(seen, 0.6 * iks.BRICK_HEIGHT)
+        if any(inside(pl['poly'], xy) > -0.02 for pl in plates):
+            continue
+        inside_px = np.zeros_like(mask)
+        cv2.drawContours(inside_px, [c], -1, 1, -1)
+        hues = hsv[..., 0][inside_px > 0]
+        names = [name for lo, hi, name in iks.HUES if np.mean((hues >= lo) & (hues < hi)) >= 0.15]
+        out.append(dict(xy=xy, seen_xy=seen, yaw=0.0, size_mm=(int(round(L)), int(round(W))), area_mm2=int(round(area)),
+                        colour='+'.join(names) or 'several', shape='bricks', px=(float(cu), float(cv_)),
+                        box=cv2.boxPoints(rect), r=L / 2000.0, merged=True))
+    return out
 
 
 def describe(b):
