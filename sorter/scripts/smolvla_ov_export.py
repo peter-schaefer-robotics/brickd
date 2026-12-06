@@ -117,6 +117,8 @@ def main():
     p.add_argument('--threads', type=int, default=4)
     p.add_argument('--contrast', type=Path, help='another checkpoint: its PyTorch output on the same inputs')
     p.add_argument('--skip-convert', action='store_true', help='only the checks, on an existing <out>/openvino/model.xml')
+    p.add_argument('--noise-spread', action='store_true',
+                   help='scale for the errors: PyTorch itself with a second flow-noise draw on the same inputs')
     a = p.parse_args()
     import openvino as ov
     import torch
@@ -137,6 +139,14 @@ def main():
             ref.append(wrapper(*x).float().numpy())
             torch_ms.append((time.perf_counter() - t) * 1000)
     print(f'PyTorch CPU f32: {len(xs)} chunks, median {np.median(torch_ms):.0f} ms ({a.threads} threads)', flush=True)
+    spread = None
+    if a.noise_spread:                    # how far two flow-noise draws of the same policy land: the errors' yardstick
+        g2 = torch.Generator().manual_seed(1)
+        with torch.inference_mode():
+            d = [float(np.max(np.abs(wrapper(*(x[:-1] + [torch.randn(x[-1].shape, generator=g2)])).float().numpy() - r)))
+                 for x, r in zip(xs, ref)]
+        spread = {'median_max_diff': round(float(np.median(d)), 4), 'min_max_diff': round(min(d), 4)}
+        print('noise spread', spread, flush=True)
     report = {'checkpoint': str(ckpt), 'prompt': a.prompt, 'inputs': {n: list(v.shape) for n, v in zip(names, xs[0])},
               'chunk': [cfg.chunk_size, int(cfg.output_features['action'].shape[0])], 'flow_steps': cfg.num_steps,
               'weights': 'fp16', 'exported_on': os.uname().nodename, 'openvino': ov.__version__,
@@ -185,6 +195,8 @@ def main():
         checks.append(row)
         print(row, flush=True)
     report['checks'] = checks
+    if spread:
+        report['noise_spread'] = spread
     if a.contrast:
         _, other, _ = load(a.contrast.expanduser().resolve(), a.threads)
         w2, _ = sampler(cfg, other)
@@ -195,7 +207,8 @@ def main():
     if xml.exists():
         old = json.loads((ir_dir / 'export.json').read_text()) if a.skip_convert and (ir_dir / 'export.json').exists() else {}
         if a.skip_convert:
-            report = {**old, 'checks_' + time.strftime('%H%M'): checks, **({'contrast': report['contrast']} if a.contrast else {})}
+            report = {**old, 'checks_' + time.strftime('%H%M'): checks, **({'contrast': report['contrast']} if a.contrast else {}),
+                      **({'noise_spread': spread} if spread else {})}
         (ir_dir / 'export.json').write_text(json.dumps(report, indent=1))
         (ir_dir / 'model.json').write_text(json.dumps(report, indent=1))   # the spec the lab's PolicyRunner reads
     print(json.dumps(report, indent=1))
