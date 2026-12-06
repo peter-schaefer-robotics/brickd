@@ -46,7 +46,14 @@ log = logging.getLogger("chain.sort")
 
 PLATE_OF = {"green": "green", "pink": "pink", "cyan": "cyan", "blue": "cyan"}     # chain colour -> script plate colour
 GHOST_S = 20.0             # brickd 12-06: a brick out of sight is kept (hidden) this long, then dropped from the planner's IDs
-STILL_WORLD_S = 1.0                                                               # world refresh while idle
+STILL_WORLD_S = 1.0
+# owner 13:12 "make it more temporally stable and don't just forget ones / allow lower confidence": with detection on
+# every frame (detect_now) a brick missing from one frame lost its ID and the brick in the gripper made a new ID at
+# every spot it passed (B32 after 3 min for ~6 bricks). Tracks with hysteresis instead (StableBricks):
+TRK_CONFIRM = 3          # a new brick shows after this many sightings ...
+TRK_CONFIRM_S = 2.0      # ... within this long (a passing arm / held brick never gets there)
+TRK_KEEP_S = 8.0         # a confirmed brick not seen stays this long (a hand took it away: gone after 8 s)
+TRK_ARM_R = 0.09         # m: around the gripper (arm busy) nothing is created or moved; bricks there stay put (occluded)                                                               # world refresh while idle
 
 
 def _rig_error_base():
@@ -98,7 +105,10 @@ class _HandFound(Exception):
 # owner 13:08 "just switch to the f32 version": GRAB+ 10k runs as its OpenVINO IR on the iGPU at f32 (findings/
 # 2026-12-06-grabplus-openvino.md: 259 vs 357 ms per chunk, same actions; f16 on the GPU is wrong). The folder holds
 # the checkpoint's files (symlinks) + openvino/; SO101_OV_PRECISION=f32 is the default below. grabplus_torch = PyTorch XPU.
-CHECKPOINTS = {"s4": ("s4", "s4"), "grabplus": ("~/so101-models/grabplus10k_ov_f32", "GRAB+"),
+# owner 13:14 "then switch to f16 if it's fixed": grabplus = the fixed f16 IR (118 vs 261 ms f32 vs 285 ms PyTorch,
+# actions within the noise; findings/2026-12-06-grabplus-openvino.md); grabplus_f32 / grabplus_torch to go back.
+CHECKPOINTS = {"s4": ("s4", "s4"), "grabplus": ("~/so101-models/grabplus10k_ov_f16fix", "GRAB+"),
+               "grabplus_f32": ("~/so101-models/grabplus10k_ov_f32", "GRAB+ (OpenVINO f32)"),
                "grabplus_torch": ("~/so101-models/grabplus_latest", "GRAB+ (PyTorch)"),
                "s4low": ("~/so101-models/s4low_latest", "s4-low"), "xo": ("~/so101-models/xo_latest", "XO")}
 PULL = {k: f"scripts/pull_grabplus.sh --model {k} --intel" for k in ("grabplus", "s4low", "xo")}
@@ -127,6 +137,57 @@ def is_xo(ckpt) -> bool:
     n = Path(str(ckpt)).expanduser()
     n = (n.resolve() if n.is_symlink() else n).name if n.exists() else n.name
     return str(ckpt) == CHECKPOINTS["xo"][0] or n.startswith(("xo_", "sk1_xo")) or "_xo_" in n
+
+
+class StableBricks:
+    """Per-frame detections -> temporally stable bricks. Match by colour within 4 cm (any colour within 1.5 cm: red/
+    orange flicker), smooth small moves, confirm after TRK_CONFIRM sightings, keep a confirmed brick TRK_KEEP_S after
+    its last sighting (forever while the gripper is over it), ignore detections at the gripper while the arm works."""
+
+    def __init__(self):
+        self.tracks: list[dict] = []
+
+    def drop_near(self, xy, r=0.05):
+        if xy is not None:
+            xy = np.asarray(xy, float)[:2]
+            self.tracks = [t for t in self.tracks if np.hypot(*(t["xy"] - xy)) > r]
+
+    def update(self, dets: list, now: float, arm_xy=None) -> list:
+        """dets: [(brick dict with xy/colour, size)] -> the same shape, stable."""
+        arm_xy = None if arm_xy is None else np.asarray(arm_xy, float)[:2]
+        near_arm = lambda xy: arm_xy is not None and np.hypot(*(np.asarray(xy, float) - arm_xy)) < TRK_ARM_R
+        dets = [d for d in dets if not near_arm(d[0]["xy"])]
+        used_t, used_d = set(), set()
+        for same, lim in ((True, 0.04), (False, 0.015)):
+            pairs = sorted((float(np.hypot(*(t["xy"] - np.asarray(d[0]["xy"], float)))), ti, di)
+                           for ti, t in enumerate(self.tracks) for di, d in enumerate(dets)
+                           if (t["colour"] == d[0]["colour"] or not same))
+            for dist, ti, di in pairs:
+                if dist >= lim or ti in used_t or di in used_d:
+                    continue
+                t, (b, size) = self.tracks[ti], dets[di]
+                xy = np.asarray(b["xy"], float)
+                t["xy"] = t["xy"] + 0.35 * (xy - t["xy"]) if dist < 0.01 else xy     # jitter averaged, real moves jump
+                t["b"], t["size"], t["last"] = {**b, "xy": t["xy"]}, size or t["size"], now
+                t["hits"] += 1
+                if t["hits"] >= TRK_CONFIRM:
+                    t["ok"] = True
+                used_t.add(ti)
+                used_d.add(di)
+        for di, (b, size) in enumerate(dets):
+            if di not in used_d:
+                self.tracks.append({"xy": np.asarray(b["xy"], float), "colour": b["colour"], "b": dict(b), "size": size,
+                                    "hits": 1, "first": now, "last": now, "ok": TRK_CONFIRM <= 1})
+        keep = []
+        for t in self.tracks:
+            age = now - t["last"]
+            if t["ok"]:
+                if age < TRK_KEEP_S or near_arm(t["xy"]):
+                    keep.append(t)
+            elif now - t["first"] < TRK_CONFIRM_S:
+                keep.append(t)
+        self.tracks = keep
+        return [(t["b"], t["size"]) for t in self.tracks if t["ok"]]
 
 
 class SortRig:
@@ -175,6 +236,7 @@ class SortRig:
         # f32, not f16: the GRAB+ 10k IR (~/so101-models/grabplus10k_ov, export.json) on the GPU at f16 gives actions off
         # by up to 4.5 (f32: 0.002; openvino#40374), so a checkpoint folder with an openvino/ IR ran garbage silently.
         # (A folder without an IR, e.g. grabplus_latest / s4low_latest / xo_latest, runs PyTorch XPU bf16 as before.)
+        self._ov_prec_forced = os.environ.get("SO101_OV_PRECISION")    # set by hand before the start: always wins
         for k, v in (("SO101_POLICY_BACKEND", "openvino"), ("SO101_OV_DEVICE", "GPU"), ("SO101_OV_PRECISION", "f32")):
             os.environ.setdefault(k, v)
         self.inspect_paths = (inspect_cls, inspect_patchcore)
@@ -212,6 +274,7 @@ class SortRig:
         self._n = 0
         self._last_world = 0.0
         self._world_lock = threading.Lock()                   # the script's search and detect_now() both update the world
+        self._stable = StableBricks()
         self._ghost_t: dict = {}                 # source name -> when it went out of sight (GHOST_S)
         self._nb_max = 0                         # highest B# handed out
         self.ids = None
@@ -455,6 +518,17 @@ class SortRig:
                 return str(home / "so101-models/peter_smolvla_sim_grasp_release_v4")
         g.checkpoint_path = fake_path
 
+    def _ov_precision(self, ckpt) -> str:
+        """f16 only for an IR made by f16fix_save.py (openvino/f16fix.json: the GPU's fused f16 projection kept apart,
+        docs/bench/2026-12-06_1330_grabplus_ov_f16fix); any other IR runs f32 (GPU f16 is wrong for GRAB+)."""
+        if getattr(self, "_ov_prec_forced", None):
+            return self._ov_prec_forced
+        try:
+            fixed = (Path(str(ckpt)).expanduser() / "openvino" / "f16fix.json").exists()
+        except Exception:
+            fixed = False
+        return "f16" if fixed else "f32"
+
     def _argv(self):
         a = ["grasp", "-c", self.checkpoint, "--go", "--sort", "--trials", "100000", "--view-port", "8790", "--device", self.device]
         if not self.survey:
@@ -468,6 +542,7 @@ class SortRig:
         # owner 12:58 "tracking froze, cameras stuck": _find_bricks adopts only the script's view object; a restarted
         # script (after STOP) builds a NEW view, so the old one never matched again and the world/tracker stayed frozen
         self.view = None
+        os.environ["SO101_OV_PRECISION"] = self._ov_precision(self.checkpoint)
 
         def run():
             sys.argv = self._argv()
@@ -913,6 +988,16 @@ class SortRig:
         self._print(f"[chain] the lift stalled low (gripper {grip:.0f}{', holding' if holding else ''}): "
                     f"{'; '.join(how)}; now {trace[-1]} cm up (trace {trace[::4]})")
 
+    def _arm_xy_busy(self):
+        """The gripper's xy while the arm works over the table (from the commanded joints: no bus read from here);
+        None while the script waits for a brick (the arm is parked / turned away) or there is no arm."""
+        if self.fake or self.arm is None or self._waiting_for_brick() or self.thread is None or not self.thread.is_alive():
+            return None
+        try:
+            return self.arm.kin.fk_xyz(np.asarray(self.arm.cmd, float))[:2]
+        except Exception:
+            return None
+
     DETECT_EVERY_S = 0.33
 
     def detect_now(self) -> bool:
@@ -1031,6 +1116,7 @@ class SortRig:
             if "waiting for one brick" in line:
                 self._wait_line_t = time.time()
             if "GOT THE BRICK" in line:
+                self._stable.drop_near(self._target_xy)       # it is in the hand now, not on the table
                 if self._holding:
                     self._pause()                     # inspection first; plates are looked at again after it
                 self._refresh_plates("after the grasp" if not self._used_pause else "after the inspection")
@@ -1457,7 +1543,8 @@ class SortRig:
             log.exception("bricks in plates")
             in_plates = []
         sizes = self._fit_sizes(bricks, view) + [b["shape"] for b in in_plates]
-        for b, size in zip(list(bricks) + in_plates, sizes):
+        stable = self._stable.update(list(zip(list(bricks) + in_plates, sizes)), time.time(), self._arm_xy_busy())
+        for b, size in stable:
             xy = np.asarray(b["xy"], float)
             name = self._name(b["colour"], xy)
             prev = self._smooth_xy.get(name)                  # small changes are noise: average them (steady views)

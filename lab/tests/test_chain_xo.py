@@ -245,3 +245,40 @@ def test_every_sort_goes_to_code_not_gemma():
     assert r["mode"] == "class" and r["map"]["cross"] == "pink" and r["map"]["clean"] == "green" and r["map"]["circle"] == "green"
     m = class_rules("crosses into purple, circles into blue, good ones into green")
     assert m == {"cross": "purple", "circle": "cyan", "clean": "green"}
+
+
+def test_stable_bricks_flicker_transient_arm_and_removal():
+    """Owner 13:12: temporally stable bricks; a one-frame miss keeps the brick, a passing blob never shows, nothing
+    is created at the working gripper, a brick taken away goes after TRK_KEEP_S."""
+    import numpy as np
+    from src.chain import rig_sort as R
+    st = R.StableBricks()
+    b = lambda x, y, c="blue": ({"xy": np.array([x, y]), "colour": c, "yaw": 0.0}, "2x2")
+    t = 0.0
+    for _ in range(3):
+        out = st.update([b(0.25, 0.0)], t)
+        t += 0.33
+    assert len(out) == 1
+    assert len(st.update([], t)) == 1                                   # missed one frame: still there
+    out = st.update([b(0.252, 0.001), b(0.30, 0.10, "red")], t + 0.33)   # a one-off red blob: not shown
+    assert [o[0]["colour"] for o in out] == ["blue"]
+    out = st.update([b(0.25, 0.0), b(0.20, -0.10)], t + 0.66, arm_xy=(0.20, -0.10))   # held brick at the gripper
+    assert len(out) == 1 and not any(np.hypot(*(t["xy"] - (0.20, -0.10))) < 0.02 for t in st.tracks)
+    assert len(st.update([], t + 0.66 + R.TRK_KEEP_S - 1)) == 1
+    assert st.update([], t + 0.66 + R.TRK_KEEP_S + 0.5) == []           # taken away: gone
+    st.update([b(0.25, 0.0)] * 1, 100.0); st.update([b(0.25, 0.0)], 100.3); st.update([b(0.25, 0.0)], 100.6)
+    assert len(st.update([], 200.0, arm_xy=(0.26, 0.0))) == 1          # under the gripper: kept
+    st.drop_near((0.25, 0.0))
+    assert st.tracks == []
+
+
+def test_ov_precision_f16_only_for_fixed_ir(tmp_path):
+    from src.chain import rig_sort as R
+    rig = R.SortRig.__new__(R.SortRig)
+    rig._ov_prec_forced = None
+    (tmp_path / "fixed" / "openvino").mkdir(parents=True)
+    (tmp_path / "fixed" / "openvino" / "f16fix.json").write_text("{}")
+    assert rig._ov_precision(tmp_path / "fixed") == "f16"
+    assert rig._ov_precision(tmp_path / "plain") == "f32"
+    rig._ov_prec_forced = "f32"
+    assert rig._ov_precision(tmp_path / "fixed") == "f32"
