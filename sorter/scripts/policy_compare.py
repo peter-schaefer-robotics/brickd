@@ -53,8 +53,9 @@ POLICIES = {
     # Pi0.5 has no script runner yet: it is run by hand from Physical AI Studio (model pi05_pathA_early_lora32,
     # start pose and stop as fixed in the operator sheet) and the operator types the result. Once a runner exists,
     # put its command here (the brick's words are appended, so its prompt is the slot's, not the detection's).
-    'Pi0.5': dict(cmd=None, how='Studio: model pi05_pathA_early_lora32, prompt "pick up the {brick} brick"; start pose '
-                                'and stop as in the operator sheet; at most 10 s'),
+    'Pi0.5': dict(cmd=None, how='Studio: model pi05_pathA_early_lora32, prompt "pick up the {brick} brick"; start with '
+                                'the leader 5.5 cm over the table, 1.3 cm further out than the brick, gripper closed; '
+                                'stop when it is lifted, at most 10 s'),
 }
 # spots (cm): x out from the base's turning axis, y to its left. Z = inside the zone where the sim policies grasped
 # (x 21-28, |y| <= 6.5), O = outside it
@@ -88,6 +89,14 @@ INTERVENTIONS = {'s': 'stopped the run', 'p': 'moved or held the brick', 'a': 'h
 def order(row, round_no=1):
     o = [NAMES[i] for i in WILLIAMS[row]]
     return o if round_no % 2 else o[::-1]
+
+
+def pi05_scripted():
+    """~/grasp runs Pi0.5 itself (-c pi05, through pi05_studio_policy.py in Studio's container) once it knows it."""
+    try:
+        return "'pi05'" in (H / 'smolvla_grasp_test.py').read_text() and (H / 'pi05_studio_policy.py').exists()
+    except OSError:
+        return False
 
 
 def arm_free():
@@ -160,6 +169,9 @@ def main():
         draw_spots()
         return
     S4NEW[0] = str(Path(a.s4new).expanduser())
+    if pi05_scripted():  # the same execution, start and verdict as the others: ~/grasp -c pi05 (its own start pose)
+        POLICIES['Pi0.5'] = dict(cmd=[str(GRASP), '-c', 'pi05', *COMMON])
+    print(f"Pi0.5 runs {'from the script (~/grasp -c pi05)' if POLICIES['Pi0.5']['cmd'] else 'by hand from Studio'}")
     left_out = set(a.without)
     if 's4new' not in left_out and not (Path(S4NEW[0]) / 'config.json').exists():
         sys.exit(f'no retrained s4 at {S4NEW[0]}: give its folder with --s4new, or leave it out with --without s4new')
