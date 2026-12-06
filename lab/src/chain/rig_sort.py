@@ -1639,7 +1639,17 @@ class SortRig:
             taken = {old_list[oi].source_id for oi in used_o}
             vanished = [o for oi, o in enumerate(old_list) if oi not in used_o]
             self._nb_max = nb
-            gid = {g.id: old_g.get(g.source_id, g.id) for g in fresh.goals}
+            # owner 13:25 "why do we sort so much to crosses": a plate missing from one look let the next look number
+            # the plates afresh, and the cyan plate got G1 = the pink plate's ID; "blue" (circle/defect) went to pink.
+            # Each plate (by colour name) keeps its G# for the whole run; a new plate gets an unused one.
+            gmap = self.__dict__.setdefault("_goal_ids", {})
+            gmap.update({k: v for k, v in old_g.items() if k not in gmap and v not in gmap.values()})
+            gid = {}
+            for g in fresh.goals:
+                if g.source_id not in gmap:
+                    used = set(gmap.values())
+                    gmap[g.source_id] = next(f"G{k}" for k in range(1, 100) if f"G{k}" not in used)
+                gid[g.id] = gmap[g.source_id]
             for g in fresh.goals:
                 g.id = gid[g.id]
             for b in fresh.bricks:
