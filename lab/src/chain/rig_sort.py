@@ -54,7 +54,10 @@ TRK_CONFIRM = 3          # a new brick shows after this many sightings ...
 TRK_CONFIRM_S = 2.0      # ... within this long (a passing arm / held brick never gets there)
 TRK_KEEP_S = 8.0         # a confirmed brick not seen stays this long (a hand took it away: gone after 8 s)
 TRK_KEEP_PLATE_S = 30.0  # bricks in a plate (seen by the tracker, piled, colour flickers) stay longer
-TRK_ARM_R = 0.09         # m: around the gripper (arm busy) nothing is created or moved; bricks there stay put (occluded)                                                               # world refresh while idle
+TRK_ARM_R = 0.11         # (owner 13:30 "shows extra bricks": arm parts / cables at the gripper read as bricks)
+TRK_CONFIRM_WEAK = 6     # bricks only the chain's tracker sees (not the script's finder) or in a plate: more sightings
+TRK_CONFIRM_WEAK_S = 3.0
+TRK_SAME_M = 0.03        # same-colour match radius (was 4 cm: neighbours swapped IDs, owner 13:31)         # m: around the gripper (arm busy) nothing is created or moved; bricks there stay put (occluded)                                                               # world refresh while idle
 
 
 def _rig_error_base():
@@ -159,7 +162,7 @@ class StableBricks:
         near_arm = lambda xy: arm_xy is not None and np.hypot(*(np.asarray(xy, float) - arm_xy)) < TRK_ARM_R
         dets = [d for d in dets if not near_arm(d[0]["xy"])]
         used_t, used_d = set(), set()
-        for same, lim in ((True, 0.04), (False, 0.015), ("plate", 0.03)):
+        for same, lim in ((True, TRK_SAME_M), (False, 0.012), ("plate", 0.025)):
             pairs = sorted((float(np.hypot(*(t["xy"] - np.asarray(d[0]["xy"], float)))), ti, di)
                            for ti, t in enumerate(self.tracks) for di, d in enumerate(dets)
                            if (t["colour"] == d[0]["colour"] if same is True else
@@ -172,21 +175,23 @@ class StableBricks:
                 t["xy"] = t["xy"] + 0.35 * (xy - t["xy"]) if dist < 0.01 else xy     # jitter averaged, real moves jump
                 t["b"], t["size"], t["last"] = {**b, "xy": t["xy"]}, size or t["size"], now
                 t["hits"] += 1
-                if t["hits"] >= TRK_CONFIRM:
+                t["weak"] = t["weak"] and bool(b.get("tracker") or b.get("in_plate"))
+                if t["hits"] >= (TRK_CONFIRM_WEAK if t["weak"] else TRK_CONFIRM):
                     t["ok"] = True
                 used_t.add(ti)
                 used_d.add(di)
         for di, (b, size) in enumerate(dets):
             if di not in used_d:
                 self.tracks.append({"xy": np.asarray(b["xy"], float), "colour": b["colour"], "b": dict(b), "size": size,
-                                    "hits": 1, "first": now, "last": now, "ok": TRK_CONFIRM <= 1})
+                                    "hits": 1, "first": now, "last": now, "ok": TRK_CONFIRM <= 1,
+                                    "weak": bool(b.get("tracker") or b.get("in_plate"))})
         keep = []
         for t in self.tracks:
             age = now - t["last"]
             if t["ok"]:
                 if age < (TRK_KEEP_PLATE_S if t["b"].get("in_plate") else TRK_KEEP_S) or near_arm(t["xy"]):
                     keep.append(t)
-            elif now - t["first"] < TRK_CONFIRM_S:
+            elif now - t["first"] < (TRK_CONFIRM_WEAK_S if t["weak"] else TRK_CONFIRM_S):
                 keep.append(t)
         self.tracks = keep
         return [(t["b"], t["size"]) for t in self.tracks if t["ok"]]
@@ -845,7 +850,7 @@ class SortRig:
             self._print(f"[chain] grasp {1000 * self.grasp_lower:.0f} mm deeper: {n} actions lowered")
         return acts
 
-    TRACK_M, TRACK_FLICKER_M = 0.04, 0.015   # m: a brick keeps its ID across looks within these distances
+    TRACK_M, TRACK_FLICKER_M = 0.03, 0.012   # m: a brick keeps its ID across looks within these distances
     TRACK_REACH = 0.46        # m: tracker bricks further from the base are not named or planned
     LIFT_IN = 0.25            # a stalled lift far out pulls the brick this fraction toward the base while lifting
     FALLBACK_S = 10.0         # s: the tracker hands a brick the script does not see to it for at most this long per
@@ -1012,12 +1017,14 @@ class SortRig:
     def _arm_xy_busy(self):
         """The gripper's xy while the arm works over the table (from the commanded joints: no bus read from here);
         None while the script waits for a brick (the arm is parked / turned away) or there is no arm."""
-        if self.fake or self.arm is None or self._waiting_for_brick() or self.thread is None or not self.thread.is_alive():
+        if self.fake or self.arm is None:
             return None
         try:
-            return self.arm.kin.fk_xyz(np.asarray(self.arm.cmd, float))[:2]
+            p = self.arm.kin.fk_xyz(np.asarray(self.arm.cmd, float))
         except Exception:
             return None
+        busy = not self._waiting_for_brick() and self.thread is not None and self.thread.is_alive()
+        return p[:2] if busy or p[2] < 0.12 else None      # high at the loading pose while waiting: hides nothing
 
     DETECT_EVERY_S = 0.33
 
