@@ -87,14 +87,15 @@ def prune_cameras(checkpoint):
 
 
 @app.function(image=render_image, cpu=4.0, memory=4096, volumes={'/vol': volume}, timeout=3600)
-def record(skill: str, start: int, count: int, demos: str = 'demos'):
-    """Record `count` successful demonstrations (trying seeds from `start`) into one file on the volume."""
+def record(skill: str, start: int, count: int, demos: str = 'demos', focus: bool = False):
+    """Record `count` successful demonstrations (trying seeds from `start`) into one file on the volume.
+    focus: the demos_v5 brick mix and area (src/sorter/demos.py focus_env)."""
     import sys
     sys.path.insert(0, '/root/lab')
     from src.sorter.demos import record_episode
     episodes, seed, stats = [], start, {}
     while len(episodes) < count and seed < start + 4 * count:
-        ep = record_episode(skill, seed, stats)
+        ep = record_episode(skill, seed, stats, focus=focus)
         seed += 1
         if ep:
             episodes.append(ep)
@@ -178,7 +179,7 @@ def train_dataset_impl(run, root, policy, steps, batch, init, cameras, save_ever
     import shutil
     import threading
     volume.reload()
-    args = train_args(run, root, policy, f'/tmp/out_{run}', 'cuda', steps or None, cameras.split(','))
+    args = train_args(run, root, policy, f'/tmp/out_{run}', 'cuda', steps or None, cameras.split(',') if cameras else None)
     if batch:
         args = [a for a in args if not a.startswith('--batch_size=')] + [f'--batch_size={batch}']
     if init:
@@ -217,21 +218,147 @@ def train_dataset_impl(run, root, policy, steps, batch, init, cameras, save_ever
     return {'returncode': code, 'losses': losses, 'checkpoints': sorted(int(s) for s in copied), 'tail': log[-1500:]}
 
 
+segments = modal.Volume.from_name('so101-skill-segments', create_if_missing=True)  # the team's grid eval (scripts/modal_skill_segments.py)
+
+
+@app.function(image=train_image, cpu=4.0, memory=16384, volumes={'/vol': volume}, timeout=2 * 3600, retries=1)
+def build_part(run: str, files: list, k: int):
+    """The demonstrations in these files as one LeRobot dataset part on the volume. LeRobot encodes each episode's
+    video on save (~1.5-2 s an episode), so a dataset of ~900 episodes is built in parallel parts."""
+    import shutil
+    import sys
+    import time
+    sys.path.insert(0, '/root/lab')
+    from src.sorter.demos import to_lerobot
+    dest = Path(f'/vol/datasets/{run}_parts/part_{k:03d}')
+    if (dest / 'meta/info.json').exists():
+        return {'k': k, 'cached': True}
+    episodes = [e for f in files for e in pickle.loads(Path(f).read_bytes())]
+    root = Path(f'/tmp/part_{k:03d}')
+    shutil.rmtree(root, ignore_errors=True)
+    t0 = time.time()
+    to_lerobot(episodes, root, f'local/sorter_{run}_part{k:03d}', 'grasp')
+    shutil.rmtree(dest, ignore_errors=True)
+    shutil.copytree(root, dest)
+    volume.commit()
+    return {'k': k, 'episodes': len(episodes), 'frames': sum(len(e['frames']) for e in episodes), 'seconds': round(time.time() - t0)}
+
+
+@app.function(image=train_image, cpu=8.0, memory=32768, volumes={'/vol': volume}, timeout=2 * 3600)
+def aggregate_parts(run: str):
+    """The parts joined into /vol/datasets/<run> (lerobot.datasets.aggregate: no re-encoding)."""
+    import shutil
+    from lerobot.datasets.aggregate import aggregate_datasets
+    volume.reload()
+    parts = sorted(p for p in Path(f'/vol/datasets/{run}_parts').glob('part_*') if (p / 'meta/info.json').exists())
+    local = [Path('/tmp/parts') / p.name for p in parts]
+    for p, l in zip(parts, local):
+        shutil.copytree(p, l, dirs_exist_ok=True)
+    out = Path(f'/tmp/ds/{run}')
+    shutil.rmtree(out, ignore_errors=True)
+    aggregate_datasets([f'local/sorter_{run}_{p.name}' for p in parts], f'local/sorter_{run}', roots=local, aggr_root=out)
+    dest = Path(f'/vol/datasets/{run}')
+    shutil.rmtree(dest, ignore_errors=True)
+    shutil.copytree(out, dest)
+    volume.commit()
+    info = json.loads((dest / 'meta/info.json').read_text())
+    return {'parts': len(parts), 'episodes': info['total_episodes'], 'frames': info['total_frames']}
+
+
+@app.function(image=train_image, cpu=1.0, memory=4096, volumes={'/vol': volume}, timeout=8 * 3600)
+def build_and_train(run: str, demos: list, steps: int, batch: int, init: str, save_every: int, parts: int = 40):
+    """The whole run inside Modal, so it survives the laptop: every demonstration file of the listed folders (all
+    skills) -> `parts` dataset parts in parallel -> one dataset -> train_dataset_h100 (checkpoints every save_every
+    steps to runs/policies/<run>/step_<n>/). Progress lines in /vol/datasets/<run>.log."""
+    import time
+    logf = Path(f'/vol/datasets/{run}.log')
+    logf.parent.mkdir(parents=True, exist_ok=True)
+
+    def log(msg):
+        line = f'{time.strftime("%H:%M:%S")} {msg}'
+        print(line, flush=True)
+        with logf.open('a') as fh:
+            fh.write(line + '\n')
+        volume.commit()
+    volume.reload()
+    files = sorted((str(f), f.stat().st_size) for d in demos for f in Path(f'/vol/{d}').glob('*/*.pkl'))
+    groups, sizes = [[] for _ in range(parts)], [0] * parts
+    for f, size in sorted(files, key=lambda x: -x[1]):  # balanced by size (frames)
+        k = sizes.index(min(sizes))
+        groups[k].append(f)
+        sizes[k] += size
+    groups = [g for g in groups if g]
+    log(f'START {run}: {len(files)} files from {demos} in {len(groups)} parts; steps {steps}, batch {batch}, init {init}')
+    built = [r for r in build_part.starmap([(run, g, k) for k, g in enumerate(groups)], return_exceptions=True)]
+    failed = [r for r in built if isinstance(r, Exception)]
+    log(f'PARTS {len(built) - len(failed)} built, {len(failed)} failed {failed[:1]!r}; '
+        f'{sum(r.get("episodes", 0) for r in built if isinstance(r, dict))} episodes')
+    if failed:
+        raise RuntimeError('dataset parts failed')
+    agg = aggregate_parts.remote(run)
+    log(f'DATASET {json.dumps(agg)}')
+    res = train_dataset_h100.remote(run, f'/vol/datasets/{run}', 'smolvla', steps, batch, init, '', save_every, 12)
+    log(f'TRAINED returncode {res["returncode"]} checkpoints {res["checkpoints"]} last losses {res["losses"][-5:]}')
+    volume.reload()
+    dest = Path(f'/vol/runs/policies/{run}')
+    (dest / 'demos.json').write_text(json.dumps({'skills': ['grasp', 'release'], 'demos': demos, 'init': init or None,
+                                                 'episodes': agg['episodes'], 'frames': agg['frames'], 'steps': steps,
+                                                 'batch': batch}))
+    volume.commit()
+    log('DONE')
+    return res
+
+
+@app.function(image=render_image, cpu=2.0, memory=4096, volumes={'/vol': volume, '/seg': segments}, timeout=1800)
+def to_segments(folder: str, name: str):
+    """A policy folder of this volume to the grid eval's volume as policies/<name>/, so that
+    scripts/modal_skill_segments.py::grid_main --ckpt /vol/policies/<name> evaluates it."""
+    import shutil
+    volume.reload()
+    dest = Path('/seg/policies') / name
+    shutil.rmtree(dest, ignore_errors=True)
+    shutil.copytree(Path('/vol') / folder, dest, ignore=shutil.ignore_patterns('openvino', 'step_*', 'train_log.txt'))
+    segments.commit()
+    return sorted(p.name for p in dest.iterdir())
+
+
 @app.local_entrypoint()
 def main(record_skills: str = '', episodes: int = 300, per_worker: int = 10, train_runs: str = '', download: bool = True,
-         demos: str = 'demos', init: str = '', steps: int = 0, suffix: str = '', first_seed: int = 60000):
+         demos: str = 'demos', init: str = '', steps: int = 0, suffix: str = '', first_seed: int = 60000, focus: bool = False,
+         build_train: str = '', batch: int = 64, save_every: int = 1000, segments: str = ''):
     """--record-skills grasp,release,full; --train-runs grasp:act,grasp+release:smolvla (run = skills joined by +).
     --demos names the demonstration folder on the volume (demos_v2: the sorter's scenes with lying bricks);
-    --init fine-tunes from an earlier run, --steps overrides the training steps, --suffix is added to the run name."""
-    for skill in filter(None, record_skills.split(',')):
-        jobs = [(skill, first_seed + 1000 * i, per_worker, demos) for i in range(episodes // per_worker)]
-        got = list(record.starmap(jobs))
-        print(f'{skill}: {sum(g[0] for g in got)} demonstrations from {sum(g[1] for g in got)} tries', flush=True)
+    --init fine-tunes from an earlier run, --steps overrides the training steps, --suffix is added to the run name.
+    --focus: the demos_v5 brick mix and area. All skills record at once (one container per --per-worker demos;
+    each skill's seeds start at --first-seed + 50000 * its position in --record-skills).
+    --build-train <run>: spawn build_and_train on the folders in --demos (comma-separated; all skills) from --init
+    with --steps (default 6000), --batch, --save-every, and return (runs on without the laptop; with --detach).
+    --segments <folder>=<name>,...: policy folders to the grid eval's volume (scripts/modal_skill_segments.py)."""
+    if build_train:
+        call = build_and_train.spawn(build_train, demos.split(','), steps or 6000, batch, init, save_every)
+        print(f'spawned build_and_train {build_train}: {call.object_id}; progress: modal volume get {VOLUME} '
+              f'datasets/{build_train}.log', flush=True)
+        return
+    if segments:
+        pairs = [tuple(x.split('=')) for x in segments.split(',')]
+        for (_, name), files in zip(pairs, to_segments.starmap(pairs)):
+            print(name, files, flush=True)
+        return
+    skills = list(filter(None, record_skills.split(',')))
+    jobs = [(skill, first_seed + 50000 * j + 1000 * i, per_worker, demos, focus) for j, skill in enumerate(skills)
+            for i in range(episodes // per_worker)]
+    got = list(record.starmap(jobs, return_exceptions=True)) if jobs else []
+    for skill in skills:
+        mine = [g for job, g in zip(jobs, got) if job[0] == skill]
+        failed = [g for g in mine if isinstance(g, Exception)]
+        mine = [g for g in mine if not isinstance(g, Exception)]
+        print(f'{skill}: {sum(g[0] for g in mine)} demonstrations from {sum(g[1] for g in mine)} tries'
+              f'{f", {len(failed)} containers failed: {failed[0]!r}" if failed else ""}', flush=True)
         poses = {}
-        for _, _, stats in got:
+        for _, _, stats in mine:
             for pose, (tried, ok) in stats.items():
                 poses[pose] = [poses.get(pose, [0, 0])[0] + tried, poses.get(pose, [0, 0])[1] + ok]
-        print('  success per resting pose (tries, kept):', json.dumps(poses), flush=True)
+        print('  success per resting pose and kind (tries, kept):', json.dumps(poses), flush=True)
     runs = [r.split(':') for r in filter(None, train_runs.split(','))]
     handles = [train.spawn(f'{skills.replace("+", "_")}_{policy}{suffix}', skills.split('+'), policy, demos, init, steps) for skills, policy in runs]
     for (skills, policy), h in zip(runs, handles):

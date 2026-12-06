@@ -232,6 +232,65 @@ def utilization_chart(path, window, out, title, subtitle=''):
     save(fig, out, 'utilization_cycle')
 
 
+def hil_charts(rep, out):
+    """Two slide charts from hil_report.py: success per policy (with its 95 % interval, inside / outside the zone),
+    and what each policy costs on the laptop (chunk pause, iGPU busy, energy per run)."""
+    pols = [q for q in rep['policies'] if q['runs']]
+    if not pols:
+        return
+    n = len(pols)
+    fig, ax = plt.subplots(figsize=(10, 1.2 + 0.75 * n))
+    for i, q in enumerate(pols):
+        y = n - 1 - i
+        r, (lo, hi) = q['success_rate'], q['ci95']
+        ax.barh(y, r * 100, height=0.55, color=DEV['GPU'], edgecolor='white', linewidth=2)
+        ax.plot([lo * 100, hi * 100], [y, y], color=INK, linewidth=1.4)
+        for xx in (lo * 100, hi * 100):
+            ax.plot([xx, xx], [y - 0.12, y + 0.12], color=INK, linewidth=1.4)
+        ins, outs = q['inside'], q['outside']
+        txt = (f"{q['successes']}/{q['runs']} ({r:.0%})   inside the zone {ins[0]}/{ins[1]}, outside {outs[0]}/{outs[1]}"
+               + (f", {sum(q['interventions'].values())} interventions" if q['interventions'] else ''))
+        ax.text(102, y, txt, va='center', fontsize=10)
+        ax.text(-2, y, q['policy'], va='center', ha='right', fontsize=11, fontweight='bold')
+    ax.set_xlim(0, 100)
+    ax.set_ylim(-0.6, n - 0.4)
+    ax.set_yticks([])
+    ax.spines['left'].set_visible(False)
+    ax.grid(axis='x', color=GRID, linewidth=0.8)
+    ax.set_axisbelow(True)
+    ax.set_xlabel('grasp success, % of counted runs (operator: held, no intervention); line = 95 % interval', fontsize=9)
+    heading(fig, f"Hardware in the loop: grasp success on the real arm ({rep['runs_counted']} runs)",
+            'Same bricks, same fixed spots, every policy on every spot in a balanced order; ' + rep['date'])
+    fig.subplots_adjust(left=0.14, right=0.62)
+    save(fig, out, 'hil_success')
+
+    metrics = [('chunk_pause_p50_ms', 'arm waits between chunks, p50 ms', 'chunk_pause_p95_ms'),
+               ('gpu_busy_mean', 'iGPU compute busy during a run, %', None),
+               ('energy_J_per_run_median', 'SoC energy per run, J', None)]
+    fig, axes = plt.subplots(1, 3, figsize=(12, 1.5 + 0.55 * n), gridspec_kw={'wspace': 0.35})
+    for ax, (key, title, p95) in zip(axes, metrics):
+        vals = [q.get(key) for q in pols]
+        top = max([v for v in vals if v is not None] + [1])
+        for i, q in enumerate(pols):
+            y, v = n - 1 - i, q.get(key)
+            if v is None:
+                ax.text(0, y, '  no data', va='center', fontsize=9, color=INK2)
+                continue
+            ax.barh(y, v, height=0.55, color=DEV['GPU'], edgecolor='white', linewidth=2)
+            lab = f'{v:,.0f}' + (f'  (p95 {q[p95]:,.0f})' if p95 and q.get(p95) is not None else '')
+            ax.text(v + top * 0.02, y, lab, va='center', fontsize=9.5)
+        ax.set_xlim(0, top * 1.6)
+        ax.set_yticks(range(n))
+        ax.set_yticklabels([q['policy'] for q in pols][::-1], fontsize=10)
+        ax.grid(axis='x', color=GRID, linewidth=0.8)
+        ax.set_axisbelow(True)
+        ax.set_title(title, loc='left', fontsize=11, fontweight='bold')
+    heading(fig, 'What each policy costs on the laptop (all on the Arc iGPU)',
+            'Per run, joined with accel_monitor.py: the pause includes the hand picture, pre-processing and inference.')
+    fig.subplots_adjust(top=1 - 1.25 / fig.get_figheight(), left=0.08, right=0.98, bottom=0.15)
+    save(fig, out, 'hil_cost')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--bench', type=Path, help="accel_bench.py's bench.json")
@@ -242,6 +301,7 @@ def main():
     p.add_argument('--subtitle', default='Measured live by accel_monitor.py (DRM fdinfo, NPU sysfs, RAPL), 2 samples per second.')
     p.add_argument('--out', type=Path, default=Path('charts'))
     p.add_argument('--wrong', action='append', default=[], help="key:DEVICE:prec=why, a numerically wrong row (labelled, never 'deployed')")
+    p.add_argument('--hil', type=Path, help="hil_report.py's hil_report.json: success and cost per policy")
     a = p.parse_args()
     WRONG.update(dict(w.split('=', 1) for w in a.wrong))
     bench = json.loads(a.bench.read_text()) if a.bench else None
@@ -252,6 +312,8 @@ def main():
                       f'Measured {when} on the robot laptop (HP OmniBook Ultra 14, Arc B390 iGPU, NPU 5), network time, fixed input.')
     if old:
         offload_chart(old, a.out)
+    if a.hil:
+        hil_charts(json.loads(a.hil.read_text()), a.out)
     if a.telemetry and a.window:
         utilization_chart(a.telemetry, a.window, a.out, a.title, a.subtitle)
 

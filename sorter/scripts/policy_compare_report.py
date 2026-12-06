@@ -31,7 +31,7 @@ import numpy as np
 H = Path.home()
 G = H / 'so101-data/grasp_tests'
 J = ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll', 'gripper']
-KIND = {'GRAB+': 'sim', 's4': 'sim', 's4new': 'sim', 'Pi0.5': 'real', 'A': 'real'}
+KIND = {'GRAB+': 'sim', 's4': 'sim', 's4new': 'sim', 'xo': 'sim', 'Pi0.5': 'real', 'pi0.5_real_v3': 'real', 'A': 'real'}
 REF = {'sim': (0.57, 0.42), 'real': (0.57, 0.62)}  # brick centre in the hand picture at the training start
 CLOSE = {'sim': (22.0, 2.0), 'real': (10.0, 3.0)}  # command that counts as closing; highest z the jaws are shut at
 HUE = {'orange': ((0, 20), (165, 180)), 'red': ((0, 20), (165, 180)), 'yellow': ((20, 35),), 'green': ((40, 90),),

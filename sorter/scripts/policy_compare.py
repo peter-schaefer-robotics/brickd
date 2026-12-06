@@ -38,6 +38,7 @@ import argparse
 import csv
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -48,6 +49,14 @@ COMMON = ['--go', '--trials', '1', '--no-rescue-close']
 POLICIES = {
     'GRAB+': dict(cmd=[str(GRASP), '-c', str(H / 'so101-models/grabplus_latest'), *COMMON]),
     's4': dict(cmd=[str(GRASP), '-c', 's4', *COMMON]),
+    # end-to-end policies, from their own home pose, through Julian's chain (one brick on the table): xo = XO navigates
+    # to the brick itself, grasps, carries to the station and a plate (bash ~/chain_policy.sh xo); the wrapper starts
+    # the sort over the chain's API and waits until the chain is idle again
+    'xo': dict(chain=True, cmd=None, how='chain: bash ~/chain_policy.sh xo (page http://<robot-laptop-ip>:18800)'),
+    # pi0.5_real_v3: Julian's Pi0.5 on ~100 real episodes (checkpoint ~/so101-models/real_v3b/ckpt_005855_best): only by hand through a runner Julian approves
+    # (his own v3 runner drove the arm into the table at 04:00); the operator starts the pick there
+    'pi0.5_real_v3': dict(cmd=None, how="pi0.5_real_v3 (Julian's Pi0.5, checkpoint real_v3b/ckpt_005855_best): start the pick on the runner Julian approved, from its "
+                                   'own home pose; stop it by the stop rules'),
     # s4 retrained with +50 % simulation data (s4-retrain session); its folder comes from --s4new
     's4new': dict(cmd=[str(GRASP), '-c', '{s4new}', *COMMON]),
     # Pi0.5 runs through ~/grasp_pi05.py when it and ~/pi05_studio_policy.py are on the laptop (set in main; the
@@ -86,6 +95,7 @@ BLOCKS = {
     'warmup': [('Z2', 'orange 2x2', 0, 0)],
 }
 S4NEW = [str(H / 'so101-models/s4new_latest')]  # set by --s4new
+CHAIN_URL = ['http://127.0.0.1:18800']  # the chain's page on the laptop (--chain-url)
 DROP_AFTER = {'Pi0.5': 4}  # fixed beforehand: a challenger with 0 of its first 4 held is left out
 INTERVENTIONS = {'s': 'stopped the run', 'p': 'moved or held the brick', 'a': 'helped the arm or gripper',
                  'd': 'detection or prompt wrong'}
@@ -152,9 +162,46 @@ def draw_spots(out=H / 'compare/spots.jpg', zoom=3):
     print(f'saved {out} ({crop.shape[1]}x{crop.shape[0]})')
 
 
+def chain_sort(url, timeout=180.0):
+    """One sort by the chain (the brick on the table): POST /api/autosort, then wait until its phase is idle again.
+    Returns (exit code 0 = idle again / 1 = refused / 2 = timeout, stopped by Ctrl+C)."""
+    import json as js
+    import urllib.request
+
+    def call(path, body=None):
+        req = urllib.request.Request(url + path, data=None if body is None else js.dumps(body).encode(),
+                                     headers={'Content-Type': 'application/json'}, method='GET' if body is None else 'POST')
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, (js.loads(r.read() or b'{}') if r.status == 200 else {})
+    try:
+        status, _ = call('/api/autosort', {'by': 'class'})
+    except Exception as ex:
+        print(f'  the chain did not take the sort: {ex}')
+        return 1, False
+    t0, busy_seen = time.time(), False
+    try:
+        while time.time() - t0 < timeout:
+            time.sleep(1.0)
+            try:
+                phase = call('/api/state')[1].get('phase', '')
+            except Exception:
+                continue
+            busy_seen = busy_seen or phase in ('planning', 'running')
+            if busy_seen and phase in ('idle', 'asking'):
+                return 0, False
+        print(f'  the chain is still busy after {timeout:.0f} s (STOP on its page if needed)')
+        return 2, False
+    except KeyboardInterrupt:
+        call('/api/stop', {})
+        print('  (Ctrl+C: sent STOP to the chain)', flush=True)
+        return 3, True
+
+
 def run_policy(name, brick):
     """One grasp by the policy; returns (exit code or None, stopped by Ctrl+C, result typed by hand or None)."""
     pol = POLICIES[name]
+    if pol.get('chain'):
+        return (*chain_sort(CHAIN_URL[0]), None)
     if pol['cmd'] is None:
         print(f'  {name} has no script runner here: {pol["how"].format(brick=brick)}')
         input(f'  Run {name} now by hand (Studio), then Enter here: ')
@@ -180,8 +227,10 @@ def main():
     p.add_argument('--add', nargs='*', default=[], metavar='NAME=FOLDER',
                    help='more checkpoints run through ~/grasp like s4, e.g. --add s4v5=~/so101-models/X s4v5b=~/so101-models/Y')
     p.add_argument('--s4new', default=S4NEW[0], help='folder of the retrained s4 (default ~/so101-models/s4new_latest)')
+    p.add_argument('--chain-url', default=CHAIN_URL[0], help='the chain\'s page, for xo (default %(default)s)')
     p.add_argument('--spots', action='store_true', help='only draw the spots onto the reference top picture')
     a = p.parse_args()
+    CHAIN_URL[0] = a.chain_url
     if a.spots:
         draw_spots()
         return
@@ -196,7 +245,10 @@ def main():
             sys.exit(f'--add {item}: no checkpoint (config.json) in {folder}')
         POLICIES[name] = dict(cmd=[str(GRASP), '-c', str(folder), *COMMON])
         NAMES.append(name)
-    active = [n for n in (a.only or NAMES) if n not in a.without]
+    e2e = ('xo', 'pi0.5_real_v3')  # their own block: --only xo, --only pi0.5_real_v3 (one runner holds the arm at a time)
+    active = [n for n in (a.only or [n for n in NAMES if n not in e2e]) if n not in a.without]
+    if len([n for n in active if n in e2e]) > 1 or (any(n in e2e for n in active) and len(active) > 1):
+        sys.exit('an end-to-end policy runs alone: --only xo, or --only pi0.5_real_v3 (their runners hold the arm)')
     unknown = [n for n in active if n not in POLICIES]
     if unknown or not active:
         sys.exit(f'unknown policies {unknown}: choose from {NAMES}')
@@ -233,7 +285,7 @@ def main():
                     return
                 if ans == 's':
                     break
-                if POLICIES[name]['cmd'] is not None and not arm_free():
+                if POLICIES[name]['cmd'] is not None and not POLICIES[name].get('chain') and not arm_free():
                     print('  the arm or a camera is in use by another program: nothing started (resume with --from)')
                     return
                 t0 = datetime.now()
@@ -251,7 +303,7 @@ def main():
                 iv_text = INTERVENTIONS.get(iv.lower(), iv) + (' (repeated)' if repeat else '')
                 write([a.block, a.round, k, spot, x, y, brick, name, i + 1, t0.isoformat(timespec='seconds'),
                        t1.isoformat(timespec='seconds'), '' if rc is None else rc,
-                       'manual' if POLICIES[name]['cmd'] is None else 'script',
+                       'chain' if POLICIES[name].get('chain') else 'manual' if POLICIES[name]['cmd'] is None else 'script',
                        {'y': 'held', 'n': 'missed', 'f': 'fell'}[held], iv_text])
                 if stopped:
                     print(f'  stopped by Ctrl+C; resume with --from {k}')

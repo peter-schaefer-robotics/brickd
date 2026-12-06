@@ -182,6 +182,16 @@ LABELS = [  # (pattern in the command line, label, role)
     ('smolvla_ov_export', 'export', 'smolvla_ov_export.py'),
     ('station_capture', 'station capture', 'PatchCore + classifier'),
     ('gnome-shell', 'desktop', 'compositor'), ('Xwayland', 'desktop', 'compositor'),
+    ('pi05_server', 'Pi0.5 server (Studio)', 'Pi0.5 policy, PyTorch XPU'),
+    ('grasp_pi05', 'grasp script: Pi0.5', 'client of the Pi0.5 server'),
+    ('pi05_studio_policy', 'Pi0.5 client', 'pi05_studio_policy.py'),
+    ('policy_compare', 'HIL comparison', 'policy_compare.py (operator prompts)'),
+    ('studio_import', 'Studio import', 'model import into Studio'),
+    ('gemma_backend_bench', 'Gemma comparison', 'llama.cpp vs OpenVINO GenAI'),
+    ('gemma_micro', 'Gemma comparison', 'llama.cpp vs OpenVINO GenAI'),
+    ('ov_f16_probe', 'f16 probe', 'ov_f16_probe.py'),
+    ('accel_monitor', 'accelerator monitor', 'this page'),
+    ('localsearch', 'file indexer', 'GNOME LocalSearch'),
     ('firefox', 'browser', 'pages'), ('chrome', 'browser', 'pages'),
 ]
 
@@ -190,8 +200,59 @@ def label_of(pid):
     cmd = (rd(f'/proc/{pid}/cmdline', '') or '').replace('\0', ' ')
     for pat, name, role in LABELS:
         if pat in cmd:
+            if pat == 'smolvla_grasp_test':           # which checkpoint: the HIL runs differ only in -c
+                args = cmd.split()
+                ck = next((args[i + 1] for i, x in enumerate(args[:-1]) if x in ('-c', '--checkpoint')), None)
+                if ck:
+                    return f'grasp script: {Path(ck).name}', name
             return name, role
     return (rd(f'/proc/{pid}/comm') or str(pid)), ''
+
+
+class Top:
+    """Every process: CPU % since the last call and resident memory, summed per label (what uses the CPU and RAM)."""
+    def __init__(self):
+        self.prev, self.hz, self.page = {}, os.sysconf('SC_CLK_TCK'), os.sysconf('SC_PAGE_SIZE')
+        self.names = {}
+
+    def sample(self, t):
+        cpu, rss, cur = {}, {}, {}
+        for pid in os.listdir('/proc'):
+            if not pid.isdigit():
+                continue
+            try:
+                st = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+                jiff, pages = int(st[11]) + int(st[12]), int(st[21])
+            except (OSError, IndexError, ValueError):
+                continue
+            cur[pid] = jiff
+            prev = self.prev.get(pid)
+            busy = (jiff - prev) / self.hz / (t - self.t0) * 100 if prev is not None and t > self.t0 else 0.0
+            gb = pages * self.page / 2 ** 30
+            if busy < 2 and gb < 0.5:
+                continue
+            name = self.names.get(pid) or self.names.setdefault(pid, label_of(pid)[0])
+            cpu[name] = cpu.get(name, 0.0) + busy
+            rss[name] = rss.get(name, 0.0) + gb
+        self.prev, self.t0 = cur, t
+        self.names = {p: n for p, n in self.names.items() if p in cur}
+        top_cpu = dict(sorted(((n, round(v, 1)) for n, v in cpu.items() if v >= 5), key=lambda x: -x[1])[:6])
+        top_rss = dict(sorted(((n, round(v, 1)) for n, v in rss.items() if v >= 1), key=lambda x: -x[1])[:6])
+        return top_cpu, top_rss
+
+    t0 = 0.0
+
+
+def memory():
+    m = {}
+    for ln in (rd('/proc/meminfo', '') or '').splitlines():
+        k, _, v = ln.partition(':')
+        if k in ('MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree'):
+            m[k] = int(v.split()[0]) / 2 ** 20
+    if not m:
+        return {}
+    return {'mem_used_gb': round(m['MemTotal'] - m['MemAvailable'], 1), 'mem_avail_gb': round(m['MemAvailable'], 1),
+            'swap_used_gb': round(m.get('SwapTotal', 0) - m.get('SwapFree', 0), 1)}
 
 
 class Clients:
@@ -419,12 +480,63 @@ def plan_event(e):
     return out
 
 
+class Hil:
+    """The hardware-in-the-loop comparison while it runs (policy_compare.py's log + the grasp script's own log): per
+    policy counted runs, successes (operator: held, no intervention), inside / outside the zone, ms per prediction."""
+    def __init__(self, root):
+        self.root, self.t, self.data = Path(root).expanduser(), 0.0, None
+
+    def poll(self):
+        if time.monotonic() - self.t < 10:
+            return self.data
+        self.t = time.monotonic()
+        import csv
+        from datetime import datetime
+        day = time.strftime('%Y-%m-%d')
+        comp = self.root / f'policy_compare_{day}.csv'
+        if not comp.exists():
+            self.data = None
+            return None
+        try:
+            runs = list(csv.DictReader(open(comp)))
+            glog = list(csv.DictReader(open(self.root / f'{day}.csv'))) if (self.root / f'{day}.csv').exists() else []
+        except OSError:
+            return self.data
+        gt = [(datetime.fromisoformat(g['time']).timestamp(), g) for g in glog if g.get('time')]
+        pol = {}
+        for r in runs:
+            if '(repeated)' in (r.get('intervention') or '') or r.get('block') == 'warmup':
+                continue
+            q = pol.setdefault(r['policy'], {'policy': r['policy'], 'runs': 0, 'success': 0, 'inside': [0, 0],
+                                             'outside': [0, 0], '_ms': []})
+            ok = r.get('operator') == 'held' and not (r.get('intervention') or '').strip()
+            q['runs'] += 1
+            q['success'] += ok
+            z = q['inside' if r.get('spot', '').startswith('Z') else 'outside']
+            z[0] += ok
+            z[1] += 1
+            try:
+                t0, t1 = datetime.fromisoformat(r['start']).timestamp(), datetime.fromisoformat(r['end']).timestamp()
+                m = [g for t, g in gt if t0 - 1 <= t <= t1 + 2]
+                if m and m[-1].get('prediction_s'):
+                    q['_ms'].append(float(m[-1]['prediction_s']) * 1000)
+            except (KeyError, ValueError):
+                pass
+        for q in pol.values():
+            ms = sorted(q.pop('_ms'))
+            q['prediction_ms_median'] = round(ms[len(ms) // 2]) if ms else None
+        last = [{k: r.get(k) for k in ('policy', 'spot', 'brick', 'operator', 'intervention', 'end')} for r in runs[-4:]]
+        self.data = {'log': comp.name, 'policies': list(pol.values()), 'last': last[::-1]}
+        return self.data
+
+
 # ------------------------------------------------------------------------------------------------ the monitor
 class Monitor:
     def __init__(self, a):
         self.a = a
-        self.cpu, self.npu, self.gpu, self.rapl, self.clients = Cpu(), Npu(), Gpu(), Rapl(), Clients()
+        self.cpu, self.npu, self.gpu, self.rapl, self.clients, self.top = Cpu(), Npu(), Gpu(), Rapl(), Clients(), Top()
         self.policy, self.journal, self.chain = Policy(a.grasp_logs), Journal(a.unit), Chain(a.chain, a.llama)
+        self.hil = Hil(a.grasp_logs)
         self.hist = deque(maxlen=int(a.keep_s * a.hz))
         self.now, self.lock = {}, threading.Lock()
         self.bench = self._bench()
@@ -455,15 +567,21 @@ class Monitor:
         gpu.update(util=eng.get('ccs', 0.0), render=eng.get('rcs', 0.0), engines=eng,
                    mem_mb=sum(p['gpu_mem_mb'] for p in procs))
         self.chain.poll()
+        cpu_by, rss_by = self.top.sample(t)
+        mem = memory()
         sample = {'t': round(wall, 2), 'cpu': cpu.get('util'), 'gpu': gpu.get('util'), 'gpu_render': gpu.get('render'),
                   'npu': npu.get('util'), 'gpu_mhz': gpu.get('mhz'), 'npu_mhz': npu.get('mhz'), **power,
                   'temp_C': temperature(), 'phase': (self.chain.state or {}).get('phase'), 'gemma': self.chain.gemma_busy,
-                  'gpu_by': {p['name']: p['gpu']['ccs'] for p in procs if p['gpu'].get('ccs', 0) >= 1}}
+                  'gpu_by': {p['name']: p['gpu']['ccs'] for p in procs if p['gpu'].get('ccs', 0) >= 1},
+                  'cpu_by': cpu_by, 'rss_by': rss_by, **mem}
         now = {'t': wall, 'host': os.uname().nodename, 'cpu': cpu, 'gpu': gpu, 'npu': npu, 'power': power,
                'temp_C': sample['temp_C'], 'procs': [p for p in procs if p['gpu'] or p['npu_mem_mb'] or (p['cpu'] or 0) >= 5][:10],
                'chain': self.chain.state, 'gemma_busy': self.chain.gemma_busy, 'plans': list(self.chain.plans)[-6:],
                'policy': self.policy.latest(), 'loaded': self.journal.poll(), 'bench': self.bench,
-               'mem_avail_gb': self._mem_avail()}
+               'mem_avail_gb': mem.get('mem_avail_gb'), 'mem_used_gb': mem.get('mem_used_gb'), 'cpu_by': cpu_by, 'rss_by': rss_by,
+               'hil': self.hil.poll(),
+               'running': next((n for n in list(sample['gpu_by']) + list(cpu_by)
+                                if n.startswith(('grasp script', 'Pi0.5 server'))), None)}
         with self.lock:
             self.hist.append(sample)
             self.now = now
@@ -589,6 +707,8 @@ th{color:var(--mut);font-weight:500}td.n,th.n{text-align:right;font-variant-nume
  <span><i class="blk" style="background:var(--gem)"></i>Gemma generating</span></div>
  <svg id="tl" height="190"></svg><div class="note" style="margin:8px 0 2px">SoC power (RAPL package: CPU + iGPU + NPU), W</div><svg id="pw" height="64"></svg>
  <div id="tip"></div></div>
+<div class="card" id="hilcard" style="display:none"><h2>Hardware in the loop: policies on the real arm (live)</h2>
+ <div class="kv" id="hilrun"></div><table id="hil"></table><div class="note" id="hilnote" style="margin-top:6px"></div></div>
 <div class="row" style="grid-template-columns:1.35fr 1fr">
  <div class="card"><h2>Models in the loop: device, precision, latency</h2><table id="models"></table><div class="note" id="mnote" style="margin-top:6px"></div></div>
  <div class="card"><h2>Who uses the accelerators right now</h2><table id="procs"></table>
@@ -655,7 +775,13 @@ function models(n){const b=n.bench&&n.bench.mapping||[];const L=n.loaded||{};con
  if(L.inspection)$('rNPU').innerHTML+=`<div class="d">loaded now: ${esc(L.inspection)}</div>`}
 function procs(n){$('procs').innerHTML=`<tr><th>process</th><th class="n">CPU %</th><th class="n">iGPU %</th><th class="n">GPU mem GB</th><th class="n">NPU mem MB</th></tr>`+
  (n.procs||[]).map(p=>`<tr><td>${esc(p.name)}<div class="note">${esc(p.role||'')}</div></td><td class="n">${fmt(p.cpu)}</td><td class="n">${fmt((p.gpu||{}).ccs||0,1)}</td><td class="n">${fmt((p.gpu_mem_mb||0)/1024,1)}</td><td class="n">${p.npu_mem_mb?fmt(p.npu_mem_mb,1):''}</td></tr>`).join('')}
-function render(){const n=now;if(!n.t)return;const h=hist.slice(-240);
+function hil(n){const d=n.hil;$('hilcard').style.display=d?'':'none';if(!d)return;
+ $('hilrun').innerHTML=`running now: <b>${esc(n.running||'nothing')}</b> · RAM used <b>${fmt(n.mem_used_gb,1)} GB</b> · log ${esc(d.log)}`;
+ const pc=(a)=>a[1]?`${a[0]}/${a[1]}`:'–';
+ $('hil').innerHTML=`<tr><th>policy</th><th class="n">success</th><th class="n">rate</th><th class="n">inside zone</th><th class="n">outside</th><th class="n">ms per prediction</th></tr>`+
+  d.policies.map(q=>`<tr><td>${esc(q.policy)}</td><td class="n">${q.success}/${q.runs}</td><td class="n">${q.runs?Math.round(100*q.success/q.runs)+' %':'–'}</td><td class="n">${pc(q.inside)}</td><td class="n">${pc(q.outside)}</td><td class="n">${fmt(q.prediction_ms_median)}</td></tr>`).join('');
+ $('hilnote').textContent='last runs: '+d.last.map(r=>`${r.policy} ${r.spot}: ${r.operator}${r.intervention?' ('+r.intervention+')':''}`).join(' · ')}
+function render(){const n=now;if(!n.t)return;const h=hist.slice(-240);hil(n);
  $('vCPU').innerHTML=`${fmt(n.cpu.util)}<small>% busy</small>`;$('vGPU').innerHTML=`${fmt(n.gpu.util,1)}<small>% busy</small>`;$('vNPU').innerHTML=`${fmt(n.npu.util,1)}<small>% busy</small>`;
  spark($('sCPU'),h.map(s=>s.cpu),C.cpu);spark($('sGPU'),h.map(s=>s.gpu),C.gpu);spark($('sNPU'),h.map(s=>s.npu),C.npu);
  const g=n.cpu.groups||{};$('gCPU').innerHTML=Object.entries(g).map(([k,v])=>`<div><div class="kv">${k} <b>${fmt(v)}%</b></div><div class="bar"><i style="width:${v}%;background:var(--cpu)"></i></div></div>`).join('');

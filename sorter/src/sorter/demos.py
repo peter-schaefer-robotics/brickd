@@ -41,6 +41,66 @@ def jpeg(img):
     return cv2.imencode('.jpg', cv2.resize(img, SIZE, interpolation=cv2.INTER_AREA)[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes()
 
 
+# demos_v5 (--focus): extra demonstrations aimed at s4's limits on the real arm and in the team's grid eval. More 2x4s,
+# plates and the slim 1x2 / 1x4 bricks; grasps over the whole reach (s4 saw x 15-30 cm, |y| <= 6 cm only). Everything
+# else stays as in demos_v4: the scene's look (boxes and bowls, no random room or plates or invisible spots, which
+# the shared config gained), the teacher, the start pose, prompts, image size and joint conventions.
+FOCUS_KINDS = {'brick_2x4': .26, 'plate_2x4': .14, 'plate_2x2': .14, 'brick_1x2': .20, 'brick_1x2_tall': .06,
+               'brick_1x4': .08, 'brick_2x2': .12}
+FOCUS_AREA = {'x_min': .11, 'r': (.13, .36), 'y_max': .20}   # grasps: brick centres evenly over this part of the reach
+FOCUS_POSES = {'upright': .8, 'side': .12, 'upside_down': .08}  # the real table: studs up
+FOCUS_PLATE_POSES = {'upright': .9, 'upside_down': .1}
+
+
+def focus_env(skill):
+    """The sorter's scene (make_env('nominal')) with the demos_v5 brick mix. Grasps: bricks anywhere in FOCUS_AREA,
+    with the boxes moved out of the way (they cover |y| > 9 cm in the ring layout); releases: demos_v4's area and boxes."""
+    import copy
+    import src.sim.env as lab_env
+    from src.common import config
+    from src.sim.env import SO101Env
+    from src.sorter import scenes
+    wide = skill == 'grasp'
+    cfg = copy.deepcopy(config())
+    cfg['brick'].update(placement='uniform', kinds=dict(FOCUS_KINDS))
+    cfg['bins'].update(placement='fixed', plate_probability=0., invisible_probability=0., prefill_probability=0.)
+    cfg['background'] = {'random': False}
+    if wide:  # the boxes are placed (and the bricks checked against them) before LabScene moves them to RING_SLOTS
+        cfg['bins'].update(structural_center=[.47, 0.], good_center=[.10, -.33], reject_center=[.10, .33], perimeter_x=[.09, .11])
+
+    class FocusScene(scenes.LabScene):
+        RING_SLOTS = ((.10, .33), (.10, -.33)) if wide else scenes.LabScene.RING_SLOTS
+
+        def area_point(self, margin=0.):
+            if not wide:
+                return super().area_point(margin)
+            a = FOCUS_AREA
+            for _ in range(1000):
+                p = np.array([self.r.uniform(a['x_min'] + margin, a['r'][1] - margin), self.r.uniform(-a['y_max'] + margin, a['y_max'] - margin)])
+                if a['r'][0] + margin <= np.hypot(*p) <= a['r'][1] - margin:
+                    break
+            return p
+
+        def build(self, path, task, **kw):
+            saved = scenes.POSES, scenes.PLATE_POSES
+            scenes.POSES, scenes.PLATE_POSES = FOCUS_POSES, FOCUS_PLATE_POSES
+            try:
+                return super().build(path, task, **kw)
+            finally:
+                scenes.POSES, scenes.PLATE_POSES = saved
+
+    class FocusEnv(scenes.SceneEnv):
+        def reset(self, *, seed=None, options=None):
+            saved = lab_env.Randomizer
+            lab_env.Randomizer = FocusScene
+            try:
+                return SO101Env.reset(self, seed=seed, options=options)
+            finally:
+                lab_env.Randomizer = saved
+
+    return FocusEnv(cfg, dr_profile='nominal', wrist_color_mode='rgb', cameras=('wrist',))
+
+
 def brick_color(env, brick):
     """The palette name nearest to the brick's rendered colour."""
     m = env.model
@@ -133,15 +193,16 @@ def record_lang_episode(skill, seed, stats=None):
         env.close()
 
 
-def record_episode(skill, seed, stats=None):
+def record_episode(skill, seed, stats=None, focus=False):
     """One demonstration, or None if the scripted skill failed (failures are never written). stats: a dict that
-    counts tries and successes per resting pose of the chosen brick."""
+    counts tries and successes per resting pose of the chosen brick (and, with focus, per kind). focus: the
+    demos_v5 brick mix and area (focus_env)."""
     if skill in ('pick', 'place'):
         return record_lang_episode(skill, seed, stats)
     from src.sorter.pipeline import CARRY_HEIGHT, Sorter
     from src.sorter.run import make_env, paint_special_box
     r = np.random.default_rng(seed)
-    env = make_env('nominal')  # the scripted teacher is reliable only with nominal physics
+    env = focus_env(skill) if focus else make_env('nominal')  # the scripted teacher is reliable only with nominal physics
     try:
         env.reset(seed=seed, options={'task': 0, 'brick_count': int(r.integers(2, 6))})
         paint_special_box(env)
@@ -149,13 +210,16 @@ def record_episode(skill, seed, stats=None):
         arm = sorter.arm
         arm.obs = env.observe()
         sorter.calibrate_gripper()
-        candidates = [b for b in env.rnd.bricks if b.kind in ('brick_2x2', 'brick_2x4', 'plate_2x4', 'slope_2x2', 'curved_2x2',
-                                                              'curved_2x3', 'curved_2x4')]
+        kinds = FOCUS_KINDS if focus else ('brick_2x2', 'brick_2x4', 'plate_2x4', 'slope_2x2', 'curved_2x2', 'curved_2x3',
+                                           'curved_2x4')
+        candidates = [b for b in env.rnd.bricks if b.kind in kinds]
         if not candidates:
             return None
         brick = candidates[int(r.integers(len(candidates)))]
         if stats is not None:
             stats.setdefault(brick.pose, [0, 0])[0] += 1
+            if focus:
+                stats.setdefault(brick.kind, [0, 0])[0] += 1
         p = env.brick_position(brick.name)
         node = true_node(env, brick)
         node['yaw'] += r.normal(0, .05)
@@ -209,10 +273,12 @@ def record_episode(skill, seed, stats=None):
         arm.hooks.clear()
         if stats is not None:
             stats[brick.pose][1] += 1
+            if focus:
+                stats[brick.kind][1] += 1
         # pair each observation with the target commanded right after it
         prompt = f'put the brick in the {COLORS[role]} box' if skill == 'full' else PROMPTS[skill]
         return {'frames': frames[:-1], 'actions': np.array(actions[1:]), 'prompt': prompt, 'seed': seed, 'box': role,
-                'pose': brick.pose, 'kind': brick.kind}
+                'pose': brick.pose, 'kind': brick.kind, 'xy': [round(float(p[0]), 4), round(float(p[1]), 4)]}
     finally:
         env.close()
 
@@ -266,23 +332,25 @@ def main():
     p.add_argument('--first-seed', type=int, default=60000)
     p.add_argument('--out', default='datasets/demos')
     p.add_argument('--to-lerobot', nargs=2, metavar=('DEMOS', 'ROOT'), help='convert recorded demos to a LeRobot dataset')
+    p.add_argument('--focus', action='store_true', help='the demos_v5 brick mix and area (focus_env)')
     a = p.parse_args()
     if a.to_lerobot:
         eps = [e for f in sorted(Path(a.to_lerobot[0]).glob(f'{a.skill}_*.pkl')) for e in pickle.loads(f.read_bytes())]
         to_lerobot(eps, a.to_lerobot[1], f'local/sorter_{a.skill}', a.skill)
         print(f'{len(eps)} episodes -> {a.to_lerobot[1]}')
         return
-    eps, tried = [], 0
+    eps, tried, stats = [], 0, {}
     while len(eps) < a.episodes and tried < 4 * a.episodes:
-        ep = record_episode(a.skill, a.first_seed + tried)
+        ep = record_episode(a.skill, a.first_seed + tried, stats, focus=a.focus)
         tried += 1
         if ep:
             eps.append(ep)
+            print(f'  seed {ep["seed"]}: {ep["kind"]} {ep["pose"]} at {ep["xy"]}, {len(ep["frames"])} frames', flush=True)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / f'{a.skill}_{a.first_seed}.pkl').write_bytes(pickle.dumps(eps))
     print(f'{len(eps)} of {tried} {a.skill} demonstrations, {sum(len(e["frames"]) for e in eps)} frames -> {out}')
-    print('by resting pose:', {pose: sum(e['pose'] == pose for e in eps) for pose in ('upright', 'side', 'upside_down')})
+    print('tries, kept:', stats)
 
 
 if __name__ == '__main__':

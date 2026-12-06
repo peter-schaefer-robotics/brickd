@@ -4,11 +4,33 @@
 #   1. ov_f16_probe.py run: every GRAB+ variant in GPU f16 against PyTorch f32 (ref made on the CPU), plus base in f32
 #   2. accel_bench.py: all loop models on CPU / iGPU / NPU (+ PyTorch XPU), the live page switched to it
 # It refuses while the arm, a camera, the chain or the policy comparison is running, and while the iGPU is busy.
+#   --wait: instead of refusing, wait (up to 60 min) until all of that has been quiet for 30 s, then run.
 set -euo pipefail
 cd "$(dirname "$0")"
 PY=~/so101-vla-env/bin/python
-busy=$(fuser /dev/ttyACM* /dev/video* 2>&1 | grep -E '[0-9]' || true; pgrep -af 'src\.chain\.server|policy_compare|pi05_server|gemma_backend_bench' || true)
-if [ -n "$busy" ]; then echo "refusing: in use:"; echo "$busy"; exit 1; fi
+busy() {  # arm/cameras, the known GPU users, and the iGPU itself as the live page measures it (compute engine > 5 %)
+  fuser /dev/ttyACM* /dev/video* 2>&1 | grep -E '[0-9]' || true
+  pgrep -af 'src\.chain\.server|policy_compare|pi05_server|gemma_backend_bench|gemma_micro|grasp_pi05|smolvla_grasp_test|studio_import' || true
+  curl -s -m 3 http://127.0.0.1:18805/api/now | python3 -c 'import json,sys
+try:
+    g = json.load(sys.stdin)["gpu"]
+    print("iGPU busy %.0f %%" % g["util"]) if g.get("util", 0) > 5 else None
+except Exception:
+    pass' || true
+}
+if [ "${1:-}" = "--wait" ]; then
+  quiet=0
+  for i in $(seq 360); do
+    b=$(busy)
+    if [ -z "$b" ]; then quiet=$((quiet + 1)); else quiet=0; [ $((i % 6)) -eq 1 ] && echo "$(date +%T) waiting: $(echo "$b" | head -2 | tr '\n' ' ' | cut -c1-160)"; fi
+    [ $quiet -ge 3 ] && break
+    sleep 10
+  done
+  [ $quiet -ge 3 ] || { echo "gave up after 60 min"; exit 1; }
+  echo "$(date +%T) quiet for 30 s: starting"
+fi
+b=$(busy)
+if [ -n "$b" ]; then echo "refusing: in use:"; echo "$b"; exit 1; fi
 OUT=~/so101-accel/bench/$(date +%m%d_%H%M)_w2
 mkdir -p "$OUT"
 IR=~/so101-models/grabplus10k_ov/openvino_gpu_f16_wrong/model.xml

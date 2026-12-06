@@ -129,6 +129,35 @@ Die Chain-Seite (`src/chain/chain.html`) ist Julians Code. Zwei Varianten, beide
 2. **Kleine Karte:** Die Seite fragt `http://<host>:18805/api/now` jede Sekunde ab (CORS ist offen) und zeigt drei
    Zahlen: CPU %, iGPU %, NPU %. Dazu die ms pro Chunk der Policy. Etwa 30 Zeilen JS.
 
+## HIL-Vergleich mit Telemetrie (`scripts/hil_report.py`)
+
+- **Quelle:** Der Vergleich am echten Arm (`policy_compare.py`, ein anderes Session-Projekt) schreibt pro Lauf
+  Start, Ende und das Urteil des Operators nach `~/so101-data/grasp_tests/policy_compare_<datum>.csv`.
+- **Was `hil_report.py` daraus macht:**
+  - Es verknüpft jeden Lauf über die Zeit mit dem Log des Grasp-Skripts (sein automatisches Urteil, s pro
+    Vorhersage), mit `steps.csv` (Pausen zwischen Chunks) und mit der Telemetrie (iGPU, CPU, NPU, SoC-Leistung,
+    Energie, RAM, welcher Prozess die iGPU nutzt).
+  - Pro Policy: Erfolg mit 95-%-Intervall, innen/außen, Eingriffe, Kosten.
+  - Precision, Recall und F1 des Skript-Urteils gegen den Operator.
+  - P/R/F1 der Inspektionsmodelle mit Quelle:
+    - PatchCore v2_masked: P 1,0, R 0,79, F1 0,88 (11 von 14 markierten Steinen, 0 von 11 Fehlalarmen);
+    - YOLO-cls v2_masked: 6/6 der zurückgehaltenen Steine.
+- **Aufruf auf dem Laptop:**
+
+  ```bash
+  ~/so101-vla-env/bin/python ~/so101-accel/hil_report.py
+  ```
+
+  Das schreibt nach `~/so101-accel/hil/<datum>/`. Danach die Charts:
+
+  ```bash
+  ~/so101-vla-env/bin/python ~/so101-accel/accel_charts.py --hil ~/so101-accel/hil/<datum>/hil_report.json --out <ordner>
+  ```
+
+  Ergebnis: `hil_success` und `hil_cost`.
+- **Live:** Die Seite `:18805` zeigt während des Vergleichs eine Karte mit Erfolg pro Policy (innen/außen, ms pro
+  Vorhersage), dem laufenden Prozess und dem RAM.
+
 ## Folientext (Entwurf, Englisch; Zahlen nach dem Benchmark-Fenster aktualisieren)
 
 **The right model on the right engine, all on one Intel Core Ultra laptop**
@@ -170,9 +199,15 @@ Charts: `docs/bench/accel_charts/` (`latency_per_device`, `npu_offload`, `utiliz
   - Der Fehler entsteht also nur im GPU-Plugin (openvino#40374, Panther Lake) und hängt an der Graph-Struktur.
   - **Folge:** GRAB+ mit OpenVINO nur in **GPU f32**, bis eine f16-Variante geprüft ist (`scripts/ov_f16_probe.py`).
     Auf keinen Fall `grabplus10k_ov` mit f16 fahren. Die Chain setzt f16 als Standard.
-- **Latenzen dieses Fensters sind nicht verwendbar:**
-  - Parallel lief auf derselben iGPU der Gemma-Vergleich eines Teammitglieds (`gemma-compare`, ab 11:17).
-  - Die CPU war bei 95–99 %, alle Werte liegen 2–5× über denen von 00:57.
+- **Latenzen dieses Fensters sind nicht verwendbar:** Alle Werte liegen 2–5× über denen von 00:57. Ursache, soweit
+  belegbar:
+  - Die CPU lief schon **ab 11:05, vor dem Fenster**, bei 95–99 % (Log der Live-Seite) und fiel erst um 11:24:35 auf
+    4 %. Die Jobs des Fensters selbst nutzten im Schnitt 2,7 von 16 Kernen (systemd: 30,7 CPU-Minuten in 11 Minuten).
+  - Auf derselben iGPU lief ab 11:17 der Gemma-Vergleich eines Teammitglieds (`gemma-compare`).
+  - Um 11:26 hat der Kernel den Pi0.5-Server des HIL-Vergleichs beendet (OOM, 41,7 GB). In dieser Zeit liefen auch
+    Studio-Modellimporte (`studio_import_smolvla.py`; um 11:25 wurden vier Modelle in Studio gelöscht). Welcher
+    Prozess die CPU belegte, ist nachträglich nicht mehr festzustellen.
+  - Die Live-Seite schreibt seit 11:37 CPU und RAM pro Prozess ins Log, damit so ein Fall künftig zuzuordnen ist.
   - Für Folien gelten die Zahlen von 00:57. Ein sauberes Fenster für die Latenzen steht noch aus.
 
 ## Offen
