@@ -541,9 +541,20 @@ def inside(poly, xy):
     return cv2.pointPolygonTest(np.asarray(poly, np.float32).reshape(-1, 1, 2), (float(xy[0]), float(xy[1])), True)
 
 
-def detect(top_rgb, view, hull, a, done, misses):
-    """Bricks on the table with why they are left alone (None = usable), and the plates."""
-    found, td, mask = iks.find_bricks(top_rgb, view, iks.BRICK_HEIGHT)
+def detect(top_rgb, view, hull, a, done, misses, seg=None):
+    """Bricks on the table with why they are left alone (None = usable), and the plates. With seg (SegBricks) the
+    model's bricks come first; colour blobs it does not cover (a yellow brick: not one of its classes) are added."""
+    found, td, mask = iks.find_bricks(top_rgb, view, iks.BRICK_HEIGHT)  # also measures the camera's drift (view)
+    if seg is not None:
+        sb, union = seg_found(seg, top_rgb, view, td)
+        mask = mask.copy()
+        for c in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+            cm = np.zeros_like(mask)
+            cv2.drawContours(cm, [c], -1, 1, -1)
+            if (cm & union).sum() > 0.3 * max(cm.sum(), 1):
+                mask[cm > 0] = 0  # the model has this blob's bricks (one by one, also when they touch)
+        found = [b for b in found if mask[min(int(round(b['px'][1])), mask.shape[0] - 1),
+                                          min(int(round(b['px'][0])), mask.shape[1] - 1)]] + sb
     for b in found:  # find_bricks calls everything over 47.7 mm long a 2x4, but the oblique view makes a 2x2 read 43-51
         L_, W_ = b['size_mm']  # mm (aspect 1.0-1.55) and a 2x4 59-75 mm (aspect 1.55-2.5): length and aspect together
         long_ = (L_ >= 55 and L_ / max(W_, 1) >= 1.3) or L_ / max(W_, 1) >= 1.7
@@ -567,6 +578,7 @@ def detect(top_rgb, view, hull, a, done, misses):
             why = f'missed {a.tries} times here'
         else:
             gaps = [np.linalg.norm(xy - o['xy']) - b['r'] - o['r'] for o in found if o is not b]
+            b['gap'] = min(gaps) if gaps else 1.0  # m, edge to edge: free bricks are taken first, touching ones last
             if gaps and min(gaps) < a.min_gap_cm / 100:
                 why = f'another brick {max(min(gaps), 0) * 100:.1f} cm away (edges)'
         b['why'] = why
@@ -604,6 +616,76 @@ def merged_blobs(td, mask, view, found, plates):
                         colour='+'.join(names) or 'several', shape='bricks', px=(float(cu), float(cv_)),
                         box=cv2.boxPoints(rect), r=L / 2000.0, merged=True))
     return out
+
+
+SEG_WEIGHTS = Path(os.environ.get('SO101_BRICK_SEG') or Path.home() / '.cache/so101-yoloe/brick-seg-real/best.pt')
+
+
+class SegBricks:
+    """Our YOLO11n-seg fine-tuned on real top frames (HF IntelHack/so101-brick-seg-real: bricks 158/162, F1 0.97 on
+    held-out real frames; the chain page's detector, src/chain/perception.py). One mask per brick, so touching bricks
+    stay apart (we, 01:05: "use our better model for detection"). OpenVINO CPU if best_openvino_model/ lies next
+    to the weights, else PyTorch CPU (the iGPU belongs to s4)."""
+
+    def __init__(self, weights=SEG_WEIGHTS, conf=0.15):
+        from ultralytics import YOLO
+        ov = Path(weights).with_name('best_openvino_model')
+        src = ov if ov.is_dir() else Path(weights)
+        self.model = YOLO(str(src), task='segment')
+        self.device = 'cpu'  # OpenVINO or PyTorch by the weights' format
+        self.conf, self.what = conf, f'{src} ({self.device})'
+
+    def bricks(self, rgb):
+        """[(colour class, confidence, mask)] of the bricks in a raw RGB top picture, masks at the picture's size."""
+        r = self.model.predict(rgb[:, :, ::-1], conf=self.conf, imgsz=640, agnostic_nms=True, device=self.device,
+                               verbose=False, retina_masks=True)[0]
+        out = []
+        if r.masks is None:
+            return out
+        for c, cf, mk in zip(r.boxes.cls.cpu().numpy(), r.boxes.conf.cpu().numpy(), r.masks.data.cpu().numpy() > 0.5):
+            kind, _, colour = self.model.names[int(c)].partition(':')
+            if kind != 'brick' or mk.sum() < 30:
+                continue
+            if any((m & mk).sum() > 0.3 * min(m.sum(), mk.sum()) for _, _, m in out):
+                continue  # the same brick twice (halves of a 2x4)
+            out.append((colour, float(cf), mk))
+        return out
+
+
+def seg_found(seg, rgb, view, td):
+    """find_bricks' brick entries from the model's masks, measured the same way in the same table view (the drift
+    measured on this picture by find_bricks). Colour from the mask's saturated pixels by find_bricks' hue ranges (the
+    names side_crop knows), the model's class only if too few. Returns (bricks, union of their table-view masks)."""
+    hsv = cv2.cvtColor(td, cv2.COLOR_RGB2HSV)
+    px_mm = view.s * 1000
+    out, union = [], np.zeros(td.shape[:2], np.uint8)
+    for cls_colour, cf, mk in seg.bricks(rgb):
+        m = (view.warp(mk.astype(np.uint8) * 255) > 127).astype(np.uint8)
+        cs = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+        if not cs:
+            continue
+        c = max(cs, key=cv2.contourArea)
+        area = cv2.contourArea(c) * px_mm ** 2
+        rect = cv2.minAreaRect(c)
+        (cu, cv_), (w, h), _ = rect
+        L, W = max(w, h) * px_mm, min(w, h) * px_mm
+        seen = view.to_xy(cu, cv_)
+        if seen[0] < iks.NEAR_BASE or not 250 <= area <= 4200 or L > 95:
+            continue  # near the base (the arm, cables) or not one brick's size
+        union |= m
+        box = cv2.boxPoints(rect)
+        e1, e2 = box[1] - box[0], box[2] - box[1]
+        e = e1 if np.linalg.norm(e1) >= np.linalg.norm(e2) else e2
+        sel = (m > 0) & (hsv[..., 1] >= 110) & (hsv[..., 2] >= 60)
+        colour = cls_colour.replace('cyan', 'blue')
+        if sel.sum() >= 20:
+            hue = float(np.median(hsv[..., 0][sel]))
+            colour = next(name for lo, hi, name in iks.HUES if lo <= hue < hi)
+        out.append(dict(xy=view.lift(seen, 0.6 * iks.BRICK_HEIGHT), seen_xy=seen, yaw=float(np.arctan2(e[1], -e[0])),
+                        size_mm=(int(round(L)), int(round(W))), area_mm2=int(round(area)), colour=colour,
+                        shape='2x4' if L > 1.5 * iks.DUPLO_MM else '2x2', px=(float(cu), float(cv_)), box=box,
+                        conf=round(cf, 2), by='model'))
+    return out, union
 
 
 def describe(b):
@@ -1018,9 +1100,15 @@ def main():
     p.add_argument('--roll-speed', type=float, default=90.0, help='deg/s of the wrist between pictures')
     p.add_argument('--plate', default='any', choices=('any', 'pink', 'cyan', 'green'),
                    help='where the captured bricks go: the nearest reachable plate (any) or one colour')
-    p.add_argument('--min-gap-cm', type=float, default=1.0, help='edge to edge to the next brick; closer ones wait')
-    p.add_argument('--area-margin-cm', type=float, default=3.0,
+    p.add_argument('--min-gap-cm', type=float, default=-1.0,
+                   help='edge to edge to the next brick; closer ones wait (default -1: touching bricks are tried too, '
+                        'free ones first; we 01:05: try harder)')
+    p.add_argument('--area-margin-cm', type=float, default=5.0,
                    help='also take bricks this far outside the operators\' grasp area (the map and the grasp are less sure there)')
+    p.add_argument('--detector', default='seg', choices=('seg', 'colour'),
+                   help='seg: our fine-tuned YOLO11n-seg (touching bricks apart) plus colour blobs it misses; colour: blobs only')
+    p.add_argument('--seg-weights', type=Path, default=SEG_WEIGHTS, help='the YOLO11n-seg weights (best.pt)')
+    p.add_argument('--looks', type=int, default=3, help='top pictures to look at before "no brick left"')
     p.add_argument('--grasp', default='s4', choices=('s4', 'ik'),
                    help='s4: the sort demo\'s SmolVLA grasp (~/sort-fallback; default); ik: the IK teacher\'s scripted grasp')
     p.add_argument('--grasp-above-mm', type=float, default=5.0, help='grasp height over the operators\' plane (IK teacher)')
@@ -1101,6 +1189,14 @@ def run(a):
     teacher.speed = a.speed
     hull = np.array(tc['hull_xy'], np.float32)
     view = TopView(a.teacher_calib, a.ref_top)
+    seg = None
+    if a.detector == 'seg':
+        try:
+            t_ = time.time()
+            seg = SegBricks(a.seg_weights)
+            say(f'brick detector: {seg.what}, loaded in {time.time() - t_:.0f} s (colour blobs for what it misses)')
+        except Exception as ex:
+            say(f'(the brick model does not load: {type(ex).__name__}: {ex}; colour blobs only)')
     if a.offline:
         bus = C.FakeBus(kin, kin.m100_to_ticks(np.r_[REST]))
         cams = StillCameras(a.offline, a.offline_side or None)
@@ -1158,9 +1254,13 @@ def run(a):
         if a.go:
             arm.torque_on()
             mv.to_survey()
-        top = cams.top()
-        found, plates = detect(top, view, hull, a, done, misses)
-        usable = [b for b in found if b['why'] is None]
+        for _ in range(max(1, a.looks)):  # one picture can miss a brick: the picture with the most bricks to take
+            top_k = cams.top()
+            found_k, plates_k = detect(top_k, view, hull, a, done, misses, seg)
+            n_k = sum(b['why'] is None for b in found_k)
+            if _ == 0 or n_k > len(usable):
+                top, found, plates, usable = top_k, found_k, plates_k, [b for b in found_k if b['why'] is None]
+            time.sleep(0.2)
         say(f'top camera: moved {view.moved:.1f} px against the reference view ({view.inliers} features), corrected'
             + (f'; {view.note}' if view.note else ''))
         cv2.imwrite(str(a.out / 'runs' / f'{run_id}_top.jpg'), annotate(top, view, found, plates, hull))
@@ -1217,7 +1317,7 @@ def run(a):
             else:
                 say(f'(the top camera video does not open: {video}; the run goes on without it)')
         say(f'[{run_id}] start: {len(usable)} bricks, about {est:.0f} min; Ctrl+C parks the arm any time')
-        fails, n_done, t_run = 0, 0, time.time()
+        fails, n_done, t_run, looks = 0, 0, time.time(), 0
         stop_file = a.out / 'STOP'  # touched during a run: stop after the brick in hand (removed then); present at the start: no run
         while not a.max_bricks or n_done < a.max_bricks:
             if stop_file.exists():
@@ -1233,7 +1333,7 @@ def run(a):
             mv.to_survey()
             top = cams.top()
             try:
-                found, plates = detect(top, view, hull, a, done, misses)
+                found, plates = detect(top, view, hull, a, done, misses, seg)
             except RuntimeError as ex:
                 fails += 1
                 say(f'  top view: {ex}')
@@ -1244,7 +1344,8 @@ def run(a):
                 continue
             if view.note:
                 say(f'  ({view.note})')
-            usable = sorted((b for b in found if b['why'] is None), key=lambda b: np.linalg.norm(b['xy'] - [0.28, 0]))
+            usable = sorted((b for b in found if b['why'] is None),  # free bricks first, touching ones last
+                            key=lambda b: (b.get('gap', 1.0) < 0.01, np.linalg.norm(b['xy'] - [0.28, 0])))
             plan = b = None
             for cand in usable:
                 if a.grasp == 's4':  # s4 grasps at x 21-28 cm (failed at 29.4 on the arm)
@@ -1256,6 +1357,11 @@ def run(a):
                     break
                 say(f"  {cand['colour']} {cand['shape']} at {np.round(cand['xy'] * 100, 1)} cm: no plan ({why})")
                 misses += [cand['xy']] * a.tries  # do not try it again
+            if plan is None and looks < a.looks - 1:  # one picture can miss a brick (glare, a merge): look again
+                looks += 1
+                arm.sleep(0.7)
+                continue
+            looks = 0
             if plan is None:
                 say('No brick left to take.' + ''.join(f"\n  {describe(c)}: {c['why']}" for c in found if c['why']))
                 cv2.imwrite(str(a.out / 'runs' / f'{run_id}_end_top.jpg'), annotate(top, view, found, plates, hull))

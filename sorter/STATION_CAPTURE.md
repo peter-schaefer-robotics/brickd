@@ -49,9 +49,15 @@ Pro Lauf gibt es genau eine Bestätigung (Enter) zu Beginn. Ctrl+C parkt den Arm
 - **Greiffeld:** Steine aufrecht (Noppen oben) in das Feld der Operator-Griffe legen: x 21–36 cm vor der Basis,
   y etwa −6 bis +9 cm.
   - Das ist das Feld zwischen den Tellern. Im Übersichtsbild des Trockenlaufs ist es cyan umrandet.
-  - Nur dort ist die Kamera-Karte genau (6 mm). `--area-margin-cm 2` erlaubt 2 cm mehr, greift dort aber unsicherer.
-- **Abstand:** etwa 5 cm zwischen den Steinen. Sich berührende Steine verschmelzen in der Erkennung. Steine, die
-  näher als 2,5 cm Kante zu Kante liegen, wartet das Skript ab, bis der Nachbar weg ist.
+  - Nur dort ist die Kamera-Karte genau (6 mm). Seit 6.12., 01:12 ist `--area-margin-cm 5` Standard (vorher 3):
+    Steine bis 5 cm außerhalb werden versucht, greifen dort aber unsicherer. s4 greift nur bis x 31 cm.
+- **Erkennung (seit 6.12., 01:12):** `--detector seg` (Standard) = unser YOLO11n-seg `IntelHack/so101-brick-seg-real`
+  (OpenVINO CPU, `~/.cache/so101-yoloe/brick-seg-real/`). Er trennt auch sich berührende Steine. Farbflecken nur für
+  das, was er nicht kennt (z. B. Gelb). `--detector colour` = das alte Verfahren. Vor „kein Stein mehr“ schaut das
+  Skript bis zu 3-mal (`--looks`).
+- **Abstand:** am besten etwa 5 cm. Seit 01:12 werden auch sich berührende Steine versucht (`--min-gap-cm -1`), freie
+  Steine zuerst. Mit `--min-gap-cm 1` wartet das Skript wie früher, bis der Nachbar weg ist. Bei der Farberkennung
+  verschmolzene Steine meldet es als „touching bricks“.
 - **Anzahl:** Ins Feld passen etwa 5–7 Steine. Für mehr Steine: Lauf fertig, Teller leeren, neu legen, nochmal starten.
 - **Nichts anderes Buntes** ins Feld legen.
 - **Markierungen (Defekte)** nur auf Flächen, die die Backen nicht bedecken:
