@@ -1102,6 +1102,14 @@ def main():
     p.add_argument('--roll-speed', type=float, default=90.0, help='deg/s of the wrist between pictures')
     p.add_argument('--plate', default='any', choices=('any', 'pink', 'cyan', 'green'),
                    help='where the captured bricks go: the nearest reachable plate (any) or one colour')
+    p.add_argument('--inspect', type=Path, default=None,
+                   help='closed loop: judge every brick with this PatchCore folder (model.xml + calibration.json, e.g. '
+                        '~/so101-models/station_inspection_v2_masked/patchcore) by its worst station view and drop it into '
+                        'the plate of its verdict (--good-plate, --defect-plate, --uncertain-plate) instead of --plate')
+    p.add_argument('--good-plate', default='green', choices=('pink', 'cyan', 'green'), help='--inspect: good bricks')
+    p.add_argument('--defect-plate', default='pink', choices=('pink', 'cyan', 'green'), help='--inspect: defect bricks')
+    p.add_argument('--uncertain-plate', default='cyan', choices=('pink', 'cyan', 'green'),
+                   help='--inspect: bricks between clean_max and defect_min, bricks that moved in the jaws, lost bricks')
     p.add_argument('--min-gap-cm', type=float, default=-1.0,
                    help='edge to edge to the next brick; closer ones wait (default -1: touching bricks are tried too, '
                         'free ones first; we 01:05: try harder)')
@@ -1225,6 +1233,12 @@ def run(a):
             t_ = time.time()
             pol = g4.Policy(g4.checkpoint_path('s4'), 'xpu', json.loads(Path(a.calib).read_text()))
             say(f's4 loaded from {g4.__file__} ({pol.device}) in {time.time() - t_:.0f} s')
+    insp = None
+    if a.inspect:
+        from station_inspect import Inspector  # noqa: E402
+        insp = Inspector(a.inspect)
+        say(f'closed loop: {insp.describe()}; good -> {a.good_plate}, defect -> {a.defect_plate}, '
+            f'uncertain -> {a.uncertain_plate} plate')
     if a.offline:
         cams.roll_now = lambda: (arm.cmd[4] - kin.m100_to_ticks(np.r_[STATION, 0])[4]) / TPD if arm.cmd is not None else 0.0
     now = kin.ticks_to_m100(arm.present())
@@ -1368,7 +1382,17 @@ def run(a):
                 say('No brick left to take.' + ''.join(f"\n  {describe(c)}: {c['why']}" for c in found if c['why']))
                 cv2.imwrite(str(a.out / 'runs' / f'{run_id}_end_top.jpg'), annotate(top, view, found, plates, hull))
                 break
-            spot = mv.spot_in(plates, a.plate, b['xy'], rng)
+            if insp is not None:  # closed loop: the plate follows the verdict, so all three must be reachable
+                spots = {v: mv.spot_in(plates, pc, b['xy'], rng) for v, pc in
+                         (('good', a.good_plate), ('defect', a.defect_plate), ('uncertain', a.uncertain_plate))}
+                gone = [f'{v} ({pc})' for v, pc in (('good', a.good_plate), ('defect', a.defect_plate),
+                                                    ('uncertain', a.uncertain_plate)) if spots[v] is None]
+                if gone:
+                    say(f'No reachable plate for: {", ".join(gone)}: parking. Put the plates within reach.')
+                    break
+                spot = spots['uncertain']  # until the verdict: a lost or moved brick goes there
+            else:
+                spot = mv.spot_in(plates, a.plate, b['xy'], rng)
             if spot is None:
                 say(f'No reachable {"" if a.plate == "any" else a.plate + " "}plate seen any more: parking.')
                 break
@@ -1428,6 +1452,18 @@ def run(a):
             slipped = bool(shots) and (not in_jaws(g1) or abs(g1 - g0) > GRIP_DROP or (turned is not None and turned < 0.6))
             if shots:
                 finish_brick(a, run_id, idx, b, shots, slipped, g0, g1, turned, say)
+            verdict = worst = scores = None
+            if insp is not None:
+                scores = [insp.score(side_crop(side, b['colour'], a.side_roi)[0]) for _, _, _, side, _, _ in shots]
+                verdict, worst = insp.verdict(scores)
+                if slipped and verdict == 'good':
+                    verdict = 'uncertain'  # the brick moved in the jaws: its views may not show every face
+                spot = spots[verdict]
+                plate_of = {'good': a.good_plate, 'defect': a.defect_plate, 'uncertain': a.uncertain_plate}
+                say(f'  PatchCore: worst of {len(scores)} views {worst:.3f} (good <= {insp.clean_max:.3f}, defect >= '
+                    f'{insp.defect_min:.3f}) -> {verdict.upper()}: {plate_of[verdict]} plate'
+                    + (' (moved in the jaws)' if slipped else '') if scores else
+                    f'  no pictures: {verdict.upper()} -> {plate_of[verdict]} plate')
             mv.joint_move(mv.pose(LOAD), 3.0, TRANSIT_MIN_Z + BRICK_HANG, 'station -> loading pose')
             if True:  # always over the plate and open: a brick that moved in the jaws may still be held
                 mv.drop_into(spot)
@@ -1437,6 +1473,8 @@ def run(a):
             fails = fails + 1 if not shots else 0
             results.append(dict(brick=idx, colour=b['colour'], shape=b['shape'], xy_cm=np.round(b['xy'] * 100, 1).tolist(),
                                 pictures=len(shots), slipped=slipped, gripper=round(g, 1), seconds=round(time.time() - t_b, 1),
+                                verdict=verdict, worst_score=None if worst is None else round(worst, 4),
+                                scores=None if scores is None else [round(x, 4) for x in scores],
                                 temp_c=C.read_temp(bus, 6) if not a.offline else None))
             say(f'  brick {idx} done in {time.time() - t_b:.0f} s: {len(shots)} pictures'
                 + (' (flagged: may have moved in the jaws)' if slipped else '') + f'; {n_done} bricks in {(time.time() - t_run) / 60:.1f} min')
