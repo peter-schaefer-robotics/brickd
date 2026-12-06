@@ -31,7 +31,7 @@ import numpy as np
 PROMPT = 'grasp the brick below the gripper'
 
 
-def load(ckpt, threads):
+def load(ckpt, threads, keep_dtype=False):
     import torch
     from lerobot.configs.policies import PreTrainedConfig
     from lerobot.policies.factory import make_pre_post_processors
@@ -39,7 +39,9 @@ def load(ckpt, threads):
     torch.set_num_threads(threads)
     cfg = PreTrainedConfig.from_pretrained(str(ckpt))
     cfg.device = 'cpu'
-    policy = SmolVLAPolicy.from_pretrained(str(ckpt), config=cfg).to('cpu').float().eval()
+    policy = SmolVLAPolicy.from_pretrained(str(ckpt), config=cfg).to('cpu').eval()
+    if not keep_dtype:   # keep_dtype: the weights' own dtype (bf16 where the checkpoint stores it), as modal_export.py did for s4
+        policy = policy.float()
     pre, _ = make_pre_post_processors(policy_cfg=cfg, pretrained_path=str(ckpt),
                                       preprocessor_overrides={'device_processor': {'device': 'cpu'}})
     return cfg, policy, pre
@@ -117,6 +119,8 @@ def main():
     p.add_argument('--threads', type=int, default=4)
     p.add_argument('--contrast', type=Path, help='another checkpoint: its PyTorch output on the same inputs')
     p.add_argument('--skip-convert', action='store_true', help='only the checks, on an existing <out>/openvino/model.xml')
+    p.add_argument('--keep-dtype', action='store_true',
+                   help="trace with the checkpoint's own dtypes (bf16 constants in the IR, like s4's Modal export) instead of f32")
     p.add_argument('--noise-spread', action='store_true',
                    help='scale for the errors: PyTorch itself with a second flow-noise draw on the same inputs')
     a = p.parse_args()
@@ -127,7 +131,7 @@ def main():
     ir_dir = out / 'openvino'
     xml = ir_dir / 'model.xml'
     t0 = time.perf_counter()
-    cfg, policy, pre = load(ckpt, a.threads)
+    cfg, policy, pre = load(ckpt, a.threads, a.keep_dtype)
     print(f'loaded {ckpt} in {time.perf_counter() - t0:.1f} s', flush=True)
     frames = sorted(glob.glob(os.path.expanduser(a.frames)))[-a.max_frames:] if a.frames else []
     xs, kinds = examples(cfg, pre, a.random, frames, a.prompt)
