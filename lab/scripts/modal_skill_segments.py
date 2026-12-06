@@ -631,10 +631,16 @@ def pipeline_main(name: str = 'sk1', real_trials: int = 2750, lab_trials: int = 
 @app.local_entrypoint()
 def train_main(name: str = '', variant: str = 'hand_gr', steps: int = 20000, batch: int = 64,
                save_every: int = 2000, tiny: bool = False, run: str = '', push: bool = True, init: str = '',
-               lr: float = 1e-4):
-    """--init /vol/runs/<run>/step_<n>: post-train from that policy instead of s4 (e.g. --lr 3e-5)."""
+               lr: float = 1e-4, spawn: bool = False):
+    """--init /vol/runs/<run>/step_<n>: post-train from that policy instead of s4 (e.g. --lr 3e-5).
+    --spawn: start the training and return (with `modal run --detach` it then survives the laptop; a blocking
+    .remote() from the local entrypoint died with the laptop at step 5000 on 2026-12-06 05:41)."""
     if tiny:
         steps, batch, save_every = 4, 4, 2
     tag = 's4init' if not init else f'from_{Path(init).parent.name}_{Path(init).name}'
     run = run or f'{name}_{tag}_{steps // 1000}k' + ('_tiny' if tiny else '')
+    if spawn:
+        call = train.spawn(name, variant, steps, batch, save_every, run, push=push and not tiny, init=init, lr=lr)
+        print(f'TRAIN SPAWNED {run}: {call.object_id}', flush=True)
+        return
     print(train.remote(name, variant, steps, batch, save_every, run, push=push and not tiny, init=init, lr=lr), flush=True)
