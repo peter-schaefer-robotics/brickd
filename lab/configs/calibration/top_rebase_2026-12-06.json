@@ -1,0 +1,23 @@
+{
+ "reference_image": "configs/calibration/top_ref_2026-12-06_recal.png",
+ "H_new_to_base": [
+  [
+   0.8885628983775448,
+   -0.0008575223290067636,
+   107.9204820931705
+  ],
+  [
+   -0.02907614156128172,
+   0.9445690084987188,
+   18.71866206523783
+  ],
+  [
+   -8.239679075120414e-05,
+   -9.95123830155596e-07,
+   1.0
+  ]
+ ],
+ "base_reference": "configs/calibration/top_ref_2026-12-05_nodepth.jpg",
+ "when": "2026-12-06 08:50",
+ "note": "overhead camera knocked ~08:40: live frames are matched against the new view; drift = H_new_to_base @ H(live -> new)"
+}
