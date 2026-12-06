@@ -70,11 +70,11 @@ NAMES = list(POLICIES)  # GRAB+, s4, s4new, Pi0.5
 # Williams square for four policies: every policy once in every place of each row set, and every policy directly
 # follows every other one exactly once per square
 WILLIAMS = [[0, 1, 3, 2], [1, 2, 0, 3], [2, 3, 1, 0], [3, 0, 2, 1]]
-# Without s4new, the three others go through all six orders, each twice in the main block (PERMS3; each policy 4x
-# first, second and third, near balanced inside/outside and per size). Two policies alone (--only A B, e.g. s4new s4
+# Any three policies (e.g. GRAB+, s4, Pi0.5; or s4v5, s4v5b, s4) go through all six orders, each twice in the main
+# block (PERM3_IDX on the order given; each policy 4x first, second and third, near balanced inside/outside and per
+# size). Four go through the Williams square. Two policies alone (--only A B, e.g. s4new s4
 # as a later block) take turns in ABBA order over the slots (each first 6x; 2:2 in every group of four).
-PERMS3 = [['GRAB+', 's4', 'Pi0.5'], ['GRAB+', 'Pi0.5', 's4'], ['s4', 'GRAB+', 'Pi0.5'], ['s4', 'Pi0.5', 'GRAB+'],
-          ['Pi0.5', 'GRAB+', 's4'], ['Pi0.5', 's4', 'GRAB+']]
+PERM3_IDX = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]  # for GRAB+, s4, Pi0.5: G-s4-P, G-P-s4, ...
 # (spot, brick, row of the Williams square, order of the three): each row three times in the main block, and within
 # each group of four slots (outside the zone; 2x2 inside; 2x4 inside) every row once, so there every policy is first,
 # second, third and fourth once (a second round reverses every order)
@@ -95,14 +95,15 @@ def order(slot, k, active, round_no=1):
     """The policies' order for slot number k: the Williams row with all four, the six orders with the three without
     s4new, ABBA with two, the Williams row's order otherwise; a second round reverses it."""
     _, _, row, perm3 = slot
-    if set(active) == set(NAMES):
-        o = [NAMES[i] for i in WILLIAMS[row]]
-    elif set(active) == set(PERMS3[0]):
-        o = list(PERMS3[perm3])
+    active = list(active)
+    if len(active) == 4:
+        o = [active[i] for i in WILLIAMS[row]]
+    elif len(active) == 3:  # the six orders of the three, as positions in `active`
+        o = [active[i] for i in PERM3_IDX[perm3]]
     elif len(active) == 2:
-        o = list(active) if (k - 1) % 4 in (0, 3) else list(active)[::-1]
+        o = active if (k - 1) % 4 in (0, 3) else active[::-1]
     else:
-        o = [n for n in (NAMES[i] for i in WILLIAMS[row]) if n in active]
+        o = active
     return o if round_no % 2 else o[::-1]
 
 
@@ -175,7 +176,9 @@ def main():
     p.add_argument('--round', type=int, default=1)
     p.add_argument('--from', dest='first', type=int, default=1, help='first slot of the block')
     p.add_argument('--without', nargs='*', default=[], help='leave these policies out (e.g. s4new until it is ready)')
-    p.add_argument('--only', nargs='*', default=[], help='only these policies, e.g. --only s4new s4 (two: ABBA order)')
+    p.add_argument('--only', nargs='*', default=[], help='only these policies, in this order, e.g. --only s4new s4 (two: ABBA)')
+    p.add_argument('--add', nargs='*', default=[], metavar='NAME=FOLDER',
+                   help='more checkpoints run through ~/grasp like s4, e.g. --add s4v5=~/so101-models/X s4v5b=~/so101-models/Y')
     p.add_argument('--s4new', default=S4NEW[0], help='folder of the retrained s4 (default ~/so101-models/s4new_latest)')
     p.add_argument('--spots', action='store_true', help='only draw the spots onto the reference top picture')
     a = p.parse_args()
@@ -186,6 +189,13 @@ def main():
     if pi05_scripted():  # the same execution and verdict as the others, its own start pose
         POLICIES['Pi0.5'] = dict(cmd=[str(H / 'so101-vla-env/bin/python'), str(H / 'grasp_pi05.py'), *COMMON])
     print(f"Pi0.5 runs {'from the script (~/grasp_pi05.py)' if POLICIES['Pi0.5']['cmd'] else 'by hand from Studio'}")
+    for item in a.add:  # e.g. s4v5=~/so101-models/s4_v5: one more policy, run like s4
+        name, _, folder = item.partition('=')
+        folder = Path(folder).expanduser()
+        if not (folder / 'config.json').exists():
+            sys.exit(f'--add {item}: no checkpoint (config.json) in {folder}')
+        POLICIES[name] = dict(cmd=[str(GRASP), '-c', str(folder), *COMMON])
+        NAMES.append(name)
     active = [n for n in (a.only or NAMES) if n not in a.without]
     unknown = [n for n in active if n not in POLICIES]
     if unknown or not active:
@@ -196,7 +206,7 @@ def main():
         sys.exit(f'no retrained s4 at {S4NEW[0]}: give its folder with --s4new, or leave it out with --without s4new')
     log = H / f'so101-data/grasp_tests/policy_compare_{datetime.now():%Y-%m-%d}.csv'
     new = [not log.exists()]
-    tally = {n: [0, 0] for n in NAMES}  # counted runs, held, this session (for the drop rule)
+    tally = {n: [0, 0] for n in POLICIES}  # counted runs, held, this session (for the drop rule)
 
     def write(row):
         with open(log, 'a', newline='') as f:

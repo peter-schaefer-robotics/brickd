@@ -34,8 +34,10 @@ import numpy as np
 
 HOME = Path.home()
 MODELS = {  # key: (name, IR, deployed device, deployed precision, live field on the page, modes benchmarked)
-    'grabplus': ('SmolVLA GRAB+ grasp/release', '~/so101-models/grabplus10k_ov/openvino/model.xml', 'GPU', 'f16', 'policy', None),
-    'grabplus_int8w': ('SmolVLA GRAB+ grasp/release, INT8 weights', '~/so101-models/grabplus10k_ov_int8w/openvino/model.xml',
+    # GRAB+: deployed f32 -- its laptop-exported IR is wrong in GPU f16 (max error 4.46, 2026-12-06 11:13 window)
+    'grabplus': ('SmolVLA GRAB+ grasp/release', '~/so101-models/grabplus10k_ov/openvino_gpu_f16_wrong/model.xml', 'GPU', 'f32',
+                 'policy', None),
+    'grabplus_int8w': ('SmolVLA GRAB+ grasp/release, INT8 weights', '~/so101-models/grabplus10k_ov_int8w/openvino_untested/model.xml',
                        None, None, '', ('GPU:f16',)),
     's4': ('SmolVLA s4 grasp/release', '~/so101-models/peter_smolvla_sim_grasp_release_v4/openvino/model.xml', 'GPU', 'f16', '',
            ('GPU:f16',)),
@@ -221,7 +223,7 @@ def mapping(rows, gemma_row=None):
         cpu = next((r for r in mine if r['device'] == 'CPU'), None)
         if not dep:
             continue
-        m = {'key': key, 'model': name, 'device': dev, 'precision': f'OpenVINO {"FP16" if prec == "f16" else prec}',
+        m = {'key': key, 'model': name, 'device': dev, 'prec': prec, 'precision': f'OpenVINO {"FP16" if prec == "f16" else prec.upper()}',
              'p50_ms': dep['p50_ms'], 'p95_ms': dep['p95_ms'], 'live': live}
         if cpu:
             m['speedup'] = f'{cpu["p50_ms"] / dep["p50_ms"]:.0f}x' if cpu['p50_ms'] / dep['p50_ms'] >= 2 else f'{cpu["p50_ms"] / dep["p50_ms"]:.1f}x'

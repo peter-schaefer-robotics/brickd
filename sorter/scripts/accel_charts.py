@@ -25,6 +25,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt  # noqa: E402
 
 DEV = {'CPU': '#257de0', 'GPU': '#f47230', 'NPU': '#00b894'}
+WRONG = {}   # 'key:DEVICE:prec' -> why (from --wrong), e.g. 'grabplus:GPU:f16' -> 'max error 4.5 vs PyTorch'
 INK, INK2, GRID, AXIS = '#191919', '#666666', '#e7e7e7', '#c2c2c2'
 plt.rcParams.update({'font.family': ['Helvetica Neue', 'Arial', 'DejaVu Sans'], 'font.size': 11, 'axes.edgecolor': AXIS,
                      'axes.labelcolor': INK2, 'xtick.color': INK2, 'ytick.color': INK2, 'text.color': INK,
@@ -52,7 +53,7 @@ def rows_from(bench, old):
     """[(model, [(label, device, ms, deployed, note)])] from accel_bench.py's bench.json, else intel_bench.py's."""
     panels = {}
     if bench:
-        deployed = {m['key']: m['device'] for m in bench.get('mapping', [])}
+        deployed = {m['key']: (m['device'], m.get('prec', 'f16')) for m in bench.get('mapping', [])}
         for r in bench.get('rows', []):
             key = r.get('key')
             if key in (None, 's4'):
@@ -65,7 +66,12 @@ def rows_from(bench, old):
             if key == 'grabplus_int8w':                   # the INT8-weight experiment goes into GRAB+'s panel
                 label += ', INT8 weights'
                 r = {**r, 'model': next(x['model'] for x in bench['rows'] if x.get('key') == 'grabplus')}
-            dep = rt == 'OpenVINO' and dev == deployed.get(key) and (dev == 'NPU' or r.get('precision') == 'f16' or key not in ('grabplus',))
+            d_dev, d_prec = deployed.get(key, (None, None))
+            dep = rt == 'OpenVINO' and dev == d_dev and (dev == 'NPU' or r.get('precision') == d_prec)
+            wk = f"{key}:{dev}:{r.get('precision')}"
+            if wk in WRONG:                                           # numerically wrong: shown, never deployed
+                label += f'  (wrong: {WRONG[wk]})'
+                dep = False
             if key in ('detector', 'classifier', 'patchcore') and dev == 'GPU' and r.get('precision') == 'f32':
                 continue                                  # small models: one GPU row (f16) is enough for the slide
             panels.setdefault(r['model'], []).append((label, dev, r.get('p50_ms'), dep, r.get('error')))
@@ -97,7 +103,7 @@ def latency_chart(panels, out, subtitle):
     fig, axes = plt.subplots(n, 1, figsize=(9.5, 1.6 + 0.46 * sum(heights) + 0.75 * n),
                              gridspec_kw={'height_ratios': heights, 'hspace': 0.9})
     axes = [axes] if n == 1 else axes
-    rank = lambda b: (['CPU', 'GPU', 'NPU'].index(b[1]), 'PyTorch' not in b[0], 'f32' not in b[0], 'INT8' in b[0])
+    rank = lambda b: (['CPU', 'GPU', 'NPU'].index(b[1]), '· PyTorch' not in b[0], 'f32' not in b[0], 'INT8' in b[0])
     for ax, (title, bars) in zip(axes, panels.items()):
         bars = sorted(bars, key=rank)
         ok = [b for b in bars if b[2] is not None]
@@ -235,7 +241,9 @@ def main():
     p.add_argument('--title', default='One demo cycle on the laptop: who works when')
     p.add_argument('--subtitle', default='Measured live by accel_monitor.py (DRM fdinfo, NPU sysfs, RAPL), 2 samples per second.')
     p.add_argument('--out', type=Path, default=Path('charts'))
+    p.add_argument('--wrong', action='append', default=[], help="key:DEVICE:prec=why, a numerically wrong row (labelled, never 'deployed')")
     a = p.parse_args()
+    WRONG.update(dict(w.split('=', 1) for w in a.wrong))
     bench = json.loads(a.bench.read_text()) if a.bench else None
     old = json.loads(a.bench_old.read_text()) if a.bench_old else None
     if bench or old:
