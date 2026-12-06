@@ -104,6 +104,22 @@ INTERVENTIONS = {'s': 'stopped the run', 'p': 'moved or held the brick', 'a': 'h
                  'd': 'detection or prompt wrong'}
 
 
+TABLE = H / 'compare/table_bricks.json'  # [{"x", "y", "colour", "shape"}] from where_bricks.py: the 'table' block
+AT = [None]  # (x, y) cm of the brick this run targets (table block): every command goes through grasp_at.py
+RUN_LIMIT = [90.0]  # s: a run that is still waiting (e.g. a start out of reach) gets Ctrl+C (it parks itself)
+
+
+def table_block():
+    import json as js
+    bricks = js.loads(TABLE.read_text())
+    slots = []
+    for i, b in enumerate(bricks):
+        name = f'B{i + 1}'
+        SPOTS[name] = (float(b['x']), float(b['y']))
+        slots.append((name, f"{b['colour']} {b['shape']}", i % 4, [0, 3, 4, 2, 5, 1][i % 6]))
+    return slots
+
+
 def order(slot, k, active, round_no=1):
     """The policies' order for slot number k: the Williams row with all four, the six orders with the three without
     s4new, ABBA with two, the Williams row's order otherwise; a second round reverses it."""
@@ -211,11 +227,24 @@ def run_policy(name, brick):
         input(f'  Run {name} now by hand (Studio), then Enter here: ')
         return None, False, None
     cmd = [c.format(s4new=S4NEW[0]) for c in pol['cmd']]
+    if AT[0] is not None:  # only the brick at this slot (several lie on the table)
+        py, at = str(H / 'so101-vla-env/bin/python'), ['--at', f'{AT[0][0]:g}', f'{AT[0][1]:g}']
+        if cmd[0] == str(GRASP):
+            cmd = [py, str(H / 'compare/grasp_at.py'), *at, *cmd[1:]]
+        elif cmd[1].endswith('grasp_pi05.py'):
+            cmd = [py, str(H / 'compare/grasp_at.py'), *at, '--pi05', *cmd[2:]]
     proc = subprocess.Popen(cmd + brick.split())  # a fixed prompt for real-data policies
-    stopped = False
+    stopped, t0, nudged = False, time.time(), False
     while True:  # never kill ~/grasp: on Ctrl+C it gets the same signal and parks the arm itself
         try:
-            return proc.wait(), stopped, None
+            rc = proc.wait(timeout=1.0)
+            return rc, stopped, None
+        except subprocess.TimeoutExpired:
+            if not nudged and time.time() - t0 > RUN_LIMIT[0]:
+                import signal
+                proc.send_signal(signal.SIGINT)  # as the operator's Ctrl+C: ~/grasp parks the arm and ends
+                nudged = True
+                print(f'  (still running after {RUN_LIMIT[0]:.0f} s: sent Ctrl+C, it parks the arm)', flush=True)
         except KeyboardInterrupt:
             stopped = True
             print('  (Ctrl+C: ~/grasp parks the arm, waiting for it)', flush=True)
@@ -223,7 +252,8 @@ def run_policy(name, brick):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('block', nargs='?', default='main', choices=list(BLOCKS))
+    p.add_argument('block', nargs='?', default='main', choices=[*BLOCKS, 'table'],
+                   help="main, quick, onebytwo, warmup, or table (the bricks as they lie, from where_bricks.py)")
     p.add_argument('--round', type=int, default=1)
     p.add_argument('--from', dest='first', type=int, default=1, help='first slot of the block')
     p.add_argument('--without', nargs='*', default=[], help='leave these policies out (e.g. s4new until it is ready)')
@@ -274,15 +304,23 @@ def main():
             w.writerow(row)
 
     print(__doc__.split('\n\n')[2])
-    slots = BLOCKS[a.block]
+    slots = table_block() if a.block == 'table' else BLOCKS[a.block]
+    if a.block == 'table':
+        print('bricks as they lie: ' + '; '.join(f'{n} {b} at ({SPOTS[n][0]:g}, {SPOTS[n][1]:g}) cm' for n, b, *_ in slots))
     for k in range(a.first, len(slots) + 1):
         spot, brick = slots[k - 1][:2]
         x, y = SPOTS[spot]
+        AT[0] = (x, y) if a.block == 'table' else None
         for i, name in enumerate(order(slots[k - 1], k, active, a.round)):
             if name in left_out:
                 continue
             for attempt in (1, 2):  # a run spoiled by a wrong detection or prompt is repeated once
-                ans = input(f'\n[{a.block} {a.round}, slot {k}/{len(slots)}, run {i + 1}/{len(active)}: {name}] Lay the {brick} '
+                if a.block == 'table':
+                    ans = input(f'\n[table, brick {k}/{len(slots)} = {brick} at ({x:g}, {y:+g}) cm, run {i + 1}/{len(active)}: '
+                                f'{name}] the brick lies where it is (put it back if it was pushed far); hands out, '
+                                'Enter = go, s = skip, q = quit: ').strip().lower()
+                else:
+                    ans = input(f'\n[{a.block} {a.round}, slot {k}/{len(slots)}, run {i + 1}/{len(active)}: {name}] Lay the {brick} '
                             f'{"again " if i or attempt > 1 else ""}on {spot} (x {x:g}, y {y:+g} cm), studs up, hands out; '
                             'Enter = go, s = skip, q = quit: ').strip().lower()
                 if ans == 'q':

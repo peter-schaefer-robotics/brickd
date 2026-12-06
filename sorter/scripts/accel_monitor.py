@@ -206,7 +206,12 @@ def label_of(pid):
                 if ck:
                     return f'grasp script: {Path(ck).name}', name
             return name, role
-    return (rd(f'/proc/{pid}/comm') or str(pid)), ''
+    comm = rd(f'/proc/{pid}/comm') or str(pid)
+    if comm.startswith('python'):                     # an unknown Python job: name it by its script
+        script = next((Path(x).name for x in cmd.split() if x.endswith('.py')), None)
+        if script:
+            return script, ''
+    return comm, ''
 
 
 class Top:
