@@ -63,7 +63,7 @@ def drive_of(ckpt: str | None, policy) -> tuple[str, str, str]:
     known = POLICY_DRIVE.get(ckpt or "")
     if known:
         return known
-    if "grabplus" in (ckpt or ""):                       # GRAB+: s4 trained on, same inputs, outputs and prompts
+    if "grabplus" in (ckpt or "") or "s4low" in (ckpt or ""):   # GRAB+ / s4-low: s4 trained on, same I/O and prompts
         return POLICY_DRIVE["smolvla/peter_smolvla_sim_grasp_release_v4"]
     if getattr(policy, "prompts", "combined") == "split":   # real v3 deploy contract: PICK prompt, crosshair only
         return ("real", "aligned", "v3_pick")

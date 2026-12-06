@@ -14,6 +14,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import threading
 import time
 import traceback
@@ -25,12 +26,51 @@ from queue import Empty, Queue
 import cv2
 import numpy as np
 
-from src.chain import speech
+from src.chain import chipstat, speech
 from src.chain.gemma_client import DEFAULT_URL, FastChat
 from src.chain.planner import is_stop, job_commands, plan_rules, verdict_drop
 from src.chain.watchdog import Obs, PickWatchdog, WatchdogConfig
 
 log = logging.getLogger("chain")
+
+# brickd 12-06: a question about the table ("how many bricks are red?", "what colour is B12") is answered, not run
+# as an instruction (and not appended to an open question as its answer). "can you / please ..." stay instructions.
+_ASK_RE = re.compile(r"^\s*(what|which|where|how|who|why|is|are|does|did|was|were|tell me|wie|was|welche[rsmn]?|"
+                                   r"wo|wieviele|sind|ist|gibt es)\b", re.I)
+_DO_RE = re.compile(r"^\s*(can|could|would|will|please|bitte|kannst|k\u00f6nntest)\b", re.I)
+
+
+# owner 2026-12-06 09:17 ("why is it putting all bricks in the same box"): Gemma, told "sort by defects" and then
+# "put b5 into green", sent every remaining brick to green without inspecting. A sort-by-defect / by-colour sentence
+# now runs the deterministic auto-sort (inspect each brick, class -> plate in code; skips unreachable bricks).
+_SORT_RE = re.compile(r"\b(sort|sortier\w*)\b", re.I)
+_BY_CLASS_RE = re.compile(r"\b(defect\w*|class\w*|anomal\w*|inspect\w*|mark\w*|fehler\w*|cross|circle)\b", re.I)
+_BY_COLOUR_RE = re.compile(r"\b(colou?r\w*|farbe\w*)\b", re.I)
+
+
+_PLAIN_SORT_RE = re.compile(r"^\s*(please\s+|bitte\s+)?(sort|sortier\w*)(\s+(all|the|every|each|of|my|our|alle|die))*"
+                            r"(\s+(bricks?|blocks?|steine?|klötze))?\s+(by|nach)(\s+(their|the|ihre[rn]?))?\s+(?P<by>\w+)"
+                            r"(\s+(class(es)?|type))?\s*[.!]?\s*$", re.I)
+
+
+def autosort_intent(text: str) -> str | None:
+    """'class' / 'colour' for a PLAIN sort-everything sentence ("sort the bricks by defects", "sort by colour"); anything
+    more (owner 09:25: "whenever I give it any sort command it always does sort by class": "sort the rest by colour,
+    put all with a cross into the top right corner" went to the class sort) is left to the planner."""
+    m = _PLAIN_SORT_RE.match(text or "")
+    if not m:
+        return None
+    by = m.group("by")
+    if _BY_CLASS_RE.fullmatch(by):
+        return "class"
+    if _BY_COLOUR_RE.fullmatch(by):
+        return "colour"
+    return None
+
+
+def is_question(text: str) -> bool:
+    t = (text or "").strip()
+    return bool(t) and not _DO_RE.match(t) and (t.endswith("?") or bool(_ASK_RE.match(t)))
 HERE = Path(__file__).resolve().parent
 JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")
 
@@ -82,6 +122,19 @@ def jpeg(rgb, q=82) -> bytes:
     return cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, q])[1].tobytes()
 
 
+# The page fetches every frame whose rev changed. 2026-12-06 08:57: all 10 frames got a new rev 3.6 times a second
+# whether or not they changed (~640 kB per refresh, ~2.3 MB/s; Tailscale to the owner carries ~1.4 MB/s): the page
+# fell behind and the streams stuttered. Now a frame is re-sent only when its pixels changed (a sparse signature),
+# and the slow views at most this often (s); the live cameras (top, wrist, p_hand) as often as they change.
+FRAME_MIN_S = {"overlay": 1.0, "fits": 0.5, "depth": 1.0, "textures": 2.0, "inspect_sheet": 2.0, "inspect_best": 1.0, "inspect": 0.5,
+               "p_inspect": 0.5, "xo_top": 0.5, "twin": 0.5}
+
+
+def frame_sig(rgb) -> bytes:
+    a = np.asarray(rgb)
+    return str(a.shape).encode() + np.ascontiguousarray(a[::17, ::23]).tobytes()
+
+
 class TracingChat:
     """Wraps the orchestrator's chat client: every model turn becomes an event (latency, tool calls)."""
 
@@ -94,6 +147,7 @@ class TracingChat:
         self.chain.stage("plan", status="active", detail="Gemma is thinking…")
         msg = self.chat(messages, tools)
         ms = round((time.perf_counter() - t0) * 1000)
+        chipstat.record("Gemma planner (gemma-4-E4B)", ms, "GPU (llama.cpp Vulkan)")
         calls = [(c["function"]["name"], c["function"].get("arguments")) for c in (msg.get("tool_calls") or [])]
         tm = dict(getattr(self.chat, "last", None) or {})
         self.turns.append(tm or {"wall_ms": ms})
@@ -169,9 +223,10 @@ class SimRig:
             opts.append((f"ckpt:{name}", f"VLA {name}", True, ""))
         if S4 in self.checkpoints:
             opts.append((f"peter:{S4}", "Peter: IK -> s4 grasp -> IK carry -> s4 release", True, ""))
-        for name in self.checkpoints:            # GRAB+ (s4 trained on; same inputs and prompts) in Peter's pipeline
-            if "grabplus" in name:
-                opts.append((f"peter:{name}", f"Peter: IK -> GRAB+ grasp -> IK carry -> GRAB+ release ({name})", True, ""))
+        for name in self.checkpoints:            # GRAB+ / s4-low (s4 trained on; same inputs and prompts) in Peter's pipeline
+            m = "s4-low" if "s4low" in name else "GRAB+" if "grabplus" in name else None
+            if m:
+                opts.append((f"peter:{name}", f"Peter: IK -> {m} grasp -> IK carry -> {m} release ({name})", True, ""))
         return opts
 
     def set_policy(self, pid: str) -> str:
@@ -358,6 +413,11 @@ class Chain:
         self.lock = threading.Lock()
         self.cmds: Queue = Queue()
         self.frames: dict[str, tuple[int, bytes]] = {}
+        self._frame_sent: dict[str, tuple[bytes, float]] = {}   # name -> (signature, when) of the frame on the page
+        self._live_names: set = set()                     # frames the live loop owns (set once it has sent them)
+        self._evidence: dict = {}                          # brick id -> (inspection evidence folder, its verdict)
+        self.chip = chipstat.ChipMonitor(thread_names=chipstat.python_thread_names).start()   # GET /api/chip
+        self.skips: dict = {}                              # brick source id -> (xy, reason, t): left out of plans
         self.events = deque(maxlen=400)
         self._eid = 0
         self.stop_flag = False
@@ -374,7 +434,9 @@ class Chain:
                                top_still=args.sort_top, hand_still=args.sort_hand,
                                inspect_cls=args.inspect_cls, inspect_patchcore=args.inspect_patchcore,
                                detector_device=args.detector_device, inspect_device=args.inspect_device,
-                               residual_gain=args.residual_gain, checkpoint=args.sort_policy)
+                               residual_gain=args.residual_gain, checkpoint=args.sort_policy,
+                               grasp_lower_mm=args.grasp_lower_mm)
+            threading.Thread(target=self._live_loop, daemon=True, name="live-frames").start()
         else:                            # replay | dry | live: the real-rig path (src/chain/rig_real.py)
             from src.chain.rig_real import RealRig
             self.rig = RealRig(self._on_step, source=kind, session=args.session, episode=args.episode,
@@ -403,7 +465,11 @@ class Chain:
         self.steps_in_attempt = 0
         self.faults: list[str] = []
         self.pending = None              # (instruction, question) while the operator is being asked
+        self.history = deque(maxlen=4)   # brickd 12-06: the last exchanges, for Gemma ("b5 too", "again")
+        self._said = ""                  # the operator's own words of the instruction being run
         self.stt = speech.Parakeet()
+        from src.chain import tts as _tts                 # robot lines spoken on this machine (--tts kokoro)
+        self.tts = _tts.Speaker() if getattr(args, "tts", "off") == "kokoro" and _tts.installed() else None
         self._batch_base = 0
         self._highlight = {}
         self._needs_home = False
@@ -425,7 +491,7 @@ class Chain:
                         "runs": 0, "backends": [{"id": b, "label": bl, "ready": ok, "needs": needs} for b, bl, ok, needs in bs]}
                        for s, label, bs in stages],
             "chat": [], "chain": {"instruction": "", "planner": "", "steps": [], "status": ""}, "watchdog": self.wd.to_json(),
-            "live": {}, "world": {}, "scene": {}, "frames": {}, "arm": self._arm_status,
+            "live": {}, "world": {}, "scene": {}, "frames": {}, "arm": self._arm_status, "layout": None,
             "rehearsal": self.fusion.to_json() if self.fusion else None,
             "gate": {"mode": getattr(args, "gate", "advisory") if hasattr(self.rig, "gate_state") else "off",
                      "samples": 1, "available": hasattr(self.rig, "gate_state"), "worker": "sort demo in the twin (peter.py s4)",
@@ -467,6 +533,19 @@ class Chain:
             chat = (self.state["chat"] + [{"clock": time.strftime("%H:%M:%S"), "role": role, "text": text, "meta": meta}])[-80:]
         self.publish(chat=chat)
         self.event("chat", role, text, meta)
+        if role == "robot" and getattr(self, "tts", None) is not None:
+            self.tts.say(text)
+
+    def set_layout(self, view):
+        """Gemma's arrange tool laid out (or failed to lay out) a shape: the console draws it (state 'layout') in the
+        twin and its Plan panel (owner 2026-12-06 10:40: "a proper visualiser for our geometric planning")."""
+        with self.lock:
+            n = (self.state.get("layout") or {}).get("n", 0) + 1
+        view = {**view, "n": n, "t": round(time.time(), 3), "clock": time.strftime("%H:%M:%S"),
+                "instruction": getattr(self, "_said", None) or self.state["chain"].get("instruction", "")}
+        self.publish(layout=json.loads(json.dumps(view, default=str)))
+        self.event("plan", "layout", f"arrange {view.get('shape')}: {'fits' if view.get('ok') else 'does not fit'}"
+                   + (f" (adjusted {', '.join(view['adjusted'])})" if view.get("adjusted") else ""), {"n": n})
 
     def set_chain(self, **kw):
         with self.lock:
@@ -480,11 +559,49 @@ class Chain:
             steps[index].update(status=status, **({"detail": detail} if detail is not None else {}), **kw)
             self.set_chain(steps=steps)
 
+    LIVE_FPS = 15.0
+
+    def _live_loop(self):
+        """The overhead and hand cameras on the page at up to LIVE_FPS (rig.live_now(): the camera readers' newest
+        pictures), independent of the chain's 3-4 Hz refresh. Only changed pictures are encoded and announced."""
+        last = {}
+        while not hasattr(self, "state"):                 # started while the Chain is still being built
+            time.sleep(0.2)
+        while True:
+            t0 = time.time()
+            try:
+                live = self.rig.live_now() if hasattr(self.rig, "live_now") else {}
+                kw = {}
+                for name, rgb in live.items():
+                    if rgb is None or last.get(name) is rgb:
+                        continue
+                    last[name] = rgb
+                    with self.lock:
+                        rev = self.state["rev"] + 1
+                    t_j = time.perf_counter()
+                    self.frames[name] = (rev, jpeg(rgb, 75))
+                    chipstat.record("live video (JPEG encode)", 1000 * (time.perf_counter() - t_j), "CPU")
+                    self._live_names.add(name)
+                    kw[name] = rev
+                if kw:
+                    self.publish(frames={k: v[0] for k, v in self.frames.items()})
+            except Exception:
+                log.exception("live frames")
+                time.sleep(1.0)
+            time.sleep(max(0.005, 1.0 / self.LIVE_FPS - (time.time() - t0)))
+
     def refresh_views(self, world=True):
         frames = self.rig.frames(self._highlight)
         with self.lock:
             rev = self.state["rev"] + 1
+        now = time.time()
         for name, rgb in frames.items():
+            if name in self._live_names:                  # the live loop sends the newest camera pictures
+                continue
+            sig, sent = frame_sig(rgb), self._frame_sent.get(name)
+            if sent is not None and (sent[0] == sig or now - sent[1] < FRAME_MIN_S.get(name, 0.0)):
+                continue                                  # unchanged, or a slow view sent moments ago
+            self._frame_sent[name] = (sig, now)
             self.frames[name] = (rev, jpeg(rgb))
         kw = {"frames": {k: v[0] for k, v in self.frames.items()}}
         if world:
@@ -626,7 +743,36 @@ class Chain:
         base = self._batch_base
         return [base + i - 1 for i in task["steps"]][(0 if which == "first" else -1)]
 
+    BRICK_REACH, GOAL_REACH = 0.44, 0.43      # m from the base: further = refused before the arm moves
+
+    def _reach_problem(self, task) -> str | None:
+        """Owner 10:44: "if they are so far clearly out of reach skip the pickup and directly complain"."""
+        ids = self.rig.ids
+        if ids is None:
+            return None
+        b = next((x for x in ids.bricks if x.id == task.get("brick")), None)
+        if b is not None and float(np.hypot(*b.xyz[:2])) > self.BRICK_REACH:
+            return (f"{b.id} is out of the arm's reach ({100 * float(np.hypot(*b.xyz[:2])):.0f} cm from the base, "
+                    f"max {100 * self.BRICK_REACH:.0f}): please move it closer")
+        g = next((x for x in ids.goals if x.id == task.get("goal")), None)
+        if g is not None and not self._goal_reachable(g):
+            return (f"{g.id} ({g.color}) is out of the arm's reach ({100 * float(np.hypot(*g.xyz[:2])):.0f} cm from "
+                    f"the base): please move it closer")
+        return None
+
+    def _goal_reachable(self, g) -> bool:
+        """A plate/bowl is reachable when its part nearest the base (3.5 cm inside the rim) is within GOAL_REACH."""
+        near = float(np.hypot(*g.xyz[:2])) - max(float(getattr(g, "radius", 0.0)) - 0.035, 0.0)
+        return near <= self.GOAL_REACH
+
     def pick(self, task) -> dict:
+        why = self._reach_problem(task)
+        if why:                                    # nothing moves
+            if why.startswith(str(task.get("brick"))):
+                self._skip(self.rig.ids, task.get("brick"), "out of the arm's reach")
+            self.event("watchdog", "unreachable", why)
+            self.chat("robot", why)
+            return {"ok": False, "detail": why}
         idx = self._run_steps(task, "first")
         steps = self.state["chain"]["steps"]
         last = self._run_steps(task, "last")
@@ -679,6 +825,9 @@ class Chain:
                 self.publish(watchdog=self.wd.to_json())
                 return result
             decision = self.wd.attempt_done(False, result["detail"])
+            if any(w in str(result.get("detail", "")) for w in ("out of the arm's reach", "unreachable", "out of reach",
+                                                                  "not seen near its place")):
+                self._skip(self.rig.ids, task.get("brick"), "failed: " + str(result["detail"])[:70])
             self.publish(watchdog=self.wd.to_json())
             self.task = None
             self.rig.recover()
@@ -765,6 +914,7 @@ class Chain:
         self.stage("watchdog", status="ok" if result["ok"] else "error", detail=result["detail"])
         self.step_status(idx, "ok" if result["ok"] else "failed", result["detail"])
         self.event("policy", "placed" if result["ok"] else "place_failed", result["detail"], {"task": task})
+        self._record_decision(task, result)
         self.publish(watchdog=self.wd.to_json())
         self.refresh_views()
         return result
@@ -783,11 +933,99 @@ class Chain:
         self.step_status(idx, "ok" if ok else "failed", text)
         self.event("policy", "inspection", text, report)
         self.stage("policy", status="ok" if ok else "error", detail=text)
+        self._note_evidence(brick_id, report)
         return report
+
+    # owner 11:35: three groups: good / cross / other problems
+    WHY = {"clean": "it is good", "cross": "it has a cross", "circle": "it has another problem (a circle mark)",
+           "defect": "it has another problem (the anomaly score)", "uncertain": "it has another problem (the inspection was not sure)"}
+
+    def _why_text(self, brick_id, goal, label, seen="") -> str:
+        """Owner 09:37 / 09:45: "put into X box because it is ..." (no "because we saw")."""
+        where = f"the {goal.color} box" if goal is not None and getattr(goal, "color", None) else (
+            f"{goal.id}" if goal is not None else "a box")
+        return f"Put {brick_id} into {where} because {self.WHY.get(str(label), f'it is {label}')}"
+
+    def _note_evidence(self, brick_id, report):
+        """Remember an inspection's evidence folder until the brick is dropped (decision.json goes there)."""
+        if isinstance(report, dict) and report.get("evidence"):
+            self._evidence[brick_id] = (report["evidence"], {k: report.get(k) for k in (
+                "label", "verdict", "score", "decided_by", "reason", "routine", "early_exit")})
+
+    def _record_decision(self, task, result):
+        """Owner 09:35: "record all input data and decision of the anomaly things for review". After the drop-off of
+        an inspected brick: decision.json in its evidence folder (what the inspection said, which goal and plate it
+        went to, who chose that, whether it landed) + a line in the day's index.jsonl."""
+        ent = self._evidence.pop(task.get("brick"), None)
+        if not ent:
+            return
+        d, insp = ent
+        try:
+            ids = getattr(self.rig, "ids", None)
+            goal = next((g for g in ids.goals if g.id == task.get("goal")), None) if ids is not None else None
+            chain = self.state.get("chain") or {}
+            rec = {"t": round(time.time(), 3), "clock": time.strftime("%H:%M:%S"), "brick": task.get("brick"),
+                   "inspection": insp, "goal": task.get("goal"), "goal_colour": getattr(goal, "color", None),
+                   "goal_xyz": task.get("goal_xyz"),
+                   "chosen_by": task.get("decision") or {"planner": chain.get("planner"), "instruction": chain.get("instruction")},
+                   "placed": bool(result.get("ok")), "detail": result.get("detail"),
+                   "grasp_policy": self.backend("policy")}
+            Path(d, "decision.json").write_text(json.dumps(rec, indent=1, default=str))
+            with open(Path(d).parent / "index.jsonl", "a") as f:
+                f.write(json.dumps({"kind": "decided", "dir": Path(d).name, **rec}, default=str) + "\n")
+        except Exception:
+            log.exception("decision record")
 
     def refresh(self, ids):
         self.rig.refresh(ids)
+        self._apply_skips(self.rig.ids)
         self.refresh_views()
+
+    SKIP_S = 900.0                                         # a skip expires after this long (s)
+
+    def _apply_skips(self, ids):
+        """Owner 10:17: "it always gets stuck on B1-B3 and asks me if I want to ignore them; if I say yes it just
+        asks again": every instruction re-planned from scratch. Bricks that failed (out of reach, not seen) or that
+        the operator said to ignore stay out of every plan (scene: SKIPPED) until they move > 3 cm, the operator
+        names them again, or SKIP_S passes."""
+        if ids is None:
+            return ids
+        now = time.time()
+        for b in ids.bricks:                   # keyed by the brick ID (stable since the 11:08 position tracking)
+            sk = self.skips.get(b.id)
+            if sk is None:
+                continue
+            xy, why, t = sk
+            if now - t > self.SKIP_S or (xy is not None and float(np.linalg.norm(np.asarray(b.xyz[:2]) - xy)) > 0.03):
+                self.skips.pop(b.id, None)
+                continue
+            b.skipped = why
+        return ids
+
+    def _skip(self, ids, brick_id, why):
+        b = next((x for x in (ids.bricks if ids is not None else []) if x.id == brick_id), None)
+        if b is not None:
+            self.skips[b.id] = (np.asarray(b.xyz[:2], float), why, time.time())
+            b.skipped = why
+
+    def _operator_skips(self, text):
+        """'ignore B1 to B3', 'skip B2 and B5', 'leave B4' -> skipped; 'try B1 again', 'retry B2' -> not anymore."""
+        ids = self.rig.ids
+        if ids is None:
+            return
+        t = text or ""
+        named = set()
+        for a, b in re.findall(r"\bB(\d+)\s*(?:-|to|bis|through)\s*B?(\d+)\b", t, re.I):
+            named |= {f"B{i}" for i in range(int(a), int(b) + 1)}
+        named |= {f"B{i}" for i in re.findall(r"\bB(\d+)\b", t, re.I)}
+        if re.search(r"\b(ignore|skip|leave|forget|ignorier\w*|lass\w*)\b", t, re.I):
+            for bid in named:
+                self._skip(ids, bid, "the operator said to leave it out")
+        elif re.search(r"\b(again|retry|include|nochmal|wieder)\b", t, re.I):
+            for b in ids.bricks:
+                if b.id in named:
+                    self.skips.pop(b.id, None)
+                    b.skipped = None
 
     # ---- planners ---------------------------------------------------------------------------------------
     def gemma_submitted(self, commands):
@@ -801,12 +1039,56 @@ class Chain:
                   for i, c in enumerate(commands)]
         self.set_chain(steps=steps)
 
+    def scene_now(self):
+        """For the re-planning planner after a drop-off: the IDs and planner picture after one fresh look."""
+        t0 = time.time()
+        while getattr(self.rig, "_last_world", None) is not None and self.rig._last_world < t0 + 0.3 and time.time() - t0 < 4:
+            if self.stop_flag:
+                raise StopRequested()
+            time.sleep(0.1)
+        self.rig.refresh(self.rig.ids)
+        self._apply_skips(self.rig.ids)
+        self.refresh_views()
+        return self.rig.ids, self.rig.overlay
+
+    def answer_question(self, text: str):
+        """A question about the table: Gemma answers from the scene (counted by code); nothing moves, an open
+        question to the operator stays open."""
+        from src.orchestrator.gemma import Orchestrator, scene_counts
+        ids = self.rig.ids
+        if ids is None:
+            self.chat("robot", "I have not looked at the table yet.")
+            return
+        self.stage("plan", status="active", detail="answering a question")
+        t0 = time.perf_counter()
+        try:
+            answer = Orchestrator(TracingChat(self.gemma(), self)).answer(text, ids, self.rig.overlay, history=list(self.history))
+        except Exception as exc:
+            log.exception("answer")
+            answer = f"The planner did not answer ({str(exc)[:80]}). What I see: {scene_counts(ids)}"
+        self.stage("plan", status="ok", latency_ms=round((time.perf_counter() - t0) * 1000), detail="answered a question")
+        self.event("plan", "answer", answer)
+        self.history.append(f"question {text.strip()!r} -> answered: {answer!r}")
+        self.chat("robot", answer)
+        self.publish(phase="asking" if self.pending else "idle")
+
     def run_instruction(self, text: str):
+        if is_question(text) and self.backend("plan") != "rules":
+            return self.answer_question(text)
+        by = autosort_intent(text) if hasattr(self.rig, "attempt_pick") and hasattr(self, "run_autosort") else None
+        if by is not None:
+            self.pending = None
+            self.chat("planner", f"Sorting every brick by {'defect class (inspected one by one)' if by == 'class' else 'colour'}"
+                                 " with the auto-sort; bricks the arm cannot reach are skipped.")
+            self.history.append(f"{text.strip()!r} -> auto-sort by {by}")
+            return self.run_autosort({"by": by, "map": {}, "keep": True})
+        self._said = text.strip()
         if self.pending:
             instruction, question = self.pending
             alone = self.backend("plan") != "gemma" and plan_rules(text, self.rig.ids)["status"] == "ok"
             text = text if alone else f"{instruction} {text}" if self.backend("plan") == "rules" else \
                 f"{instruction}\n(You asked the operator: {question!r}. The operator answered: {text!r})"
+            self._said = f"{instruction.splitlines()[0]} (asked {question!r}, answered {self._said!r})"
             self.pending = None
         planner = self.backend("plan")
         if planner == "auto":            # keyword rules answer at once when they are sure; Gemma gets the rest
@@ -831,6 +1113,8 @@ class Chain:
                 status = self._plan_rules(text, ids, t0)
             else:
                 try:
+                    self._operator_skips(self._said or text)
+                    self._apply_skips(ids)
                     status = self._plan_gemma(text, ids)
                 except RuntimeError as exc:      # server down or unreachable: say so, fall back to the rules
                     if "Gemma endpoint" not in str(exc) or self.state["chain"]["steps"]:
@@ -842,6 +1126,13 @@ class Chain:
         except (StopRequested, _Halted):
             status, self._needs_home = "stopped", True
             self.chat("system", "Stopped. The arm holds where it is; reset the scene or give a new instruction.")
+        if status in ("clarify", "done"):    # brickd 12-06: steps of the plan that did not run: on hold while the
+            with self.lock:                  # operator is asked (the answer re-plans them), gone when the run is done
+                steps = [dict(x) for x in self.state["chain"]["steps"]]
+            if any(x["status"] == "pending" for x in steps):
+                steps = [{**x, "status": "paused", "detail": "on hold: waiting for your answer"} if x["status"] == "pending" else x
+                         for x in steps] if status == "clarify" else [x for x in steps if x["status"] != "pending"]
+                self.set_chain(steps=steps)
         self.set_chain(status=status)
         self.task = None
         self.publish(phase="asking" if status == "clarify" else "idle", watchdog=self.wd.to_json())
@@ -930,10 +1221,13 @@ class Chain:
     def _plan_gemma(self, text, ids) -> str:
         from src.orchestrator.gemma import Orchestrator
         tracer = TracingChat(self.gemma(), self)
-        orch = Orchestrator(tracer, fuse_pick_place=self.rig.fuse_pick_place)
+        orch = Orchestrator(tracer, fuse_pick_place=self.rig.fuse_pick_place, replan=True, on_layout=self.set_layout)
         self.publish(phase="running")
         self.set_chain(status="running")
-        plan = orch.run(text, ids, self.rig.overlay, executor=self)
+        plan = orch.run(text, ids, self.rig.overlay, executor=self, history=list(self.history))
+        did = ", ".join(orch.moved) or "nothing moved"
+        self.history.append(f"{self._said!r} -> {plan.status}: {did}"
+                            + (f"; you asked: {plan.question!r}" if plan.status == "clarify" else ""))
         model_s = round(sum(t.get("wall_ms", 0) for t in tracer.turns) / 1000, 1)
         self.stage("plan", status="ok" if plan.status in ("ok", "done") else "error",
                    detail=f"{plan.status}: {len(tracer.turns)} model turns, {model_s} s")
@@ -1031,8 +1325,9 @@ class Chain:
                 self.publish(phase="idle")
 
     # ---- auto-sort: no text, no planner, every free brick into its plate as fast as the worker goes ---------
-    # owner 05:05: clean -> green, circle -> pink, cross -> the third plate (cyan); anything else -> pink
-    AUTOSORT_CLASS = {"clean": "green", "circle": "pink", "cross": "cyan", "defect": "pink", "uncertain": "pink"}
+    # owner 2026-12-06 10:41: "green is fine, purple is for crosses, blue is for all other defects (circles, anomalib
+    # scores etc)"; the camera's plates are pink / cyan / green: purple -> the pink plate, blue -> the cyan one
+    AUTOSORT_CLASS = {"clean": "green", "cross": "purple", "circle": "blue", "defect": "blue", "uncertain": "blue"}
     AUTOSORT_COLOUR = {"green": "green", "blue": "cyan"}            # the sort demo's own rule; the rest -> pink
 
     def _goal_for(self, want: str):
@@ -1041,7 +1336,8 @@ class Chain:
         w = str(want or "").strip()
         g = next((x for x in ids.goals if x.id.lower() == w.lower()), None)
         if g is None:
-            alias = {"cyan": ("cyan", "blue"), "blue": ("blue", "cyan")}.get(w.lower(), (w.lower(),))
+            alias = {"cyan": ("cyan", "blue"), "blue": ("blue", "cyan"), "purple": ("purple", "violet", "pink"),
+                     "pink": ("pink", "purple")}.get(w.lower(), (w.lower(),))
             g = next((x for x in ids.goals if (x.color or "").lower() in alias), None)
         return g
 
@@ -1049,16 +1345,26 @@ class Chain:
         by = cfg.get("by", "class")
         cmap = {**self.AUTOSORT_CLASS, **(cfg.get("map") or {})}
         self.pending, t0, done, failed, tried = None, time.time(), [], [], {}
-        sweeps, waiting = 0, False
+        sweeps, waiting, far = 0, False, set()     # far: goal IDs found out of reach (their bricks are skipped)
         self.set_chain(instruction=f"auto-sort all bricks by {by}", planner="auto-sort", status="running", steps=[])
         self.chat("system", f"Auto-sort by {by}: " + (", ".join(f"{k} -> {v}" for k, v in cmap.items()) if by == "class"
                   else "green -> green, blue -> cyan, the rest -> pink") + ". STOP ends it.")
+        far_g = [g for g in self.rig.ids.goals if not self._goal_reachable(g)]
+        if far_g:
+            far |= {g.id for g in far_g}
+            self.chat("robot", "Out of the arm's reach, please move closer: " + ", ".join(
+                f"{g.id} ({g.color}, {100 * float(np.hypot(*g.xyz[:2])):.0f} cm)" for g in far_g)
+                + ". Their bricks stay where they are.")
         self.publish(phase="running")
         self.stage("plan", status="ok", backend=self.backend("plan"), detail=f"auto-sort by {by} (no planner)")
         while True:
             ids = self.rig.ids
-            free = [b for b in ids.bricks if b.pickable and tried.get(b.source_id, 0) < 2]   # a second pass for misses
-            if not free and getattr(self.rig, "clusters", None) and sweeps < 3:
+            # a second pass for misses; never a brick already in a plate (09:42: B25, sorted earlier, was picked again,
+            # the script drops bricks inside plates from its list and the chain waited on it for minutes)
+            free = [b for b in ids.bricks if b.pickable and not b.in_goal and tried.get(b.id, 0) < 2]
+            # no sweeps through touching bricks here any more (owner 10:42 "what is going on with the sort": after
+            # the drops failed it ran the gripper through the arranged bricks 3x); the "separate" command still can
+            if False and not free and getattr(self.rig, "clusters", None) and sweeps < 3:
                 # touching bricks the worker can't grasp one by one: run through them, look again, go on
                 r = self.rig.separate()
                 sweeps += 1
@@ -1074,7 +1380,7 @@ class Chain:
                         self.chat("robot", "Table sorted; waiting for more bricks (STOP ends auto-sort).")
                         self.publish(phase="running")
                     waiting = True
-                    names = {x.source_id for x in ids.bricks if x.pickable}
+                    names = {x.id for x in ids.bricks if x.pickable}
                     tried = {k: v for k, v in tried.items() if k in names}
                     time.sleep(2.0)
                     continue
@@ -1084,6 +1390,10 @@ class Chain:
             pre = None
             if by == "colour":
                 g = self._goal_for(self.AUTOSORT_COLOUR.get((b.color or "").lower(), "pink"))
+                if g is not None and g.id in far:          # its plate is out of reach: leave the brick
+                    tried[b.id] = 2
+                    failed.append(f"{b.id}: {g.id} out of reach")
+                    continue
                 texts = [f"Pick up brick {b.id}", f"Drop off at goal object {g.id if g else '?'}"]
             else:
                 g = None
@@ -1100,8 +1410,9 @@ class Chain:
                     pre = None
                 if pre:                                     # decided from above: pick straight to its plate
                     g = self._goal_for(cmap.get(pre["label"], cmap.get("defect", "pink")))
+                    self._note_evidence(b.id, pre)
                     self.event("policy", "inspection", f"{b.id}: {pre['label']} (overhead) {pre['reason']}", pre)
-                    texts = [f"Pick up brick {b.id}", f"Drop off at goal object {g.id if g else '?'} ({pre['label']}, seen from above)"]
+                    texts = [f"Pick up brick {b.id}", self._why_text(b.id, g, pre["label"], "seen from above")]
             self._batch_base = 0
             self.set_chain(steps=[{"n": i + 1, "text": t, "status": "pending", "detail": "", "attempts": 0}
                                   for i, t in enumerate(texts)])
@@ -1111,14 +1422,14 @@ class Chain:
                     "goal_xyz": [float(v) for v in g.xyz[:3]] if g is not None else None, "params": {},
                     "steps": [1, 2] if g is not None else [1]}
             if by == "colour" and g is None:
-                tried[b.source_id] = 1
+                tried[b.id] = 1
                 failed.append(f"{b.id} (no plate for {b.color})")
                 continue
             r = self.pick(task)
             if not r["ok"]:
                 # out of the worker's reach: a second pass can't help (04:30: B1 was tried twice in a row, 4 s each)
                 reach = any(w in r["detail"] for w in ("out of the arm's reach", "unreachable"))
-                tried[b.source_id] = 2 if reach else tried.get(b.source_id, 0) + 1
+                tried[b.id] = 2 if reach else tried.get(b.id, 0) + 1
                 failed.append(f"{b.id}: {r['detail'][:80]}")
                 continue
             label = pre["label"] if pre else ""
@@ -1129,14 +1440,25 @@ class Chain:
                 if g is None:
                     g = next(iter(ids.goals), None)
                 steps = [dict(s) for s in self.state["chain"]["steps"]]
-                steps[2]["text"] = f"Drop off at goal object {g.id} ({label})"
+                where = "hand camera" if str(rep.get("early_exit") or "").endswith("hand camera") else "station"
+                steps[2]["text"] = self._why_text(b.id, g, label, f"seen at the {where}")
                 self.set_chain(steps=steps)
                 task = {**task, "skill": "place", "goal": g.id, "goal_source": g.source_id,
                         "goal_xyz": [float(v) for v in g.xyz[:3]], "steps": [3]}
+            if by == "class":
+                task["decision"] = {"by": "auto-sort class map", "label": label, "map": cmap,
+                                    "plate": cmap.get(label, cmap.get("defect", "pink"))}
+                gg = next((x for x in ids.goals if x.id == task.get("goal")), None)
+                self.chat("robot", self._why_text(b.id, gg, label, "seen from above" if pre else "inspected"))
             p = self.place(task)
+            if not p["ok"] and "out of reach" in str(p.get("detail", "")) and task.get("goal"):
+                if task["goal"] not in far:
+                    far.add(task["goal"])
+                    self.chat("robot", f"{task['goal']} is out of the arm's reach: please move it closer; I leave its "
+                                       "bricks where they are until then.")
             (done if p["ok"] else failed).append(f"{b.id}" + (f" {label}" if label else "") + f" -> {task['goal']}"
                                                  + ("" if p["ok"] else f" ({p['detail'][:60]})"))
-            tried[b.source_id] = 2                   # sorted (or its drop failed): not again
+            tried[b.id] = 2                   # sorted (or its drop failed): not again
         took = time.time() - t0
         self.set_chain(status="done")
         self.chat("robot", f"Auto-sort done in {took:.0f} s: {len(done)} sorted" + (f" ({', '.join(done)})" if done else "")
@@ -1235,6 +1557,7 @@ class Chain:
         self.stage("speech", status="active", detail=f"transcribing {seconds:.1f} s" + ("" if self.stt.model else " (loading the model first)"))
         try:
             text, took = self.stt.transcribe(path)
+            chipstat.record("speech-to-text (Parakeet TDT 0.6B)", 1000 * took, "CPU (onnxruntime)")
         except Exception as exc:
             log.exception("speech-to-text failed")
             self.stage("speech", status="error", detail=f"{type(exc).__name__}: {exc}")
@@ -1264,6 +1587,17 @@ class Handler(BaseHTTPRequestHandler):
         path, _, query = self.path.partition("?")
         if path == "/":
             return self.send(200, (HERE / "chain.html").read_bytes(), "text/html; charset=utf-8")
+        if path == "/api/chip":                        # what uses which part of the chip (src/chain/chipstat.py)
+            return self.send(200, ch.chip.snapshot())
+        if path == "/api/tts":                         # GET /api/tts?text=...: the sentence as a WAV (Kokoro)
+            from urllib.parse import parse_qs
+            from src.chain import tts as _tts
+            text = (parse_qs(query).get("text") or [""])[0][:400]
+            if not text or not _tts.installed():
+                return self.send(400 if not text else 501, {"error": "text= missing" if not text else "kokoro-onnx not installed"})
+            spk = ch.tts or getattr(ch, "_tts_api", None) or _tts.Speaker()
+            ch._tts_api = spk
+            return self.send(200, spk.wav(text), "audio/wav")
         if path == "/api/state":
             with ch.lock:
                 st = ch.state
@@ -1290,6 +1624,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, {"error": "bad json"})
         if self.path in ("/api/stop", "/api/estop"):
             ch.stop_flag = True
+            if ch.pending and ch.task is None:   # brickd 12-06: Stop also drops an open question, so the next message is a
+                ch.pending = None                # new instruction, not an answer appended to the old one (a B9 loop)
+                ch.set_chain(status="stopped")
+                ch.publish(phase="idle")
+                ch.chat("system", "Stopped. The open question is dropped; give a new instruction.")
             if hasattr(ch.rig, "halt"):
                 if getattr(ch.rig, "_teleop", None) is not None:
                     ch.rig._teleop.stop()
@@ -1410,6 +1749,8 @@ def main():
     ap.add_argument("--count", type=int, default=4)
     ap.add_argument("--planner", choices=["rules", "gemma", "auto"], default="rules")
     ap.add_argument("--speech", choices=["typed", "browser", "parakeet"], default="parakeet" if speech.installed() else "typed")
+    ap.add_argument("--tts", choices=["off", "kokoro"], default="off",
+                    help="speak the robot's chat lines on this machine (Kokoro, src/chain/tts.py)")
     ap.add_argument("--gemma-url", default=os.environ.get("GEMMA_BASE_URL", DEFAULT_URL))
     ap.add_argument("--pick-budget", type=int, default=250, help="control steps without a pickup before the watchdog acts")
     ap.add_argument("--out", type=Path, default=HERE.parents[1] / "runs" / "chain")
@@ -1438,12 +1779,17 @@ def main():
     ap.add_argument("--inspect-patchcore", default=None,
                     help="IK investigate: PatchCore OpenVINO model.xml or folder (+ calibration.json). Default: "
                          "IntelHack/so101-anomalib-inspection patchcore_v1")
+    ap.add_argument("--grasp-lower-mm", type=float, default=0.0,
+                    help="--rig sort: push the grasp's commanded gripper point this much lower below 6 cm (s4-low closed "
+                         "too high on the real arm: sag + elbow zero offset); the script's floor guard still applies")
     ap.add_argument("--residual-gain", type=float, default=0.6,
                     help="--rig sort: pull s4's grasp descent toward the brick centre (0 = off; real s4 grasps closed "
                          "12 mm short in x on average, centred in sim)")
     ap.add_argument("--sort-policy", default="s4",
                     help="--rig sort: the script's grasp/release checkpoint: s4, grabplus (~/so101-models/"
-                         "grabplus_latest, scripts/pull_grabplus.sh --intel) or a checkpoint folder; switchable on the page")
+                         "grabplus_latest, scripts/pull_grabplus.sh --intel), s4low (~/so101-models/s4low_latest, "
+                         "scripts/pull_grabplus.sh --model s4low --intel), xo (~/so101-models/xo_latest: XO navigates too) "
+                         "or a checkpoint folder; switchable on the page (also sort:xo-ik)")
     ap.add_argument("--sort-dir", default=None,
                     help="--rig sort: folder with smolvla_grasp_test.py and its helpers (default: home, as ~/sort_demo)")
     ap.add_argument("--sort-top", default=None, help="--rig sort-fake: the still top picture (1280x720)")

@@ -112,6 +112,7 @@ class TopGeometry:
         self._cam3d = cam3d if cam3d is not None else cam
         self.ref = ref_bgr
         self.drift = np.eye(3)
+        self.H_base = np.eye(3)        # rebased reference (top_rebase_*.json): new reference view -> the calibrated one
         self.drift_px, self.drift_inliers, self.drift_t = 0.0, 0, 0.0
         self.drift_every, self.max_shift = drift_every, max_shift
         self.drift_error = ""
@@ -126,6 +127,16 @@ class TopGeometry:
             if ref.is_file():
                 self.ref = cv2.imread(str(ref))
             self.source += f" + 3D camera {Path(path).name}"
+        # The camera was knocked further than the drift check allows (2026-12-06 ~08:40: 75 px): the newest
+        # top_rebase_*.json gives a new reference picture and the measured homography from it to the calibrated
+        # reference; the drift is then H_base @ (live -> new reference), so every calibration above stays valid.
+        for rb in sorted((ROOT / "configs/calibration").glob("top_rebase_*.json"))[-1:]:
+            r = json.loads(rb.read_text())
+            img = cv2.imread(str(ROOT / r["reference_image"]))
+            if img is not None:
+                self.ref, self.H_base = img, np.asarray(r["H_new_to_base"], float)
+                self.drift = self.H_base.copy()
+                self.source += f" + rebased {rb.name}"
         return self
 
     @property
@@ -151,7 +162,7 @@ class TopGeometry:
             if H is None or moved is None or moved > self.max_shift:
                 self.drift_error = f"top view does not match the reference (shift {moved} px, {inl} features): last drift kept"
             else:
-                self.drift, self.drift_px, self.drift_inliers, self.drift_error = H, moved, inl, ""
+                self.drift, self.drift_px, self.drift_inliers, self.drift_error = self.H_base @ H, moved, inl, ""
         return raw_rgb
 
     @classmethod
@@ -224,6 +235,8 @@ class BrickDetector:
         r = self.model.predict(rgb[:, :, ::-1], conf=self.conf, imgsz=640, agnostic_nms=True, device=self.device,
                                verbose=False, retina_masks=True)[0]
         self.last_ms = round((time.perf_counter() - t0) * 1000, 1)
+        from src.chain import chipstat
+        chipstat.record("brick segmentation (YOLO11n-seg)", self.last_ms, chipstat.dev_label(self.device))
         out = []
         if r.masks is None:
             return out

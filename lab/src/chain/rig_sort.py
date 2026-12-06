@@ -45,6 +45,7 @@ import numpy as np
 log = logging.getLogger("chain.sort")
 
 PLATE_OF = {"green": "green", "pink": "pink", "cyan": "cyan", "blue": "cyan"}     # chain colour -> script plate colour
+GHOST_S = 20.0             # brickd 12-06: a brick out of sight is kept (hidden) this long, then dropped from the planner's IDs
 STILL_WORLD_S = 1.0                                                               # world refresh while idle
 
 
@@ -60,6 +61,14 @@ class SortError(_rig_error_base()):
     """A failed attempt the chain handles like any rig error (the watchdog, then Gemma, decide what's next)."""
 
 
+def already_there(cmd, target, tol=2.0) -> bool:
+    """A move to where the arm already is (every joint within tol ticks, 0.2 deg): nothing to do."""
+    try:
+        return cmd is not None and float(np.abs(np.asarray(target, float) - np.asarray(cmd, float)).max()) <= tol
+    except (TypeError, ValueError):
+        return False
+
+
 LOST_AFTER_S = 5.0     # a missed brick not seen again near its place this long: give up on it (was 15 s: 04:29 the
                        # run stood 15 s after every miss that pushed the brick away; the script looks ~1 per second)
 
@@ -68,15 +77,50 @@ class _Stop(BaseException):
     pass
 
 
+class _HandFound(Exception):
+    """The hand camera already saw a confirmed mark: skip the station turns."""
+
+
 # Grasp/release checkpoints the sort script can run (its `-c`; checkpoint_path accepts a short name or a folder).
 # GRAB+ (2026-12-06): s4 trained on with 1x2 / 1x4 / 2x2 plates, bricks on their side, everywhere the arm reaches and
 # tight spots (Modal run sk1_grabplus_all_s4init_26k), same inputs, outputs and prompts as s4. Sim grid eval, same
-# 108 trials: grasp 78 % vs s4 43 % (step 10000). Not tried on the real arm yet.
-CHECKPOINTS = {"s4": ("s4", "s4"), "grabplus": ("~/so101-models/grabplus_latest", "GRAB+")}
+# 108 trials: grasp 78 % vs s4 43 % (step 10000).
+# s4-low (2026-12-06): s4 finetuned 10k steps on a calm teacher (low grasp, one straight 0.10 m/s descent, jaws closed
+# over a 0.5 s ramp, release at rim + 8 cm; Modal run s4low_v1_s4init_10k), same inputs, outputs and prompts as s4.
+# Cheap grid (48 trials): grasp 69 % / placed 44 % vs GRAB+ 10k 71 / 35, s4 31 / 25.
+# XO (2026-12-06): s4 trained on all four pieces (nav_pick, grasp, nav_place, release) with the hand camera AND the
+# canonical z=0 top-down view carrying a green X on the brick / blue O on the target (Modal run
+# sk1_xo_realcam_s4init_30k). The policy that does "more" of the task: `sort:xo` lets it navigate too (see "XO" below);
+# `sort:xo-ik` keeps the IK approach and carry and uses only its grasp and release. Sim grid: navigating itself grasp
+# 32 % / placed 8 % (nav 22 mm off the X, 35 mm off the O); grasp/release only 62 % / 22 %.
+CHECKPOINTS = {"s4": ("s4", "s4"), "grabplus": ("~/so101-models/grabplus_latest", "GRAB+"),
+               "s4low": ("~/so101-models/s4low_latest", "s4-low"), "xo": ("~/so101-models/xo_latest", "XO")}
+PULL = {k: f"scripts/pull_grabplus.sh --model {k} --intel" for k in ("grabplus", "s4low", "xo")}
+
+# ---- XO on the real arm: what its training data did (src/data/gen_skill_segments.py, src/data/skill_eval.py) -------
+XO_PROMPTS = {"nav_pick": "move above the brick at the green crosshair", "grasp": "grasp the brick below the gripper",
+              "nav_place": "carry the brick above the blue-circled bin", "release": "release the brick into the box"}
+XO_HOME_M100 = np.array([-18.5, -97.0, 98.4, 63.2, -7.2])  # nav_pick's start: the real Build home REAL_HOME_RAD (80 %
+                                                         # of its data; ~the rest pose), shoulder 3 off its stop
+XO_OPEN_M100 = 32.4                                       # jaws at grasp_open 0.45 rad (the script's SIM_GRIP_START)
+XO_SETTLE_EPS, XO_SETTLE_N, XO_MIN_NAV, XO_MAX_NAV = .004, 8, 15, 240   # skill_eval's end rule for a nav piece (rad)
+XO_TOUCHUP_PICK = 0.020    # m: nav_pick ended further than this from the s4 start (xy): IK finishes it (the grasp's
+                           # data started up to 2 cm off)
+XO_TOUCHUP_PLACE = 0.030   # m: nav_place further than this from the drop spot: IK finishes it (release drift cut: 7 cm)
+XO_MAX_STEP_DEG = 3.0      # per 30 Hz step while XO navigates (the script's own limit is 4)
 
 
 def ckpt_label(ckpt: str) -> str:
-    return next((lab for c, lab in CHECKPOINTS.values() if c == ckpt), Path(ckpt).name)
+    """The model's short name; a checkpoint folder given by path is named by its family (s4low_* -> s4-low)."""
+    lab = next((lab for c, lab in CHECKPOINTS.values() if c == ckpt), None)
+    return lab or next((CHECKPOINTS[k][1] for k in ("s4low", "grabplus") if k in str(ckpt)),
+                       "XO" if is_xo(ckpt) else Path(ckpt).name)
+
+
+def is_xo(ckpt) -> bool:
+    n = Path(str(ckpt)).expanduser()
+    n = (n.resolve() if n.is_symlink() else n).name if n.exists() else n.name
+    return str(ckpt) == CHECKPOINTS["xo"][0] or n.startswith(("xo_", "sk1_xo")) or "_xo_" in n
 
 
 class SortRig:
@@ -90,16 +134,27 @@ class SortRig:
     def __init__(self, on_step, *, script_dir: str | None = None, fake: bool = False, extra=(), device: str = "xpu",
                  top_still: str | None = None, hand_still: str | None = None,
                  inspect_cls: str | None = None, inspect_patchcore: str | None = None, detector_device: str = "auto",
-                 inspect_device: str = "auto", residual_gain: float = 0.6, checkpoint: str = "s4"):
+                 inspect_device: str = "auto", residual_gain: float = 0.6, checkpoint: str = "s4",
+                 grasp_lower_mm: float = 0.0):
         self.on_step = on_step
         # the grasp/release checkpoint the script loads (`-c`): "s4", "grabplus" (~/so101-models/grabplus_latest,
         # scripts/pull_grabplus.sh) or a folder with config.json
         self.checkpoint = CHECKPOINTS.get(checkpoint, (checkpoint,))[0]
-        # Grasp residual (2026-12-06): 42 real s4 grasps closed 12 mm short in x on average (hits and misses alike;
+        self.xo_nav = is_xo(self.checkpoint)  # XO navigates itself (sort:xo); False = IK nav, XO grasp/release (xo-ik)
+        self._xo_src = self._xo_dst = None    # m: where XO's X (brick) / O (drop spot) go in its top view
+        self._xo_pick_done = False            # nav_pick done: the script's move to plan['start'] + hold_at are skipped
+        self._xo_carry = None                 # the carry_and_release frame whose waypoint moves XO replaced
+        self._xo_ik = None
+        self.xo_stats: list = []              # per nav piece: steps, error, touch-up        # Grasp residual (2026-12-06): 42 real s4 grasps closed 12 mm short in x on average (hits and misses alike;
         # in sim s4 closes centred, so it is a sim-to-real offset); misses add 9-15 mm of spread. Below RES_Z_ON the
         # commanded gripper point is pulled toward the brick centre the script chose (its map: fitted to where
         # operators closed the gripper) by gain * weight(z).
         self.residual_gain = float(residual_gain)
+        # Grasp deeper (owner 2026-12-06 09:00, s4-low: "just doesn't grab low enough"): the script's FK says it closes
+        # at 0.3 cm, but the loaded arm sags 3-5 mm and the elbow zero is ~5 deg off, so the jaws close higher than the
+        # model thinks. Below RES_Z_ON the commanded gripper point of a grasp chunk goes down by up to this much
+        # (full below RES_Z_FULL); the script's floor guard still holds it above the table.
+        self.grasp_lower = float(grasp_lower_mm) / 1000.0
         self.survey = False                  # owner 02:40: skip the turn-away survey pose between bricks (--no-survey)
         self._scanned = False                # owner 04:20: ... but look once from the survey pose at the start
         self._plate_mem: dict = {}           # colour -> the script's raw plate (hull in the top image), last seen
@@ -111,7 +166,10 @@ class SortRig:
         self.detector_device, self.inspect_device = detector_device, inspect_device
         # s4 as an OpenVINO IR on the iGPU, f16 (51 ms per chunk vs 143 ms PyTorch XPU; docs/bench), as ~/sort_demo
         # does; read by the script's Policy at load. Set SO101_POLICY_BACKEND=torch before starting to go back.
-        for k, v in (("SO101_POLICY_BACKEND", "openvino"), ("SO101_OV_DEVICE", "GPU"), ("SO101_OV_PRECISION", "f16")):
+        # f32, not f16: the GRAB+ 10k IR (~/so101-models/grabplus10k_ov, export.json) on the GPU at f16 gives actions off
+        # by up to 4.5 (f32: 0.002; openvino#40374), so a checkpoint folder with an openvino/ IR ran garbage silently.
+        # (A folder without an IR, e.g. grabplus_latest / s4low_latest / xo_latest, runs PyTorch XPU bf16 as before.)
+        for k, v in (("SO101_POLICY_BACKEND", "openvino"), ("SO101_OV_DEVICE", "GPU"), ("SO101_OV_PRECISION", "f32")):
             os.environ.setdefault(k, v)
         self.inspect_paths = (inspect_cls, inspect_patchcore)
         # "yolo": the 3-class demo (the classifier alone: circle / cross / clean; PatchCore shown, not deciding);
@@ -147,6 +205,8 @@ class SortRig:
         self._names: dict[str, tuple] = {}   # stable brick names: name -> (colour, xy)
         self._n = 0
         self._last_world = 0.0
+        self._ghost_t: dict = {}                 # source name -> when it went out of sight (GHOST_S)
+        self._nb_max = 0                         # highest B# handed out
         self.ids = None
         self.overlay = None
         self.arm = None
@@ -181,6 +241,8 @@ class SortRig:
         g, rig = self.g, self
         self._orig_find = self.iks.find_bricks
         self.iks.find_bricks = self._find_bricks
+        self._orig_plan_start = self.iks.plan_start
+        self.iks.plan_start = self._plan_start
         g.print = self._print                                    # the module's own print (all its output)
         g.signal = types.SimpleNamespace(signal=lambda *a: None, SIGHUP=1)   # main() runs off the main thread
 
@@ -203,6 +265,7 @@ class SortRig:
         def policy(path, device, cal):                           # load once, keep across main() restarts
             if path not in cache:
                 cache[path] = rig._wrap_policy(Policy(path, device, cal))
+            rig._pol = cache[path]
             return cache[path]
         g.Policy = policy
         Arm = g.ss.Arm
@@ -211,6 +274,30 @@ class SortRig:
             def __init__(self, a):
                 super().__init__(a)
                 rig.arm = self
+
+            def move(self, target_ticks, seconds, max_step_deg=None):     # XO: its own nav instead of IK moves
+                f = sys._getframe(1)
+                if rig._xo_move_hook(self, target_ticks, f):
+                    return None
+                # owner 12-06 08:35 ("why go home between two bricks"): after a drop-off the script asks three times
+                # for the loading pose, twice while already there (the --no-survey wait and "up in front first"
+                # before the next brick); each still took its full 1.5-1.8 s of min-jerk steps to the same spot
+                if already_there(self.cmd, target_ticks):
+                    return None
+                out = super().move(target_ticks, seconds, max_step_deg)
+                rig._after_move(self, target_ticks, f)
+                return out
+
+            def hold_at(self, target_ticks, *a, **k):
+                if rig._xo_hold_hook(target_ticks, sys._getframe(1)):
+                    return self.cmd.copy()
+                return super().hold_at(target_ticks, *a, **k)
+
+            def present(self):                                   # every reading the script takes, kept for the twin
+                t = super().present()
+                rig._present = (np.asarray(t, float).copy(), time.time())
+                return t
+        rig._start_twin_feed()
         if self.fake:
             self._install_fakes()
             FakeP = g.Policy
@@ -220,12 +307,28 @@ class SortRig:
         Cams = g.Cameras
 
         class CapturedCams(Cams):                                # the script's cameras, for the inspection
+            # Owner 10:07 "camera just hung itself again and with that the whole tracking state": STOP ends main(),
+            # whose cleanup closed the cameras; the live stream and the tracker then sat on the last picture until
+            # the next task restarted the script. Now one camera object for the whole run: the next main() gets the
+            # same open cameras back and close() leaves them running (the process exit frees them).
+            def __new__(cls, *a, **k):
+                live = rig.cams
+                if live is not None and getattr(live, "_alive", False):
+                    return live
+                return super().__new__(cls)
+
             def __init__(self, *a, **k):
+                if getattr(self, "_alive", False):
+                    return
                 # the overhead D415 at 1920x1080 + depth; the script still gets its 1280x720 (topcam_hires)
                 from src.chain.topcam_hires import patched_pipeline
                 with patched_pipeline(rig._on_hires):
                     super().__init__(*a, **k)
+                self._alive = True
                 rig.cams = self
+
+            def close(self):
+                pass
 
             def grab(self, *a, **k):                             # every picture the script takes reaches the page
                 top, hand = super().grab(*a, **k)
@@ -369,6 +472,18 @@ class SortRig:
                 with self.cond:
                     self.outcome.setdefault("ended", True)
                     self.cond.notify_all()
+                if self.stop and not self.estop and not self.fake:
+                    threading.Thread(target=resume, args=(threading.current_thread(),), daemon=True).start()
+
+        def resume(ended):
+            """After a STOP (not an e-stop) the script waits again, parked, so the table keeps being scanned: the
+            planner's bricks come from its finder (owner 10:22: "does it not continuously rescan the scene?")."""
+            time.sleep(2.0)
+            if self.thread is ended and not ended.is_alive() and not self.estop:
+                with self.cond:
+                    self.outcome = {}
+                self._print("[chain] stopped: the sort demo waits again (arm parked), the table keeps being scanned")
+                self._start()
         self.stop = False
         self._stop_sent = False
         self.thread = threading.Thread(target=run, daemon=True, name="sort-demo")
@@ -379,14 +494,31 @@ class SortRig:
 
     def _wrap_policy(self, pol):
         orig = pol.chunk
+        # XO sees the top camera too, so the script's Policy takes it for a real-data policy (`sim = not top and ...`:
+        # no radians conversion, 25 actions, "pick up the ..." prompts). It is sim-trained like s4: same convention.
+        xo = bool(getattr(pol, "keys", [None])[0]) and getattr(pol, "hw", {}).get(pol.keys[1]) == (192, 256)
+        if xo:
+            pol.sim, pol.xo = True, True
+
+        from src.chain import chipstat
+        pdev = "GPU (OpenVINO)" if getattr(pol, "ov", None) is not None else chipstat.dev_label(getattr(pol, "device", ""))
+        pname = f"grasp policy ({ckpt_label(self.checkpoint)}, SmolVLA)"
 
         def chunk(top, hand, state, prompt):
-            acts = orig(top, hand, state, prompt)
+            if xo:                                                # its top input: the canonical view + X / O
+                top = self._xo_top(top, prompt)
+            with chipstat.timed(pname, pdev):
+                acts = orig(top, hand, state, prompt)
             if "grasp" in str(prompt) and self.residual_gain > 0 and self._target_xy is not None and self.arm is not None:
                 try:
                     acts = self._residual(np.array(acts, float))
                 except Exception:
                     log.exception("grasp residual")
+            if "grasp" in str(prompt) and self.grasp_lower > 0 and self.arm is not None:
+                try:
+                    acts = self._lower(np.array(acts, float))
+                except Exception:
+                    log.exception("grasp lower")
             return acts
         pol.chunk = chunk
         return pol
@@ -432,6 +564,366 @@ class SortRig:
             self._print(f"[chain] grasp residual: {len(shifts)} actions nudged toward the brick centre, mean "
                         f"{np.mean(shifts):.1f} mm, max {np.max(shifts):.1f} mm")
         return acts
+
+    # ---- XO: the policy navigates too (sort:xo) ------------------------------------------------------------------
+    # The script stays as it is; its IK moves are taken over where XO's data had a nav piece:
+    #   main(): arm.move(plan['high'])   -> to the Build home (jaws open), then XO nav_pick with the X on the brick
+    #           (prompt "move above the brick at the green crosshair") until its commands settle; IK finishes it only
+    #           if it ends > XO_TOUCHUP_PICK off the s4 start or goes too low. The following move to plan['start']
+    #           and hold_at are skipped. Then the script's own grasp loop runs XO (s4's grasp prompt, X still drawn).
+    #   carry_and_release(): the three IK waypoint moves -> XO nav_place from the station (the inspection leaves the
+    #           arm there in XO mode, as in the data) with the O on the drop spot; IK finishes it beyond
+    #           XO_TOUCHUP_PLACE. Then the script's own release loop runs XO (O drawn).
+    # The top input is the canonical z=0 top-down view of the live frame (docs/TOPDOWN_CONVENTION.md: the training-
+    # convention camera + the measured drift), X / O at the target's xy, 256x256 INTER_AREA + JPEG q90 as in training.
+    def _xo_top(self, raw, prompt):
+        from src.sim.real_align import (TOPDOWN_SIZE, annotate_top_source_goal, load_top_camera, topdown_H_raw,
+                                        world_to_topdown_pixel)
+        geom = getattr(getattr(self, "_fits", None), "geom", None)
+        if geom is not None:
+            H = topdown_H_raw(geom._cam, 0.0) @ geom.drift
+        else:
+            if getattr(self, "_xo_H", None) is None:
+                self._xo_H = topdown_H_raw(load_top_camera(), 0.0)
+            H = self._xo_H
+        td = cv2.warpPerspective(np.ascontiguousarray(raw), H, (TOPDOWN_SIZE, TOPDOWN_SIZE))
+        pick = prompt in (XO_PROMPTS["nav_pick"], XO_PROMPTS["grasp"])
+        src, dst = (self._xo_src, None) if pick else (None, self._xo_dst)
+        td = annotate_top_source_goal(td, src_uv=None if src is None else world_to_topdown_pixel(src),
+                                      dst_uv=None if dst is None else world_to_topdown_pixel(dst))
+        self._frames["xo_top"] = td
+        small = cv2.resize(td, (256, 256), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", np.ascontiguousarray(small[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 90])
+        return cv2.imdecode(buf, cv2.IMREAD_COLOR)[..., ::-1].copy() if ok else small
+
+    def _xo_move_hook(self, arm, target, f) -> bool:
+        """True = this move of the script was done by XO instead (see above)."""
+        if not self.xo_nav or self.fake or self.stop or getattr(self, "_pol", None) is None:
+            return False
+        try:
+            name = f.f_code.co_name
+            if name == "main":
+                plan = f.f_locals.get("plan")
+                if isinstance(plan, dict):
+                    if target is plan.get("high"):
+                        self._xo_nav_pick(arm, plan)
+                        return True
+                    if target is plan.get("start") and self._xo_pick_done:
+                        return True
+            elif name == "carry_and_release" and "pnt" in f.f_locals and "how" not in f.f_locals:
+                if self._fake_plate is not None:              # the empty carry after a table placement: IK
+                    return False
+                if self._xo_carry is f:                       # 2nd / 3rd waypoint: XO already carried it
+                    return True
+                plate, carry = f.f_locals.get("plate"), f.f_locals.get("carry")
+                if plate is None or carry is None:
+                    return False
+                self._xo_carry = f
+                self._xo_nav_place(arm, np.asarray(plate["xy"], float), float(carry))
+                return True
+        except (KeyboardInterrupt, _Stop):
+            raise
+        except Exception:
+            log.exception("XO nav: the script's IK move instead")
+            self._print("[chain] XO nav failed (see the log): the script's IK move instead")
+        return False
+
+    def _xo_hold_hook(self, target, f) -> bool:
+        if self.xo_nav and not self.fake and self._xo_pick_done and f.f_code.co_name == "main":
+            plan = f.f_locals.get("plan")
+            if isinstance(plan, dict) and target is plan.get("start"):
+                self._xo_pick_done = False
+                return True
+        return False
+
+    def _xo_settled(self, hist) -> bool:
+        if len(hist) < max(XO_MIN_NAV, XO_SETTLE_N):
+            return False
+        return float(np.max(np.abs(np.diff(np.asarray(hist[-XO_SETTLE_N:]), axis=0)))) < XO_SETTLE_EPS
+
+    def _xo_run(self, arm, prompt, grip_ticks, abort):
+        """One nav piece: XO chunks (20 actions at 30 Hz), the gripper held at grip_ticks, every step through the
+        script's safety filter, until the commands settle (skill_eval's rule), XO_MAX_NAV steps, or abort(xyz)."""
+        pol, hz = self._pol, 30.0
+        hist, steps, lat = [], 0, []
+        while steps < XO_MAX_NAV:
+            self._check_stop()
+            top, hand = self.cams.grab()
+            state = arm.kin.ticks_to_m100(arm.present())
+            t0 = time.time()
+            acts = np.asarray(pol.chunk(top, hand, state, prompt), float)
+            lat.append(time.time() - t0)
+            for x in acts[:20]:
+                tick0 = time.time()
+                t = np.asarray(arm.kin.m100_to_ticks(x), float)
+                t[5] = grip_ticks
+                safe, floor = arm.kin.filter_safe_ticks(arm.cmd, t, XO_MAX_STEP_DEG)
+                arm.bus.write_goal_positions_ticks(safe)
+                arm.cmd = safe
+                steps += 1
+                hist.append(np.asarray(self.g.m100_to_sim(arm.kin.ticks_to_m100(safe), pol.cal), float)[:5])
+                if floor or abort(arm.kin.fk_xyz(np.asarray(arm.present(), float))):
+                    return steps, "too low" if not floor else "floor guard", lat
+                if self._xo_settled(hist):
+                    return steps, "settled", lat
+                if steps >= XO_MAX_NAV:
+                    break
+                time.sleep(max(0.0, 1.0 / hz - (time.time() - tick0)))
+        return steps, f"{XO_MAX_NAV} steps", lat
+
+    def _xo_report(self, piece, steps, why, lat, err_mm, dz_mm, touch):
+        rec = {"t": round(time.time(), 1), "piece": piece, "steps": steps, "end": why, "err_mm": round(err_mm, 1),
+               "dz_mm": round(dz_mm, 1), "touch_up": touch, "chunk_s": round(float(np.mean(lat or [0])), 2)}
+        self.xo_stats.append(rec)
+        del self.xo_stats[:-50]
+        self._print(f"[chain] XO {piece}: {steps} steps ({why}), ended {err_mm:.0f} mm off the target, height "
+                    f"{dz_mm:+.0f} mm; {'IK touch-up' if touch else 'no touch-up'}; {rec['chunk_s']:.2f} s per chunk")
+
+    def _xo_nav_pick(self, arm, plan):
+        self._xo_carry, self._xo_pick_done = None, False
+        tgt = np.asarray(plan["target"], float)                # the s4 start: 5.5 cm over the brick's top
+        self._xo_src = tgt[:2].copy()
+        self.phase = "XO nav_pick: to its start pose (the Build home), jaws open"
+        home = np.asarray(arm.kin.m100_to_ticks(np.r_[XO_HOME_M100, XO_OPEN_M100]), float)
+        arm.move(home, 2.5)
+        self.phase = f"XO nav_pick: to the X at {np.round(100 * tgt[:2], 1)} cm"
+        steps, why, lat = self._xo_run(arm, XO_PROMPTS["nav_pick"], home[5], lambda p: p[2] < tgt[2] - 0.03)
+        here = arm.kin.fk_xyz(np.asarray(arm.present(), float))
+        err, dz = 1000 * float(np.linalg.norm(here[:2] - tgt[:2])), 1000 * float(here[2] - tgt[2])
+        touch = why not in ("settled", f"{XO_MAX_NAV} steps") or err > 1000 * XO_TOUCHUP_PICK or abs(dz) > 25
+        self._xo_report("nav_pick", steps, why, lat, err, dz, touch)
+        if touch:
+            up = np.asarray(plan["high"], float).copy()
+            up[5] = arm.cmd[5]
+            arm.move(up, 1.0)
+            arm.move(plan["start"], 1.0)
+            arm.hold_at(plan["start"], tries=2)
+        self._xo_pick_done = True
+
+    def _xo_nav_place(self, arm, dst, carry):
+        self._xo_dst = dst.copy()
+        grip = float(arm.cmd[5])                               # still closed on the brick
+        self.phase = f"XO nav_place: to the O at {np.round(100 * dst, 1)} cm"
+        steps, why, lat = self._xo_run(arm, XO_PROMPTS["nav_place"], grip, lambda p: p[2] < 0.04)
+        here = arm.kin.fk_xyz(np.asarray(arm.present(), float))
+        err, dz = 1000 * float(np.linalg.norm(here[:2] - dst)), 1000 * float(here[2] - carry)
+        touch = why not in ("settled", f"{XO_MAX_NAV} steps") or err > 1000 * XO_TOUCHUP_PLACE
+        self._xo_report("nav_place", steps, why, lat, err, dz, touch)
+        if touch:                                              # up first, then over the drop spot (the script's IK)
+            if self._xo_ik is None:
+                self._xo_ik = self.iks.IK(arm.kin)
+            q = arm.cmd.copy()
+            for pnt in (np.r_[here[:2], max(carry, here[2])], np.r_[dst, carry]):
+                nq, _ = self._xo_ik.solve(pnt, None, q, vertical=0.008)
+                nq[5] = grip
+                arm.move(nq, 1.2)
+                q = nq
+
+    def _lower(self, acts):
+        """Grasp deeper: per action below RES_Z_ON, one damped least-squares step on the script's arm model moves the
+        gripper frame down by grasp_lower * w(z) (w as the residual's); xy, tool direction (first order), gripper as
+        the policy asked."""
+        import mujoco as mj
+        kin = self.arm.kin
+        if self._res_ik is None:
+            self._res_ik = self.iks.IK(kin)
+        ik = self._res_ik
+        idx = ik.vidx[:5]
+        jp, jr = np.zeros((3, ik.m.nv)), np.zeros((3, ik.m.nv))
+        n = 0
+        for i, a in enumerate(acts):
+            t = kin.m100_to_ticks(a)
+            p, _ = ik.pose(t)
+            w = float(np.clip((self.RES_Z_ON - p[2]) / (self.RES_Z_ON - self.RES_Z_FULL), 0.0, 1.0))
+            if w <= 0:
+                continue
+            # never below GRASP_FLOOR_Z (09:18: commands to -0.76 cm pressed the jaws into the table, measured stayed at
+            # -0.45 cm, and the loaded arm then stalled in the lift: 0.8-2.2 cm up, counted as missed)
+            dz = max(-self.grasp_lower * w, min(0.0, self.GRASP_FLOOR_Z - p[2]))
+            if dz >= -5e-4:
+                continue
+            dp = np.array([0.0, 0.0, dz])
+            mj.mj_jacSite(ik.m, ik.d, jp, jr, ik.site)
+            J = jp[:, idx]
+            dq = J.T @ np.linalg.solve(J @ J.T + 1e-4 * np.eye(3), dp)
+            t2 = np.asarray(t, float).copy()
+            t2[:5] += dq * 4096.0 / (2 * np.pi)
+            m2 = np.asarray(kin.ticks_to_m100(t2), float)
+            m2[5] = a[5]
+            acts[i] = m2
+            n += 1
+        if n:
+            self._print(f"[chain] grasp {1000 * self.grasp_lower:.0f} mm deeper: {n} actions lowered")
+        return acts
+
+    TRACK_M, TRACK_FLICKER_M = 0.04, 0.015   # m: a brick keeps its ID across looks within these distances
+    TRACK_REACH = 0.46        # m: tracker bricks further from the base are not named or planned
+    LIFT_IN = 0.25            # a stalled lift far out pulls the brick this fraction toward the base while lifting
+    FALLBACK_S = 10.0         # s: the tracker hands a brick the script does not see to it for at most this long per
+                              # task (steady position, never one in a plate); 10:57 B6, an arch by the parked arm,
+                              # was never seen by the script's finder without it
+    GRASP_FLOOR_Z = -0.003    # m (FK gripper frame): grasp-deeper never commands below this (table contact ~ -0.0045)
+    EDGE_OK_MM, EDGE_MAX_TILT = 6.0, 40.0     # an edge start: this close to the target, the tool at most this tilted
+
+    def _plan_start(self, ik, brick, sim, seed_ticks, offset=(0., 0.), shift=(0., 0.), brick_height=None, above=0.06):
+        """The script's start above the brick (ik_start.plan_start: tool straight down, jaws across the brick), and
+        where that misses by more than 8 mm (near the edge of the reach; the script gives up above 10 mm, owner 09:15:
+        "less of a wuss with bricks close to the edge") the same heights again with less weight on a vertical tool,
+        then with free jaw rotation: the first start within EDGE_OK_MM with the tool <= EDGE_MAX_TILT is used."""
+        kw = {} if brick_height is None else {"brick_height": brick_height}
+        plan = self._orig_plan_start(ik, brick, sim, seed_ticks, offset, shift, above=above, **kw)
+        if plan["err_mm"] <= 8.0 or not sim:
+            return plan
+        iks = self.iks
+        bh = brick_height if brick_height is not None else iks.BRICK_HEIGHT
+        xy = np.asarray(brick["xy"], float) + np.asarray(shift, float) + np.asarray(offset, float)
+        yaw = brick["yaw"]
+        jaws = [np.array([-np.sin(yaw), np.cos(yaw), 0.])]
+        if brick.get("shape") == "2x2":
+            jaws.append(np.array([np.cos(yaw), np.sin(yaw), 0.]))
+        best = None
+        for vertical in (0.05, 0.025, 0.01):
+            for jaw_set in (jaws, [None]):
+                for z in [bh + iks.SIM_HOVER - d for d in (0.0, 0.01, 0.02, 0.03)]:
+                    target = np.r_[xy, z]
+                    for jaw in jaw_set:
+                        start, info = ik.solve(target, jaw, seed_ticks, vertical=vertical)
+                        if info["tilt_deg"] > self.EDGE_MAX_TILT:
+                            continue
+                        if best is None or info["err_mm"] < best[2]["err_mm"]:
+                            best = (target, start, info, vertical, jaw is None)
+                    if best is not None and best[2]["err_mm"] <= self.EDGE_OK_MM:
+                        break
+                if best is not None and best[2]["err_mm"] <= self.EDGE_OK_MM:
+                    break
+            if best is not None and best[2]["err_mm"] <= self.EDGE_OK_MM:
+                break
+        if best is None or best[2]["err_mm"] >= plan["err_mm"]:
+            return plan
+        target, start, info, vertical, free_jaw = best
+        for up in (above, 0.045, 0.03, 0.02):
+            high, info_high = min((ik.solve(target + [0, 0, up], None, sd, vertical=0.02) for sd in (start, seed_ticks)),
+                                  key=lambda r: r[1]["err_mm"])
+            if info_high["err_mm"] < 4:
+                break
+        high[4] = start[4]
+        start[5] = high[5] = seed_ticks[5]
+        _, R = ik.pose(start)
+        self._print(f"[chain] edge of the reach: start {plan['err_mm']:.0f} mm off with the tool down -> "
+                    f"{info['err_mm']:.1f} mm with the tool {info['tilt_deg']:.0f} deg tilted"
+                    + (", jaws free" if free_jaw else ""))
+        return dict(plan, target=target, start=start, high=high, err_mm=info["err_mm"], tilt_deg=info["tilt_deg"],
+                    high_err_mm=info_high["err_mm"], high_cm=up * 100, jaw=R[:, 2].copy())
+
+    def _after_move(self, arm, target, f):
+        """The script's lift after a grasp (main(): `up`, 6 cm, 0.8 s) is judged right after the move returns, by the
+        MEASURED height (> 2.5 cm = got it). 08:58: a 1x2 held at 9 read 1.5 / 2.1 cm because the loaded arm was still
+        on its way; 09:59: a 2x4 31.8 cm out (tool 17 deg tilted) went up ~1 cm and sank back to 2.4 cm (owner: "lifted
+        1 cm then bumped into the ground"): far out with a brick the shoulder runs out of torque (60 % limit, owner:
+        keep the force low). So: wait for the arm; still low with the jaws on something -> lift while pulling the brick
+        LIFT_IN toward the base (less shoulder torque), then push the command past the target; every low lift logs its
+        height trace."""
+        if self.fake or f.f_code.co_name != "main" or target is not f.f_locals.get("up"):
+            return
+        g = self.g
+        goal = float(arm.kin.fk_xyz(np.asarray(target, float))[2])
+        want = min(goal - 0.01, 0.035)
+        trace = []
+
+        def z_now():
+            z = float(arm.kin.fk_xyz(np.asarray(arm.present(), float))[2])
+            trace.append(round(100 * z, 1))
+            return z
+
+        def wait(s):
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < s:
+                if z_now() >= want:
+                    time.sleep(0.25)              # and still up a moment later (09:59: it rose, then sank back)
+                    if z_now() >= want:
+                        return True
+                time.sleep(0.05)
+            return False
+
+        if wait(1.5):
+            return
+        grip = float(arm.kin.ticks_to_m100(arm.present())[5])
+        holding = g.GRIP_HOLDING <= grip <= g.GRIP_ON_BRICK
+        how = []
+        if holding:
+            here = arm.kin.fk_xyz(np.asarray(arm.cmd, float))
+            xy = np.asarray(here[:2], float) * (1.0 - self.LIFT_IN)
+            if self._xo_ik is None:
+                self._xo_ik = self.iks.IK(arm.kin)
+            q, info = self._xo_ik.solve(np.r_[xy, 0.06], None, arm.cmd, vertical=0.02)
+            if info["err_mm"] < 10:
+                q[5] = arm.cmd[5]
+                arm.move(q, 1.2)
+                how.append(f"lifted while pulling in to {np.round(100 * xy, 1)} cm")
+                target = q
+                if wait(1.0):
+                    self._print(f"[chain] the lift stalled at {trace[0]} cm far out: {how[0]}, now {trace[-1]} cm up "
+                                f"(trace {trace[::4]})")
+                    return
+        cmd = np.asarray(target, float).copy()
+        for _ in range(4):
+            err = np.asarray(target, float)[:4] - np.asarray(arm.present(), float)[:4]
+            cmd[:4] = cmd[:4] + np.clip(err, -60.0, 60.0)
+            cmd[5] = arm.cmd[5]
+            arm.move(cmd, 0.4)
+            if wait(0.4):
+                break
+        how.append("pushed the command past it")
+        self._print(f"[chain] the lift stalled low (gripper {grip:.0f}{', holding' if holding else ''}): "
+                    f"{'; '.join(how)}; now {trace[-1]} cm up (trace {trace[::4]})")
+
+    def live_now(self) -> dict:
+        """The newest overhead (1280x720) and hand pictures, straight from the camera readers (30 fps), for the page's
+        live streams; the script's own grabs come only every 0.3-0.5 s."""
+        out = {}
+        cams = self.cams
+        if cams is None:
+            return out
+        pipe = getattr(cams, "pipe", None)
+        if hasattr(pipe, "newest"):
+            top = pipe.newest()
+            if top is not None:
+                out["top"] = top
+        lat = getattr(cams, "latest", None)
+        if isinstance(lat, tuple) and lat and lat[0] is not None:
+            src, rgb = getattr(self, "_live_hand", (None, None))
+            if src is not lat[0]:                             # convert each new hand frame once
+                rgb = cv2.cvtColor(lat[0], cv2.COLOR_BGR2RGB)
+                self._live_hand = (lat[0], rgb)
+            out["wrist"] = rgb
+        return out
+
+    def _hand_view(self, colour):
+        """The held brick in the hand camera (owner 09:00: "anomaly scoring doesn't look at the first person cam to
+        find the last angle"): the face toward the gripper camera, which the side camera never sees. Crop = the
+        largest blob of the brick's colour in the lower 3/4 of the picture, square with a margin."""
+        from src.perception.station_mask import HUE_OF
+        hand = self.cams.grab()[1]                            # RGB, 640x480
+        hsv = cv2.cvtColor(hand, cv2.COLOR_RGB2HSV)
+        h, w = hand.shape[:2]
+        m = (hsv[..., 1] >= 90) & (hsv[..., 2] >= 40)
+        if colour in HUE_OF:
+            hue = HUE_OF[colour]
+            d = np.abs(hsv[..., 0].astype(int) - hue)
+            m &= np.minimum(d, 180 - d) <= 12
+        m[: h // 4] = False
+        n, lab, st, _ = cv2.connectedComponentsWithStats(m.astype(np.uint8))
+        if n < 2:
+            return None, hand
+        i = 1 + int(np.argmax(st[1:, 4]))
+        if st[i, 4] < 800:
+            return None, hand
+        x, y, bw, bh = st[i, :4]
+        side = int(max(bw, bh) * 1.25)
+        cx, cy = x + bw // 2, y + bh // 2
+        x0, y0 = max(0, cx - side // 2), max(0, cy - side // 2)
+        x1, y1 = min(w, x0 + side), min(h, y0 + side)
+        return hand[y0:y1, x0:x1].copy(), hand
 
     def _waiting_for_brick(self) -> bool:
         """The script sits in its brick search (not grasping, carrying or paused)."""
@@ -519,9 +1011,40 @@ class SortRig:
     def _step(self):
         self._check_stop()                                    # the chain's hooks run in the chain thread (_wait)
 
+    PLATE_LOOKALIKE = {"cyan": ("blue",), "green": ("green",), "pink": ("pink", "red")}
+    RIM_BAND = 0.025          # m: a blob this close to a plate's rim line, in the plate's colour, is the rim
+
+    def _rim_phantoms(self, bricks, view):
+        """10:29: the cyan plate's rim came back as a blue brick "B1" ("lies in G3") and was planned. Blobs of the
+        plate's own colour on its rim line (|distance to the centre - radius| < RIM_BAND) are dropped."""
+        if not bricks or not self._plate_mem:
+            return bricks
+        rims = []
+        for pl in self._plate_mem.values():
+            try:
+                pts = pl["hull"].reshape(-1, 2).astype(np.float64)
+                poly = view.map.xy(pts) if hasattr(view, "map") else np.array(
+                    [view.to_xy(u, v) for u, v in cv2.perspectiveTransform(pts.reshape(-1, 1, 2), view.H_td).reshape(-1, 2)])
+                c = poly.mean(0)
+                rims.append((pl["colour"], c, float(np.median(np.linalg.norm(poly - c, axis=1)))))
+            except Exception:
+                continue
+        keep = []
+        for b in bricks:
+            xy = np.asarray(b["xy"], float)
+            on_rim = any(b.get("colour") in self.PLATE_LOOKALIKE.get(col, ()) and abs(float(np.hypot(*(xy - c))) - r) < self.RIM_BAND
+                         for col, c, r in rims)
+            if not on_rim:
+                keep.append(b)
+        return keep
+
     def _find_bricks(self, rgb, view, brick_height=None):
         res = self._orig_find(rgb, view, brick_height) if brick_height is not None else self._orig_find(rgb, view)
         bricks, td, mask = res
+        try:
+            bricks = self._rim_phantoms(bricks, view)
+        except Exception:
+            log.exception("rim phantoms")
         if view is getattr(self, "view", None) or self.view is None:
             self.view = view
             self._frames["top"] = rgb
@@ -535,6 +1058,12 @@ class SortRig:
         self._check_stop()
         if not self._scanned and not self.fake and self.arm is not None and self.cams is not None:
             self._scanned = True
+            try:
+                self._set_down_held(view, bricks)
+            except (KeyboardInterrupt, _Stop):
+                raise
+            except Exception:
+                log.exception("held brick at the start")
             try:
                 self._scan_once()
             except Exception:
@@ -552,6 +1081,31 @@ class SortRig:
         cand = [b for b in bricks if b["colour"] == t["colour"]]   # never another colour (04:28: after a miss of the
                                                                     # yellow B6 it took the green 2x4 4.7 cm away)
         near = [b for b in cand if np.hypot(*(np.asarray(b["xy"]) - want)) < 0.06]
+        fb = getattr(self, "_fallback", None)
+        if fb is not None and fb[0] is not t:
+            fb = self._fallback = None
+        if self.FALLBACK_S > 0 and not near and not t.get("in_plate") and (fb is None or time.time() - fb[1] < self.FALLBACK_S):
+            # owner 09:20 ("why does it sometimes retry and sometimes give up directly"): after a miss the script's
+            # finder can lose the brick (pushed into a plate, touching another, under the arm) and the chain gave up
+            # after LOST_AFTER_S; the chain's tracker usually still has it: hand that one over, the script retries
+            try:
+                extra = [b for b in self._tracker_plate_bricks(view, bricks) if b["colour"] == t["colour"]
+                         and not b.get("in_plate")         # the script drops bricks inside plates: never accepted
+                         and np.hypot(*(np.asarray(b["xy"]) - want)) < 0.06]
+                if extra:
+                    # 09:42 B25 stuck for minutes: the script takes a brick only when it is found twice 1 s apart within
+                    # 5 mm, the tracker's position jitters more, and each sighting reset the lost clock. Hand over one
+                    # steady position (kept while the tracker stays within 1.2 cm) and stop after FALLBACK_S.
+                    if fb is None:
+                        fb = self._fallback = (t, time.time(), dict(extra[0]))
+                    held = fb[2]
+                    e = extra[0]
+                    if np.hypot(*(np.asarray(e["xy"]) - np.asarray(held["xy"]))) > 0.012:
+                        held = dict(e)
+                        self._fallback = (t, fb[1], held)
+                    cand, near = cand + [held], [held]
+            except Exception:
+                log.exception("tracker fallback")
         # a miss can push the brick: then the nearest one of its colour up to 12 cm away is still the task's brick
         cand = near or [b for b in cand if b["colour"] == t["colour"] and np.hypot(*(np.asarray(b["xy"]) - want)) < 0.12]
         chosen = sorted(cand, key=lambda b: np.hypot(*(np.asarray(b["xy"]) - want)))[:1]
@@ -559,6 +1113,59 @@ class SortRig:
             self._target_xy = np.asarray(chosen[0]["xy"], float)   # the grasp residual pulls toward this
             self._seen_t = time.time()
         return chosen, td, mask
+
+    def _set_down_held(self, view, bricks):
+        """Owner 09:22: "we should stop forgetting when we have something in our hand". A restart or STOP while the
+        jaws hold a brick left it in the gripper at the rest pose and the new run knew nothing of it. At the start the
+        gripper is read; holding (the script's GRIP_HOLDING..GRIP_ON_BRICK) -> set the brick down on the free table
+        spot in front farthest from the bricks and plates seen, so the sort finds, inspects and sorts it as usual."""
+        g, ss, arm = self.g, self.g.ss, self.arm
+        g_now = float(arm.kin.ticks_to_m100(arm.present())[5])
+        if not (g.GRIP_HOLDING <= g_now <= g.GRIP_ON_BRICK):
+            return
+        self._load_plate_mem()
+        H_td = getattr(view, "H_td", None)
+        plates = []
+        for pl in self._plate_mem.values():
+            pts = pl["hull"].reshape(-1, 2).astype(np.float64)
+            poly = view.map.xy(pts) if hasattr(view, "map") else np.array(
+                [view.to_xy(u, v) for u, v in cv2.perspectiveTransform(pts.reshape(-1, 1, 2), H_td).reshape(-1, 2)])
+            c = poly.mean(0)
+            plates.append((c, float(np.median(np.linalg.norm(poly - c, axis=1)))))
+        others = [np.asarray(b["xy"], float) for b in bricks]
+        ik = self.iks.IK(arm.kin)
+        best = None
+        for x in np.arange(0.18, 0.31, 0.02):
+            for y in np.arange(-0.12, 0.121, 0.02):
+                p = np.array([x, y])
+                d = min([np.hypot(*(p - o)) for o in others] + [np.hypot(*(p - c)) - r for c, r in plates] + [1.0])
+                if best is None or d > best[0]:
+                    q, info = ik.solve(np.r_[p, 0.06], None, arm.cmd, vertical=0.05)
+                    if info["err_mm"] < 6:
+                        best = (d, p)
+        if best is None:
+            self._print("[chain] the gripper holds a brick from before, but no free spot to set it down was found")
+            return
+        p = best[1]
+        self._print(f"[chain] the gripper still holds a brick (gripper {g_now:.0f}): setting it down at "
+                    f"{np.round(100 * p, 1)} cm ({100 * best[0]:.0f} cm from anything seen), then sorting it as usual")
+        grip = float(arm.cmd[5])
+        arm.move(np.append(np.asarray(arm.ticks(ss.LOAD, ss.GRIP_OPEN), float)[:5], grip), 2.0)
+        q = arm.cmd.copy()
+        for z, secs in ((0.08, 1.5), (0.035, 1.0), (0.015, 0.8)):
+            nq, _ = ik.solve(np.r_[p, z], None, q, vertical=0.05)
+            nq[5] = grip
+            arm.move(nq, secs)
+            q = nq
+        time.sleep(0.3)
+        opened = q.copy()
+        opened[5] = np.asarray(arm.ticks(ss.LOAD, ss.GRIP_OPEN), float)[5]
+        arm.move(opened, 0.6)
+        time.sleep(0.3)
+        up, _ = ik.solve(np.r_[p, 0.08], None, opened, vertical=0.05)
+        up[5] = opened[5]
+        arm.move(up, 1.0)
+        arm.move(np.asarray(arm.ticks(ss.LOAD, ss.GRIP_OPEN), float), 1.5)
 
     def _scan_once(self):
         """Once at the start, from the script's own thread while it waits for a task: up to the survey pose (turned
@@ -646,6 +1253,9 @@ class SortRig:
             seen = np.asarray(view.to_xy(*ctr), float)
             top_z = bx.get("top_z")                           # measured by depth (None without)
             xy = view.lift(seen, top_z or self.BRICK_TOP_ON_PLATE)
+            if np.hypot(*xy) > self.TRACK_REACH or abs(xy[1]) > 0.32:
+                continue                                  # beyond the arm's reach (10:20: bricks at 65-69 cm were named
+                                                          # B1-B3 and planned, again and again)
             in_plate = any(np.hypot(*(xy - c)) < r - 0.01 for c, r in plates)
             if top_z is not None:
                 in_plate = in_plate and top_z > 0.023           # in a plate's circle AND standing on its floor
@@ -794,20 +1404,61 @@ class SortRig:
         else:                                       # keep IDs: bricks by stable name, plates by colour
             old_b = {b.source_id: b.id for b in self.ids.bricks}
             old_g = {g.source_id: g.id for g in self.ids.goals}
-            nb = max([int(x[1:]) for x in old_b.values()] + [0])
-            for b in fresh.bricks:
-                if b.source_id in old_b:
-                    b.id = old_b[b.source_id]
+            nb = max([int(x[1:]) for x in old_b.values()] + [self._nb_max])   # never hand out a dropped brick's B# again
+            now_names, taken = {x.source_id for x in fresh.bricks}, set()
+            # brickd 12-06: a brick the script renamed (its colour flickered red/orange, it shifted a little) keeps its
+            # B#: a new name takes the ID of a brick that vanished within 3 cm of it in this look
+            vanished = sorted((b for b in self.ids.bricks if b.source_id is not None and b.source_id not in now_names),
+                              key=lambda o: not o.visible)       # one seen in the last look first, then hidden ones
+            # Owner 11:06 "we should continuously track": IDs followed the script's blob names, which change when a
+            # blob looks a little different, so B1 / B5 became B8 / B11 between two looks and the rest of a chain named
+            # bricks that "no longer existed". Now each look is matched to the last one by position: same colour
+            # within TRACK_M (nearest pairs first), then any colour within TRACK_FLICKER_M (red/orange flicker); a
+            # brick the chain just dropped keeps its ID where it lands; only what is left gets a new B#.
+            arrivals = [a for a in getattr(self, "_arrivals", []) if time.time() - a[4] < 120]
+            old_list = list(self.ids.bricks)
+            dist = lambda o, b: float(np.hypot(*(np.asarray(o.xyz[:2]) - np.asarray(b.xyz[:2]))))
+            used_o, done_b = set(), set()
+            for same, lim in ((True, self.TRACK_M), (False, self.TRACK_FLICKER_M)):
+                cands = sorted((dist(o, b), oi, bi) for oi, o in enumerate(old_list) for bi, b in enumerate(fresh.bricks)
+                               if (o.color == b.color or not same) and dist(o, b) < lim)
+                for d, oi, bi in cands:
+                    if oi in used_o or bi in done_b:
+                        continue
+                    fresh.bricks[bi].id = old_list[oi].id
+                    used_o.add(oi)
+                    done_b.add(bi)
+            for bi, b in enumerate(fresh.bricks):
+                if bi in done_b:
+                    continue
+                arr = next((a for a in arrivals if a[1] == b.color
+                            and float(np.hypot(*(np.asarray(b.xyz[:2]) - a[2]))) < a[3]), None)
+                if arr is not None and arr[0] not in {fresh.bricks[j].id for j in done_b}:
+                    b.id = arr[0]                                  # the brick the chain just put here
+                    arrivals.remove(arr)
+                    self._arrivals = [a for a in self._arrivals if a is not arr]
+                    used_o |= {oi for oi, o in enumerate(old_list) if o.id == arr[0]}
+                    self._ghost_t.pop(arr[5], None)
                 else:
                     nb += 1
                     b.id = f"B{nb}"
+                done_b.add(bi)
+            taken = {old_list[oi].source_id for oi in used_o}
+            vanished = [o for oi, o in enumerate(old_list) if oi not in used_o]
+            self._nb_max = nb
             gid = {g.id: old_g.get(g.source_id, g.id) for g in fresh.goals}
             for g in fresh.goals:
                 g.id = gid[g.id]
             for b in fresh.bricks:
                 if b.in_goal:
                     b.in_goal = gid.get(b.in_goal, b.in_goal)
-            gone = [b for b in self.ids.bricks if b.source_id not in {x.source_id for x in fresh.bricks}]
+            # a brick out of sight stays (hidden: under the arm, in the gripper) for GHOST_S, then it is dropped, so
+            # old IDs do not pile up as "hidden/buried" bricks the planner reasons about
+            t_now = time.time()
+            gone = [b for b in self.ids.bricks if b.source_id not in now_names and b.source_id not in taken
+                    and t_now - self._ghost_t.setdefault(b.source_id, t_now) < GHOST_S]
+            for sid in [k for k in self._ghost_t if k in now_names]:
+                self._ghost_t.pop(sid, None)
             for b in gone:
                 b.visible = False
             fresh.bricks += gone
@@ -1058,13 +1709,24 @@ class SortRig:
             return
         n = 0
         while True:
-            top = self._frames.get("top")
+            # the live camera (30 fps reader), not the script's last grab: when the script idles or was stopped its
+            # picture never changes and the tracker kept bricks that were long gone (owner 10:20: "I took them away
+            # and it STILL doesn't recognise they're gone", "brick tracking gets stale super fast")
+            pipe = getattr(self.cams, "pipe", None) if self.cams is not None else None
+            top = pipe.newest() if hasattr(pipe, "newest") else None
+            if top is None:
+                top = self._frames.get("top")
             if top is not None:
                 try:
                     fresh = time.time() - getattr(self, "_hi_t", 0.0) < 3.0
                     hi = getattr(self, "_top_hi", None) if fresh else None
                     dep = getattr(self, "_depth", None) if fresh else None
+                    t_f = time.perf_counter()
                     self._frames["fits"] = self._fits.update(top, hires=hi, depth=dep)
+                    from src.chain import chipstat
+                    det = getattr(getattr(self._fits, "per", None), "detector", None)
+                    chipstat.record("3D tracker (box fits, depth, textures)",
+                                    max(0.0, 1000 * (time.perf_counter() - t_f) - float(getattr(det, "last_ms", 0) or 0)), "CPU")
                     if dep is not None and self._fits.heights is not None and n % 2 == 0:
                         self._frames["depth"] = self._fits.heights.overlay(top, dep, self._fits.geom.drift)
                     n += 1
@@ -1093,7 +1755,74 @@ class SortRig:
     def world(self) -> dict:
         w = dict(self._world)
         w["ext"] = {**w.get("ext", {}), "phase": self.phase, "lines": self.lines[-6:]}
+        q = self._twin_joints()
+        if q is not None:
+            w["joints"] = q                                      # the brickd console's twin moves the arm with these
+        ids = self.ids
+        if ids is not None and w.get("bricks"):                  # the planner's IDs (B#) as the twin's brick labels
+            by = {x.source_id: x.id for x in ids.bricks}
+            w["bricks"] = [{**b, "label": by.get(b.get("name"))} for b in w["bricks"]]
         return w
+
+    def _start_twin_feed(self):
+        """About 10 times a second, while the arm moves, the world with the new joints goes to the page: the views
+        are refreshed only every 0.25 s while the script waits, and not at all during its IK moves. A publish only
+        merges the world into the state (no frames, no bus access)."""
+        if getattr(self, "_feed", None) is not None:
+            return
+        chain = getattr(self.on_step, "__self__", None)
+        if chain is None or not hasattr(chain, "publish"):
+            return
+
+        def run():
+            last = None
+            while True:
+                time.sleep(0.1)
+                try:
+                    q = self._twin_joints()
+                    if q is None:
+                        continue
+                    v = np.array(list(q.values()))
+                    if last is None or np.abs(v - last).max() > 0.003:
+                        last = v
+                        chain.publish(world=self.world())
+                except Exception:
+                    log.debug("twin feed", exc_info=True)
+        self._feed = threading.Thread(target=run, name="twin-feed", daemon=True)
+        self._feed.start()
+
+    def _grip_rad(self, tick: float) -> float:
+        """The gripper in the twin's radians, as rig_real.twin_q: the 14:12 recalibration moved its zero, so the
+        raw count goes through the training calibration (01:52); closed on a 2x2 ~0.36 rad, closed empty ~0."""
+        if getattr(self, "_gripconv", None) is None:
+            try:
+                from src.chain.follower import Calibration, Units
+                from src.sim.real_align import rad_from_m100
+                old = Path(__file__).resolve().parents[2] / "configs/calibration/follower_arm_2026-12-05.json"
+                cn, co = Calibration.load(self.arm.a.calib), Calibration.load(old)
+                u = Units(cn, co)
+                self._gripconv = lambda t: float(rad_from_m100(u.to_policy(cn.m100_from_ticks(np.r_[np.full(5, 2047.0), t])), old)[5])
+            except Exception:
+                log.exception("twin gripper conversion; raw ticks used")
+                self._gripconv = lambda t: float(np.deg2rad((t - 2047.0) * 360.0 / 4096.0))
+        return self._gripconv(tick)
+
+    def _twin_joints(self) -> dict | None:
+        """The arm's joints for the twin, in the simulator's radians (tick 2047 = zero, as SafetyKinematics.fk_xyz):
+        the script's last command (arm.cmd, set with every step it sends), the gripper from its last reading when fresh
+        (a held brick stops the jaws short of the command). No bus access here: the script owns the port."""
+        arm = self.arm
+        cmd = getattr(arm, "cmd", None) if arm is not None else None
+        if cmd is None:
+            return None
+        t = np.asarray(cmd, float).copy()
+        p = getattr(self, "_present", None)
+        if p is not None and time.time() - p[1] < 1.0:
+            t[5] = p[0][5]
+        q = np.deg2rad((t - 2047.0) * 360.0 / 4096.0)
+        q[5] = self._grip_rad(t[5])
+        names = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")
+        return {n: round(float(v), 4) for n, v in zip(names, q)}
 
     def frames(self, highlight=None) -> dict:
         out = {k: v for k, v in self._frames.items()}
@@ -1111,6 +1840,7 @@ class SortRig:
     def _ensure_running(self):
         if self.thread is None or not self.thread.is_alive():
             self.outcome = {}
+            self.estop = False                            # a new task after an e-stop: the operator chose to go on
             self._start()
 
     def _wait(self, keys, timeout: float, lost_after: float | None = None):
@@ -1214,7 +1944,31 @@ class SortRig:
                                       f"{np.degrees(yaw):.0f} deg); jaws opened {100 * z_drop:.1f} cm up, now at "
                                       f"{np.round(100 * at, 1)} cm"}
 
+    def _expect_arrival(self, task, ok):
+        """The brick just dropped keeps its ID where it lands (10:33: every arranged brick got a new B#): the next
+        look gives a new brick of its colour within reach of the drop spot the old ID."""
+        if not ok or self.ids is None:
+            return
+        b = next((x for x in self.ids.bricks if x.id == task.get("brick")), None)
+        g = next((x for x in self.ids.goals if x.id == task.get("goal")), None)
+        dest = task.get("goal_xyz")
+        if b is None or dest is None:
+            return
+        tol = (float(getattr(g, "radius", 0.0)) + 0.02) if g is not None else 0.05
+        if not hasattr(self, "_arrivals"):
+            self._arrivals = []
+        self._arrivals = [a for a in self._arrivals if time.time() - a[4] < 120 and a[0] != b.id]
+        self._arrivals.append((b.id, b.color, np.asarray(dest[:2], float), tol, time.time(), b.source_id))
+
     def place(self, task) -> dict:
+        r = self._place(task)
+        try:
+            self._expect_arrival(task, r.get("ok"))
+        except Exception:
+            log.exception("arrival")
+        return r
+
+    def _place(self, task) -> dict:
         if self._holding and str(task.get("goal", "")).startswith("P"):    # a layout place on the table
             r = self._place_on_table(task)
             self._holding = False
@@ -1297,7 +2051,7 @@ class SortRig:
         use = groups[:1] if version == 0 else groups
         hold = arm.cmd.copy()
         load = arm.ticks(ss.LOAD, float(arm.kin.ticks_to_m100(arm.cmd)[5]))
-        views, found = [], None
+        views, found, went = [], None, False
         evid = []                                             # (view name, crop RGB, the models' result) per frame
 
         def score(bgr):
@@ -1305,7 +2059,8 @@ class SortRig:
             rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
             self._frames["inspect"] = cv2.cvtColor(cv2.resize(bgr, (640, 360)), cv2.COLOR_BGR2RGB)
             self._frames["p_inspect"] = rgb
-            res = self.inspector.inspect(rgb, colour)
+            res = self.inspector.inspect(rgb, None)           # owner 10:08: the training-style mask (crop centre hue),
+                                                              # not the known colour ("evaluated much worse")
             m = getattr(self.inspector, "last_mask", None)
             shown = rgb.copy()                                # what the models got: background removed
             if m is not None:
@@ -1313,7 +2068,8 @@ class SortRig:
             x, y, side = box
             big = cv2.resize(bgr, (640, 360))
             cv2.rectangle(big, (x // 2, y // 2), ((x + side) // 2, (y + side) // 2), (0, 0, 255), 2)
-            evid.append((cur[0], shown, res, big))
+            evid.append((cur[0], shown, res, big, self._evid_extra("side camera", bgr, rgb, m, box, how)))
+            self._show_input(f"{brick_id} side · {cur[0]}", shown, res)
             return rgb, res, how
         cur = [""]
 
@@ -1321,7 +2077,38 @@ class SortRig:
             mark = r["label"] in ("circle", "cross") and r["mark_p"] >= 0.8
             return mark if self.decide == "yolo" else (mark or r["pc_verdict"] == "defect")
         try:
+            try:                                              # the face toward the hand camera, before the station
+                self.phase = f"inspecting {brick_id}: hand camera (the face the side camera cannot see)"
+                for _ in range(2):
+                    crop, _full = self._hand_view(colour)
+                    if crop is None:
+                        self._print("[chain] hand camera: the held brick not found in the picture")
+                        break
+                    cur[0] = "hand camera"
+                    res = self.inspector.inspect(crop, None)
+                    m = getattr(self.inspector, "last_mask", None)
+                    shown = crop.copy()
+                    if m is not None and m.shape == shown.shape[:2]:
+                        shown[~m] = (shown[~m] * 0.25).astype(np.uint8)
+                    evid.append(("hand camera", shown, res, cv2.cvtColor(cv2.resize(_full, (640, 360)), cv2.COLOR_RGB2BGR),
+                                 self._evid_extra("hand camera", cv2.cvtColor(_full, cv2.COLOR_RGB2BGR), crop, m, None,
+                                                  "largest blob of the brick's colour")))
+                    self._show_input(f"{brick_id} hand camera", shown, res)
+                    if not views or views[-1][0] != "hand camera":
+                        views.append(("hand camera", []))
+                    views[-1][1].append(crop)
+                    if hit(res):
+                        found = ("hand camera", res["label"]) if len(views[-1][1]) >= 2 or res["mark_p"] >= 0.9 else found
+                self._print(f"[chain] hand camera: {len(views[-1][1]) if views else 0} views scored"
+                            + (f", {found[1]} seen" if found else ""))
+            except (KeyboardInterrupt, _Stop):
+                raise
+            except Exception:
+                log.exception("hand camera view")
+            if found:
+                raise _HandFound()
             self.phase = f"inspecting {brick_id} at the station (side camera)"
+            went = True
             arm.move(load, 1.2)
             for tilt, q, rolls in use:
                 # station_capture.capture(): to the tilt's first pose, then its sag correction (catch up, hold_at,
@@ -1369,10 +2156,14 @@ class SortRig:
                     views.append((name, crops))
                 if found:
                     break
+        except _HandFound:                                    # a mark on the hand camera's face: no station needed
+            pass
         finally:
-            arm.move(np.append(kin.m100_to_ticks(np.r_[sc.STATION, 0])[:5], arm.cmd[5]), 0.8)
-            arm.move(load, 1.2)
-            arm.move(hold, 1.2)                               # back where the script paused: its carry starts there
+            if went:                                          # (a mark seen by the hand camera: the arm never left)
+                arm.move(np.append(kin.m100_to_ticks(np.r_[sc.STATION, 0])[:5], arm.cmd[5]), 0.8)
+                if not (self.xo_nav and not self.fake):       # XO's nav_place starts at the station, as in its data
+                    arm.move(load, 1.2)
+                    arm.move(hold, 1.2)                       # back where the script paused: its carry starts there
         r = report(self.inspector, brick_id, views, f"station_v{version}", decide=self.decide)
         r["model"] = self.inspector.label
         r["views_seen"] = len(views)
@@ -1410,6 +2201,15 @@ class SortRig:
         if not faces:
             return None
         kind, (tex, best) = max(faces.items(), key=lambda kv: kv[1][1]["mark_p"] if kv[1][1]["mark"] in ("circle", "cross") else 0)
+        if not hasattr(self, "_pre_faces"):
+            self._pre_faces = {}
+        self._pre_faces[brick_id] = (kind, tex, best)
+        if best["mark"] in ("circle", "cross") and best["mark_p"] >= self.PRE_MARK_P:
+            t = self._tile(tex, f"overhead {kind} face", f"{best['mark']} {best['mark_p']:.2f} (decided from above)")
+            head = np.zeros((40, t.shape[1], 3), np.uint8)
+            cv2.putText(head, f"{brick_id}: {best['mark']}", (8, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (255, 90, 90), 2, cv2.LINE_AA)
+            self._frames["inspect_best"] = np.vstack([head, t])
+        self._show_input(f"{brick_id} overhead · {kind} face", tex, {**best, "label": best["mark"] if best["mark_p"] > best["clean_p"] else "clean"})
         rep = {"brick": brick_id, "routine": "overhead faces", "faces": {k: v[1] for k, v in faces.items()},
                "decided_by": "classifier (overhead face textures)"}
         try:                                                  # evidence, as for the station
@@ -1419,7 +2219,19 @@ class SortRig:
             d.mkdir(parents=True, exist_ok=True)
             for k, (t, r) in faces.items():
                 cv2.imwrite(str(d / f"face_{k}.jpg"), cv2.cvtColor(t, cv2.COLOR_RGB2BGR))
-            (d / "report.json").write_text(_json.dumps(rep, indent=1))
+                cv2.imwrite(str(d / f"face_{k}.png"), cv2.cvtColor(t, cv2.COLOR_RGB2BGR))      # the exact model input
+            hi = getattr(self, "_top_hi", None)                    # the full-res overhead frame the faces came from
+            if hi is not None:
+                cv2.imwrite(str(d / "overhead_full.png"), cv2.cvtColor(hi, cv2.COLOR_RGB2BGR))
+            top = self._frames.get("top")
+            if top is not None:
+                cv2.imwrite(str(d / "overhead_1280.png"), cv2.cvtColor(top, cv2.COLOR_RGB2BGR))
+            dec = best["mark"] in ("circle", "cross") and best["mark_p"] >= self.PRE_MARK_P
+            (d / "report.json").write_text(_json.dumps({**rep, "decides": dec, "track": tid,
+                                                        "decision_context": self._decision_context(brick_id, None)},
+                                                       indent=1, default=str))
+            self._index(d, {"kind": "overhead", "brick": brick_id, "decides": dec, "best_face": kind,
+                            "label": best["mark"] if dec else None, "mark_p": best["mark_p"]})
             rep["evidence"] = str(d)
         except Exception:
             log.exception("overhead evidence")
@@ -1438,10 +2250,20 @@ class SortRig:
         d.mkdir(parents=True, exist_ok=True)
         rows, tiles = [], []
         th = self.inspector
-        for k, (view, rgb, res, side) in enumerate(evid):
+        for k, item in enumerate(evid):
+            view, rgb, res, side = item[:4]
+            ex = item[4] if len(item) > 4 else {}
             cv2.imwrite(str(d / f"crop_{k:02d}.jpg"), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
             cv2.imwrite(str(d / f"side_{k:02d}.jpg"), side)      # the whole side picture (BGR) with the crop box
-            rows.append({"n": k, "view": view, **res})
+            # owner 09:35 "record all input data and decisions for review": the camera frame as taken and the exact
+            # crop + mask the models got, lossless
+            if ex.get("raw_bgr") is not None:
+                cv2.imwrite(str(d / f"raw_{k:02d}.png"), ex["raw_bgr"])
+            if ex.get("input_rgb") is not None:
+                cv2.imwrite(str(d / f"input_{k:02d}.png"), cv2.cvtColor(ex["input_rgb"], cv2.COLOR_RGB2BGR))
+            if ex.get("mask") is not None:
+                cv2.imwrite(str(d / f"mask_{k:02d}.png"), ex["mask"].astype(np.uint8) * 255)
+            rows.append({"n": k, "view": view, **res, **{kk: vv for kk, vv in ex.items() if kk not in ("raw_bgr", "input_rgb", "mask")}})
             t = cv2.resize(rgb, (200, 200), interpolation=cv2.INTER_AREA)
             t = cv2.copyMakeBorder(t, 0, 58, 0, 0, cv2.BORDER_CONSTANT, value=(255, 255, 255))
             pc = res["anomaly"]
@@ -1451,8 +2273,19 @@ class SortRig:
                                             (f"PatchCore {pc:.2f}  cls {res['mark']} {max(res['mark_p'], res['clean_p']):.2f}", pc_col))):
                 cv2.putText(t, txt, (4, 216 + 17 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.42, col, 1, cv2.LINE_AA)
             tiles.append(t)
-        (d / "frames.json").write_text(_json.dumps(rows, indent=1))
+        (d / "frames.json").write_text(_json.dumps(rows, indent=1, default=str))
+        try:
+            best = self._best_evidence(brick_id, colour, evid, r)
+            if best is not None:
+                cv2.imwrite(str(d / "best.jpg"), cv2.cvtColor(best, cv2.COLOR_RGB2BGR))
+                self._frames["inspect_best"] = best
+        except Exception:
+            log.exception("best evidence")
+        r = {**r, "decision_context": self._decision_context(brick_id, colour)}
         (d / "report.json").write_text(_json.dumps(r, indent=1, default=str))
+        self._index(d, {"kind": "inspected", "brick": brick_id, "colour": colour, "label": r.get("label"),
+                        "verdict": r.get("verdict"), "score": r.get("score"), "decided_by": r.get("decided_by"),
+                        "frames": len(rows), "early_exit": r.get("early_exit")})
         if tiles:
             cols = min(6, len(tiles))
             while len(tiles) % cols:
@@ -1466,6 +2299,114 @@ class SortRig:
             cv2.imwrite(str(d / "sheet.jpg"), cv2.cvtColor(sheet, cv2.COLOR_RGB2BGR))
             self._frames["inspect_sheet"] = sheet
         return str(d)
+
+    def _best_evidence(self, brick_id, colour, evid, r):
+        """Owner 09:45: "the evidence panel should show a filtered set of all the best evidence it had". A mark verdict:
+        the strongest frames of that mark (up to 3); clean / other: the 2 surest clean views, the frame closest to a
+        mark and the one PatchCore liked least. Plus the overhead face of this brick if one was judged. Each tile says
+        where it came from and why it is shown."""
+        label = str(r.get("label") or r.get("verdict") or "")
+        items = [(it[0], it[1], it[2]) for it in evid]
+        picks = []
+        if label in ("circle", "cross"):
+            ms = sorted([x for x in items if x[2].get("label") == label], key=lambda x: -float(x[2].get("mark_p", 0)))
+            picks = [(x, f"{label} {float(x[2]['mark_p']):.2f}") for x in ms[:3]]
+        else:
+            cl = sorted(items, key=lambda x: -float(x[2].get("clean_p", 0)))[:2]
+            picks = [(x, f"clean {float(x[2].get('clean_p', 0)):.2f}") for x in cl]
+            mk = max(items, key=lambda x: float(x[2].get("mark_p", 0)) if x[2].get("mark") in ("circle", "cross") else -1,
+                     default=None)
+            if mk is not None and mk not in cl and mk[2].get("mark") in ("circle", "cross"):
+                picks.append((mk, f"closest to a mark: {mk[2]['mark']} {float(mk[2]['mark_p']):.2f}"))
+            pc = max(items, key=lambda x: float(x[2].get("anomaly", 0)), default=None)
+            if pc is not None and all(pc is not p[0] for p in picks):
+                picks.append((pc, f"highest PatchCore {float(pc[2].get('anomaly', 0)):.2f}"))
+        tiles = []
+        for (view, rgb, res), why in picks:
+            tiles.append(self._tile(rgb, view, why))
+        ov = getattr(self, "_pre_faces", {}).get(brick_id)
+        if ov is not None:
+            kind, tex, res = ov
+            tiles.append(self._tile(tex, f"overhead {kind} face",
+                                    f"{res['mark']} {res['mark_p']:.2f}" if res["mark_p"] > res["clean_p"] else f"clean {res['clean_p']:.2f}"))
+        if not tiles:
+            return None
+        grid = np.hstack(tiles) if len(tiles) <= 2 else np.vstack([np.hstack(tiles[i:i + 2] + ([np.zeros_like(tiles[0])] if len(tiles[i:i + 2]) < 2 else []))
+                                                                    for i in range(0, len(tiles), 2)])
+        head = np.zeros((40, grid.shape[1], 3), np.uint8)
+        col = (255, 90, 90) if label in ("circle", "cross", "defect") else (120, 230, 120) if label == "clean" else (255, 200, 60)
+        cv2.putText(head, f"{brick_id} ({colour}): {label}", (8, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.75, col, 2, cv2.LINE_AA)
+        return np.vstack([head, grid])
+
+    @staticmethod
+    def _tile(rgb, where, why, size=240):
+        t = cv2.resize(rgb, (size, size), interpolation=cv2.INTER_AREA)
+        t = cv2.copyMakeBorder(t, 0, 44, 0, 0, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+        cv2.putText(t, where[:34], (5, size + 17), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (210, 210, 210), 1, cv2.LINE_AA)
+        cv2.putText(t, why[:34], (5, size + 37), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
+        return t
+
+    def _show_input(self, title, rgb, res):
+        """The page's live 'p_inspect': the picture the models just judged (background dimmed as they got it) with
+        their answer written on it (owner 09:37: "live see the evidence the system got")."""
+        try:
+            tile = cv2.resize(rgb, (320, 320), interpolation=cv2.INTER_AREA)
+            tile = cv2.copyMakeBorder(tile, 0, 78, 0, 0, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+            mark = res.get("label") in ("circle", "cross")
+            col = (255, 80, 80) if mark else (120, 230, 120) if res.get("label") == "clean" else (255, 200, 60)
+            th = self.inspector
+            pc = float(res.get("anomaly", 0.0))
+            pc_line = (f"PatchCore {pc:.2f} (clean <= {getattr(th, 'clean_max', 0):.2f}, defect >= "
+                       f"{getattr(th, 'defect_min', 0):.2f}){'' if self.decide != 'yolo' else ', not deciding'}"
+                       if "anomaly" in res else "PatchCore: not run on overhead faces")
+            lines = ((title, (220, 220, 220), 0.5),
+                     (f"-> {res.get('label')}   cls {res.get('mark')} {float(res.get('mark_p', 0)):.2f} / clean "
+                      f"{float(res.get('clean_p', 0)):.2f}", col, 0.55),
+                     (pc_line, (200, 200, 200), 0.42))
+            for i, (txt, c, sc) in enumerate(lines):
+                cv2.putText(tile, txt, (6, 342 + 22 * i), cv2.FONT_HERSHEY_SIMPLEX, sc, c, 1, cv2.LINE_AA)
+            self._frames["p_inspect"] = tile
+        except Exception:
+            log.exception("inspection preview")
+
+    def _evid_extra(self, camera, raw_bgr, input_rgb, mask, box, how) -> dict:
+        """What a review needs per frame beyond the models' numbers: the inputs and where the arm was."""
+        ex = {"camera": camera, "t": round(time.time(), 3), "clock": time.strftime("%H:%M:%S"), "crop_box": box,
+              "crop_how": how, "raw_bgr": None if raw_bgr is None else raw_bgr.copy(),
+              "input_rgb": None if input_rgb is None else input_rgb.copy(),
+              "mask": None if mask is None or getattr(mask, "shape", None) is None or mask.shape != input_rgb.shape[:2] else mask.copy()}
+        try:
+            ex["joints_m100"] = np.round(self.arm.kin.ticks_to_m100(self.arm.present()), 2).tolist()
+        except Exception:
+            pass
+        return ex
+
+    def _decision_context(self, brick_id, colour) -> dict:
+        """The rule, thresholds and models behind a verdict (report.json), so a review can redo the decision."""
+        th = self.inspector
+        return {"decide": self.decide,
+                "rule": ("yolo: a circle/cross counts at mark_p >= 0.8 and is confirmed on a second frame at the same pose "
+                         "(early exit); the report: a mark seen in >= 2 frames, or one frame >= 0.9; else clean. PatchCore "
+                         "is shown, not deciding" if self.decide == "yolo" else
+                         "combined: classifier marks as above, or PatchCore >= defect_min -> defect; <= clean_max -> clean; "
+                         "between -> uncertain"),
+                "patchcore_clean_max": getattr(th, "clean_max", None), "patchcore_defect_min": getattr(th, "defect_min", None),
+                "overhead_pre_mark_p": self.PRE_MARK_P, "classifier": str(getattr(th, "cls_path", "")),
+                "patchcore": str(getattr(th, "pc_path", "")), "devices": [getattr(th, "cls_device", None), getattr(th, "pc_device", None)],
+                "model_label": getattr(th, "label", None), "brick": brick_id, "colour": colour,
+                "task": {k: v for k, v in (self.task or {}).items() if k in ("brick", "brick_source", "brick_xyz", "colour", "in_plate")},
+                "grasp_policy": ckpt_label(self.checkpoint)}
+
+    @staticmethod
+    def _index(d, rec):
+        """One line per inspection / decision in the day's index.jsonl (next to the brick folders)."""
+        import json as _json
+        try:
+            with open(Path(d).parent / "index.jsonl", "a") as f:
+                f.write(_json.dumps({"t": round(time.time(), 3), "clock": time.strftime("%H:%M:%S"), "dir": Path(d).name,
+                                     **rec}, default=str) + "\n")
+        except OSError:
+            log.exception("inspection index")
 
     def _held_crop(self, top, colour):
         """The held brick in a top picture: pixels of its colour that changed since the look before the grasp
@@ -1505,6 +2446,10 @@ class SortRig:
     def _policy_backend(self):
         lab = ckpt_label(self.checkpoint)
         pid = next((f"sort:{k}" for k, (c, _) in CHECKPOINTS.items() if c == self.checkpoint), "sort:s4")
+        if is_xo(self.checkpoint) and "--scripted" not in self.extra:
+            return (("sort:xo", "sort demo: XO navigates to the X, grasps, carries to the O and releases (IK only as "
+                                f"a touch-up beyond {100 * XO_TOUCHUP_PICK:.0f} / {100 * XO_TOUCHUP_PLACE:.0f} cm)")
+                    if self.xo_nav else ("sort:xo-ik", "sort demo: IK start -> XO grasp -> IK carry -> XO release"))
         if "--scripted" in self.extra:
             return "sort:scripted", "sort demo: scripted grasp and release (IK only)"
         if "--release" in self.extra:
@@ -1515,26 +2460,32 @@ class SortRig:
         return ckpt == "s4" or (Path(ckpt).expanduser() / "config.json").is_file()
 
     def policy_options(self):
-        gp = CHECKPOINTS["grabplus"][0]
-        miss = "" if self._have(gp) else f"run scripts/pull_grabplus.sh --intel ({gp} missing)"
-        return [("sort:s4", "sort demo: s4 grasp + s4 release (script fallbacks)", True, ""),
-                ("sort:s4-release-script", "sort demo: s4 grasp, scripted release", True, ""),
-                ("sort:grabplus", "sort demo: GRAB+ grasp + GRAB+ release (script fallbacks)", not miss, miss),
-                ("sort:grabplus-release-script", "sort demo: GRAB+ grasp, scripted release", not miss, miss),
-                ("sort:scripted", "sort demo: scripted grasp and release (IK only)", True, "")]
+        opts = []
+        for k, (ck, lab) in CHECKPOINTS.items():
+            miss = "" if self._have(ck) else f"run {PULL.get(k, 'the pull script')} ({ck} missing)"
+            if k == "xo":
+                opts += [("sort:xo", "sort demo: XO does more: nav to the X, grasp, nav to the O, release", not miss, miss),
+                         ("sort:xo-ik", "sort demo: IK nav, XO grasp + XO release", not miss, miss)]
+                continue
+            opts += [(f"sort:{k}", f"sort demo: {lab} grasp + {lab} release (script fallbacks)", not miss, miss),
+                     (f"sort:{k}-release-script", f"sort demo: {lab} grasp, scripted release", not miss, miss)]
+        return opts + [("sort:scripted", "sort demo: scripted grasp and release (IK only)", True, "")]
 
     def set_policy(self, pid: str) -> str:
         pid = {"sort:release-script": "sort:s4-release-script"}.get(pid, pid)
         name, _, rest = pid.removeprefix("sort:").partition("-")
         if name == "scripted":
             ckpt, extra = self.checkpoint, ["--scripted"]
+        elif name == "xo" and rest in ("", "ik"):
+            ckpt, extra = CHECKPOINTS[name][0], []
         elif name in CHECKPOINTS and rest in ("", "release-script"):
             ckpt, extra = CHECKPOINTS[name][0], (["--release", "script"] if rest else [])
         else:
             raise SortError(f"unknown policy {pid}")
         if not self._have(ckpt):
-            raise SortError(f"no checkpoint at {ckpt}: run scripts/pull_grabplus.sh --intel")
+            raise SortError(f"no checkpoint at {ckpt}: run {PULL.get(name, 'the pull script')}")
         self.checkpoint, self.extra = ckpt, extra
+        self.xo_nav = name == "xo" and rest == ""
         self.stage_backends["policy"] = self._policy_backend()
         self.halt()
         if self.thread is not None:
@@ -1550,6 +2501,8 @@ class SortRig:
 
     def halt(self, estop: bool = False):
         self.stop = True
+        if estop:
+            self.estop = True                             # no automatic resume after an e-stop
         self.task = None
         self._holding = False
         self._hold.set()

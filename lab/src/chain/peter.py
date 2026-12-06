@@ -60,7 +60,7 @@ class Peter:
             self.runner = PolicyRunner(str(checkpoint), device="cpu")
         self.horizon = int(getattr(self.runner.cfg, "n_action_steps", 20) or 20)
         self.checkpoint = str(checkpoint)
-        self.name = m = "GRAB+" if "grabplus" in self.checkpoint else "s4"
+        self.name = m = "s4-low" if "s4low" in self.checkpoint else "GRAB+" if "grabplus" in self.checkpoint else "s4"
         self.label = f"Peter IK -> {m} grasp -> IK carry -> {m} release ({self.horizon}/chunk)"
         self.last_ms = 0
         self.calib = None

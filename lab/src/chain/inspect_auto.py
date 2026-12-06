@@ -101,8 +101,10 @@ class AutoInspector:
         log.info("auto inspection: %s (clean <= %.2f, defect >= %.2f)", self.label, self.clean_max, self.defect_min)
 
     def patchcore(self, rgb256: np.ndarray) -> float:
+        from src.chain import chipstat
         x = (rgb256.astype(np.float32) / 255.0).transpose(2, 0, 1)[None]
-        out = self.pc([x])
+        with chipstat.timed("anomaly model (PatchCore)", chipstat.dev_label(self.pc_device)):
+            out = self.pc([x])
         key = next((o for o in self.pc.outputs if "score" in o.get_any_name()), self.pc.outputs[0])
         return float(np.asarray(out[key]).ravel()[0])
 
@@ -111,8 +113,11 @@ class AutoInspector:
         masked = crop_rgb.copy()
         st = None
         if self.pc_station_mask or self.cls_station_mask:
-            from src.perception.station_mask import station_mask
-            st = station_mask(cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2BGR), colour)
+            # station_mask by default; SO101_INSPECT_CUTOUT=yolo -> the side-view YOLO-seg cut-out (fallback station_mask)
+            from src.perception.side_seg import inspection_mask
+            cut = {}
+            st = inspection_mask(cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2BGR), colour, cut)
+            self.last_cutout = cut.get("cutout")
         if self.pc_station_mask:
             masked[~st] = 0
         elif self.mask:
@@ -122,8 +127,10 @@ class AutoInspector:
         bgr = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2BGR)
         if self.cls_station_mask:
             bgr[~st] = 0
-        res = self.cls.predict(cv2.resize(bgr, (224, 224), interpolation=cv2.INTER_AREA), verbose=False,
-                               device=self.cls_device)[0]
+        from src.chain import chipstat
+        with chipstat.timed("mark classifier (YOLO11n-cls)", chipstat.dev_label(self.cls_device)):
+            res = self.cls.predict(cv2.resize(bgr, (224, 224), interpolation=cv2.INTER_AREA), verbose=False,
+                                   device=self.cls_device)[0]
         names = res.names
         probs = np.asarray(res.probs.data.cpu().numpy() if hasattr(res.probs.data, "cpu") else res.probs.data, float)
         clean_p = float(sum(p for i, p in enumerate(probs) if names[i].lower() in CLEAN_NAMES))
@@ -152,7 +159,9 @@ class AutoInspector:
         y0, x0 = (side - h) // 2, (side - w) // 2
         canvas[y0:y0 + h, x0:x0 + w] = face_rgb
         bgr = cv2.cvtColor(cv2.resize(canvas, (224, 224), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2BGR)
-        res = self.cls.predict(bgr, verbose=False, device=self.cls_device)[0]
+        from src.chain import chipstat
+        with chipstat.timed("mark classifier (YOLO11n-cls)", chipstat.dev_label(self.cls_device)):
+            res = self.cls.predict(bgr, verbose=False, device=self.cls_device)[0]
         probs = np.asarray(res.probs.data.cpu().numpy() if hasattr(res.probs.data, "cpu") else res.probs.data, float)
         clean_p = float(sum(p for i, p in enumerate(probs) if res.names[i].lower() in CLEAN_NAMES))
         marks = [(res.names[i].lower(), float(p)) for i, p in enumerate(probs) if res.names[i].lower() not in CLEAN_NAMES]

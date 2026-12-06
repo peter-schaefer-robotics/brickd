@@ -322,6 +322,15 @@ attempt subclass `rig_real.RigError`.
 - **Auto-sort:** `POST /api/autosort {"by":"class","keep":true}` keeps waiting for new bricks until STOP; class map
   clean -> green, circle -> pink, cross -> cyan, rest -> pink; lost-brick clock 5 s from the miss; unreachable bricks not retried.
 
+
+### s4-low and XO (2026-12-06 morning)
+- `sort:s4low` = s4 finetuned on the calm teacher (low grasp, one straight descent, ramped jaws), same I/O as s4/GRAB+.
+- `sort:xo` = XO does more of the task itself: the rig's captured Arm replaces the script's IK approach with XO's
+  nav_pick (X on the brick, from the Build home) and its IK carry with nav_place (O on the drop spot, from the
+  station); IK only touches up beyond 2 cm (pick) / 3 cm (place). XO's grasp and release run in the script's own loops
+  (XO treated as a sim-convention policy, top input = canonical z=0 view with the marker). `sort:xo-ik` = IK nav, XO
+  grasp/release. Start with `bash ~/chain_policy.sh s4low|xo|grabplus|s4` on the Intel laptop.
+
 ## 8. Known limits
 
 - s4 grasps only in its training area (x 21–36 cm from the base, |y| < 9 cm) and has never seen 1x2 bricks.

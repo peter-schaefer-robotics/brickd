@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import threading
 import time
 
 import cv2
@@ -35,34 +36,18 @@ class _Colour:
     def get_data(self):
         return self.a
 
+    def __bool__(self):
+        return self.a is not None
+
 
 class _Frames:
-    """What the script's wait_for_frames() gets: a frameset whose colour frame is the 1280x720 picture."""
+    """What the script's wait_for_frames() gets: its colour frame is the newest 1280x720 picture."""
 
-    def __init__(self, pipe, fs):
-        self._fs = fs
-        full = np.asanyarray(fs.get_color_frame().get_data())
-        self._small = cv2.resize(full, SCRIPT, interpolation=cv2.INTER_AREA)
-        now = time.monotonic()
-        if now - pipe.t_sink > SINK_EVERY_S:
-            pipe.t_sink = now
-            depth = None
-            try:
-                d = pipe.align.process(fs).get_depth_frame()
-                if d:
-                    depth = np.asanyarray(d.get_data()).astype(np.float32) * pipe.depth_scale
-            except Exception:
-                log.exception("depth align")
-            try:
-                pipe.sink(full.copy(), depth)
-            except Exception:
-                log.exception("hires sink")
+    def __init__(self, small):
+        self._small = small
 
     def get_color_frame(self):
         return _Colour(self._small)
-
-    def __getattr__(self, k):
-        return getattr(self._fs, k)
 
 
 MODES = ((FULL, True), (SCRIPT, True))      # (colour size, depth on), tried in order; then the script's own mode
@@ -70,10 +55,18 @@ MODES = ((FULL, True), (SCRIPT, True))      # (colour size, depth on), tried in 
 
 def _pipe_class(rs, real, sink):
     class Pipe:
+        """A reader thread pulls every frameset (30 fps): the newest 1280x720 picture is kept for the script and for the
+        page's live stream (`newest()`; 2026-12-06 09:00, owner: "the camera stream is super choppy" -- before, the
+        camera was read only when the script asked, 2-3 times a second), and every SINK_EVERY_S the full-resolution
+        picture + aligned depth go to `sink`. wait_for_frames() returns a picture taken after it was called."""
+
         def __init__(self, *a, **k):
             self._p = real(*a, **k)
             self.sink, self.align, self.depth_scale, self.full, self.t_sink = sink, None, 0.001, False, 0.0
             self.mode, self.cfg = 0, None
+            self.cond = threading.Condition()
+            self.seq, self.small, self.bad, self.err = 0, None, False, None
+            self.reader, self.running = None, False
 
         def _configure(self, cfg):
             cfg.disable_all_streams()
@@ -85,7 +78,8 @@ def _pipe_class(rs, real, sink):
             else:
                 cfg.enable_stream(rs.stream.color, SCRIPT[0], SCRIPT[1], rs.format.rgb8, 30)
 
-        def start(self, cfg, *a, **k):
+        def start(self, cfg=None, *a, **k):
+            cfg = cfg if cfg is not None else self.cfg
             self.cfg = cfg
             while True:
                 self._configure(cfg)
@@ -102,29 +96,96 @@ def _pipe_class(rs, real, sink):
                     with contextlib.suppress(Exception):
                         self.depth_scale = float(prof.get_device().first_depth_sensor().get_depth_scale())
                     self.align = rs.align(rs.stream.color)
-                    log.info("overhead camera: colour %dx%d + depth %dx%d (script gets %dx%d)",
+                    log.info("overhead camera: colour %dx%d + depth %dx%d (script gets %dx%d), read at 30 fps",
                              *MODES[self.mode][0], *DEPTH, *SCRIPT)
                 else:
                     log.info("overhead camera: the script's own mode (colour 1280x720, no depth)")
+                self.bad, self.err = False, None
+                self.running = True
+                self.reader = threading.Thread(target=self._read, daemon=True, name="topcam-reader")
+                self.reader.start()
                 return prof
 
-        def _next_mode(self, why):
-            log.warning("overhead camera mode %s: %s; next mode", MODES[self.mode], why)
+        def _read(self):
+            no_colour = 0
+            while self.running:
+                try:
+                    fs = self._p.wait_for_frames(3000)
+                except Exception as exc:                       # a stopped pipeline or a missed frame
+                    if not self.running:
+                        return
+                    with self.cond:
+                        self.err = exc
+                        self.cond.notify_all()
+                    time.sleep(0.05)
+                    continue
+                col = fs.get_color_frame()
+                if not col:                                    # with depth on, a frameset can lack the colour frame
+                    no_colour += 1
+                    if no_colour >= 60 and self.full:
+                        with self.cond:
+                            self.bad = True                    # 05:12: 1920x1080 + depth gave none: next mode
+                            self.cond.notify_all()
+                        return
+                    continue
+                no_colour = 0
+                t_r = time.perf_counter()
+                full = np.asanyarray(col.get_data())
+                small = full if full.shape[1] == SCRIPT[0] else cv2.resize(full, SCRIPT, interpolation=cv2.INTER_AREA)
+                small = np.ascontiguousarray(small).copy()
+                now = time.monotonic()
+                if self.full and now - self.t_sink > SINK_EVERY_S:
+                    self.t_sink = now
+                    depth = None
+                    try:
+                        d = self.align.process(fs).get_depth_frame()
+                        if d:
+                            depth = np.asanyarray(d.get_data()).astype(np.float32) * self.depth_scale
+                    except Exception:
+                        log.exception("depth align")
+                    try:
+                        self.sink(full.copy(), depth)
+                    except Exception:
+                        log.exception("hires sink")
+                with self.cond:
+                    self.seq, self.small, self.err = self.seq + 1, small, None
+                    self.cond.notify_all()
+                try:
+                    from src.chain import chipstat
+                    chipstat.record("overhead camera (1080p resize, depth align)", 1000 * (time.perf_counter() - t_r), "CPU")
+                except Exception:
+                    pass
+
+        def newest(self):
+            """The newest 1280x720 picture (RGB) or None."""
+            return self.small
+
+        def stop(self):
+            self.running = False
             with contextlib.suppress(Exception):
                 self._p.stop()
+            if self.reader is not None and self.reader is not threading.current_thread():
+                self.reader.join(timeout=4.0)
+            self.reader = None
+
+        def _next_mode(self, why):
+            log.warning("overhead camera mode %s: %s; next mode", MODES[min(self.mode, len(MODES) - 1)], why)
+            self.stop()
             self.mode += 1
             self.start(self.cfg)
 
-        def wait_for_frames(self, *a, **k):
-            while True:
-                fs = self._p.wait_for_frames(*a, **k)
-                if not self.full:
-                    return fs
-                for _ in range(20):                            # with depth on, a frameset can lack the colour frame
-                    if fs.get_color_frame():
-                        return _Frames(self, fs)
-                    fs = self._p.wait_for_frames(*a, **k)
-                self._next_mode("no colour frame in 20 framesets")   # 05:12: 1920x1080 + depth gave none
+        def wait_for_frames(self, timeout_ms=5000, *a, **k):
+            """A picture taken after this call (as the real pipeline's next frameset)."""
+            with self.cond:
+                seq0 = self.seq
+                ok = self.cond.wait_for(lambda: self.seq > seq0 or self.bad, timeout=timeout_ms / 1000.0)
+                bad, small, err = self.bad, self.small, self.err
+            if bad:
+                self._next_mode("no colour frame in 60 framesets")
+                return self.wait_for_frames(timeout_ms)
+            if not ok:
+                raise RuntimeError(f"Frame didn't arrive within {timeout_ms}" + (f" ({err})" if err else ""))
+            return _Frames(small)
 
         def __getattr__(self, k):
             return getattr(self._p, k)

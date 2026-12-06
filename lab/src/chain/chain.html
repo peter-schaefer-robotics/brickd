@@ -160,7 +160,7 @@ th{color:var(--muted);font-weight:500}
     <span class="spacer"></span>
     <button id="newscene" title="New random scene with the shapes and colours set in the Debug card">↻ New scene</button>
     <button id="samescene" title="Rebuild the current scene (same seed)">Reset scene</button>
-    <button id="sortclass" title="No text: pick every free brick, inspect it (PatchCore + mark classifier) and drop it by class: clean -> green, circle -> cyan, cross / other defect -> pink">Sort all: class</button>
+    <button id="sortclass" title="No text: pick every free brick, inspect it (PatchCore + mark classifier) and drop it by class: good -> green, cross -> purple (pink plate), other problems (circle, anomaly score, unsure) -> blue (cyan plate)">Sort all: class</button>
     <button id="separate" title="Run the closed gripper through touching bricks (clusters, outlined orange on the planner picture) so they can be picked one by one">Separate clusters</button>
     <button id="sortcolour" title="No text, fastest: every free brick into the plate of its colour (green -> green, blue -> cyan, the rest -> pink), no inspection">Sort all: colour</button>
     <a class="muted" href="/api/session.jsonl" target="_blank" rel="noopener">session log</a>
@@ -203,6 +203,7 @@ th{color:var(--muted);font-weight:500}
           <div class="view"><span class="cap">top camera: fitted 3D bricks (physical camera), plate rims, track IDs</span><img data-frame="fits" alt="tracker 3D fits" hidden><div class="ph">appears once the tracker has seen the table</div></div>
           <div class="view"><span class="cap">depth: height above the table (overhead D415)</span><img data-frame="depth" alt="height map" hidden><div class="ph">appears when the overhead camera runs with depth</div></div>
           <div class="view"><span class="cap">last inspection: what the models saw, per view</span><img data-frame="inspect_sheet" alt="inspection evidence" hidden><div class="ph">appears after the first inspection</div></div>
+          <div class="view"><span class="cap">XO's top input: straight-down view with its X (brick) / O (drop spot)</span><img data-frame="xo_top" alt="XO top view" hidden><div class="ph">appears when XO runs (policy sort:xo)</div></div>
         </div>
         <h2 style="margin-top:10px">Brick textures <span class="r muted">top / long / short face per tracked brick</span></h2>
         <div class="views">
