@@ -30,17 +30,18 @@ class Brick:
     quadrant: str | None    # Q21 or None (off the grid)
     in_goal: str | None = None     # G# when the brick already rests in a goal object
     visible: bool = True           # visible from the overhead view (not buried under another brick)
+    skipped: str | None = None     # why the chain skips it for now (out of reach, not seen, the operator said ignore)
 
     @property
     def pickable(self) -> bool:
         """Free on the table (quadrant picks, layouts and look-alike checks use only these)."""
-        return self.visible and self.in_goal is None
+        return self.visible and self.in_goal is None and not self.skipped
 
     @property
     def can_pick(self) -> bool:
         """Can be picked by its ID: also out of a bowl or plate (owner 2026-12-05: "Gemma should be able to tell the
         VLA to pick from bowls")."""
-        return self.visible
+        return self.visible and not self.skipped
 
 
 @dataclass
@@ -149,7 +150,8 @@ class SceneIds:
         """Compact table Gemma reads next to the overlay image."""
         lines = ["BRICKS (pick targets):"]
         for b in self.bricks:
-            status = ("lies in " + b.in_goal + ", can be picked out by its ID") if b.in_goal and b.visible else \
+            status = f"SKIPPED ({b.skipped}): leave it out" if b.skipped else \
+                ("lies in " + b.in_goal + ", can be picked out by its ID") if b.in_goal and b.visible else \
                 "pickable" if b.pickable else "hidden/buried"
             m = re.search(r"(\d)x(\d)", b.kind or "")
             size = f", footprint {int(m.group(1)) * int(m.group(2))} studs" if m else ""

@@ -19,15 +19,20 @@ import numpy as np
 # Robot safety workspace for the TCP (configs/sim_env.yaml `workspace` x .10-.43, |y| <= .22, also the real safety
 # watchdog) and the measured IK reach ring (docs/orchestrator_example/reach.py, 2026-12-05: r 0.16-0.44 m).
 # Places keep 2 cm inside the box: a place on the edge (x = 0.10) tripped the sim safety watchdog on the way down.
-WORKSPACE_X = (0.12, 0.41)
-WORKSPACE_Y = (-0.20, 0.20)
-REACH_R = (0.16, 0.40)
+# Owner 2026-12-06 10:07: "arrangement tasks fail all the time, make it less scared": wider box (the sort rig tilts
+# the tool near the edge of the reach now), less jaw room, closer to plates and other bricks; fit_layout drops bricks
+# before it gives up.
+WORKSPACE_X = (0.11, 0.42)
+WORKSPACE_Y = (-0.24, 0.24)
+REACH_R = (0.14, 0.42)
 
 # Duplo footprints (m): length x width. Jaws close across the width, so they need room on the width sides.
 FOOTPRINT = {"brick_2x2": (0.032, 0.032), "brick_2x4": (0.064, 0.032)}
 DEFAULT_FOOTPRINT = (0.064, 0.032)
-JAW_ROOM = 0.020        # free table on each width side for the open jaws to come down and lift off
-GAP = 0.008             # free table on each length side
+JAW_ROOM = 0.012        # free table on each width side for the open jaws to come down and lift off (was 0.020)
+GAP = 0.004             # free table on each length side (was 0.008)
+GOAL_CLEAR = 0.010      # from a goal object's rim (was 0.02)
+BRICK_CLEAR = 0.038     # from a brick that stays (centre to centre, was 0.045)
 SHAPES = ("arc", "circle", "line", "grid")
 
 
@@ -209,8 +214,10 @@ def plan_layout(ids, shape, places, assignments, **kw):
         if not ref.isdigit() or not 1 <= int(ref) <= n:
             errors.append(f"assignment {i}: place {a['place']!r} is not 1..{n}")
             continue
-        if not b.pickable:
-            errors.append(f"assignment {i}: {b.id} is not pickable ({'already in ' + b.in_goal if b.in_goal else 'hidden'})")
+        if not b.can_pick:                     # left out, not an error (owner 10:07: "less scared"): the rest goes;
+            # a brick lying in a plate CAN be arranged (picked out of it): 10:23 B1 was left out "already in G3"
+            warnings.append(f"{b.id} left out: {b.skipped or 'hidden'}")
+            continue
         if b.id in seen_b:
             errors.append(f"assignment {i}: {b.id} is assigned twice")
         if int(ref) in seen_p:
@@ -252,12 +259,12 @@ def plan_layout(ids, shape, places, assignments, **kw):
     moving = {b.id for b, _ in pairs}
     for p in layout.places:
         for g in ids.goals:
-            if np.linalg.norm(p.xyz[:2] - g.xyz[:2]) < g.radius + 0.02:
+            if np.linalg.norm(p.xyz[:2] - g.xyz[:2]) < g.radius + GOAL_CLEAR:
                 errors.append(f"{p.id} lands on {g.id}; move the shape (center/radius/angles)")
         for b in ids.bricks:
             if b.id in moving or b.in_goal:
                 continue
-            if np.linalg.norm(p.xyz[:2] - b.xyz[:2]) < 0.045:
+            if np.linalg.norm(p.xyz[:2] - b.xyz[:2]) < BRICK_CLEAR:
                 errors.append(f"{p.id} is occupied by {b.id}, which is not part of the arrangement")
     if errors:
         return None, errors, warnings
@@ -307,7 +314,7 @@ def fit_layout(ids, shape, places, assignments, **given):
         r0 = float(given.get("radius_cm") or (24 if robot else 10))
         a0, a1 = float(given.get("start_deg", 50 if robot else 90)), float(given.get("end_deg", -50 if robot else -90))
         mid, span = (a0 + a1) / 2, a0 - a1
-        radii = sorted(range(18, 37) if robot else range(6, 17), key=lambda r: abs(r - r0))
+        radii = sorted(range(15, 41) if robot else range(5, 19), key=lambda r: abs(r - r0))
         for r in radii:
             for s in sorted(range(30, 181, 10), key=lambda s: abs(s - span)):
                 for shift in (0, 10, -10, 20, -20, 30, -30):
@@ -327,4 +334,94 @@ def fit_layout(ids, shape, places, assignments, **given):
         if lay is not None:
             adjusted = {k: v for k, v in change.items() if given.get(k) != v}
             return lay, [], warn, adjusted
+    # still nothing fits: fewer bricks (owner 10:06 "use fewer bricks, just do something") -- drop the last places
+    # (and their bricks) one by one, down to half, before giving up
+    try:
+        n = int(places)
+    except (TypeError, ValueError):
+        n = 0
+    pairs = assignments if isinstance(assignments, list) else [{"brick": k, "place": v} for k, v in (assignments or {}).items()]
+    def idx(a):
+        ref = str(a.get("place", "")).strip().upper().removeprefix("PLACE").strip().removeprefix("P")
+        return int(ref) if ref.isdigit() else 10 ** 6
+    for k in range(n - 1, max(2, (n + 1) // 2) - 1, -1):
+        keep = [a for a in pairs if isinstance(a, dict) and idx(a) <= k]
+        dropped = [str(a.get("brick")) for a in pairs if isinstance(a, dict) and idx(a) > k]
+        for _, change in [(0, {})] + sorted(candidates, key=lambda c: c[0]):
+            lay, err, warn = plan_layout(ids, shape, k, keep, **{**given, **change})
+            if lay is not None:
+                adjusted = {kk: v for kk, v in change.items() if given.get(kk) != v}
+                adjusted.update(places=k, left_out=dropped)
+                return lay, [], warn + [f"only {k} of {n} places fit: {', '.join(dropped)} stay where they are"], adjusted
     return None, errors, warnings, {}
+
+
+def layout_view(ids, shape, places, assignments, given, result) -> dict:
+    """Everything the console needs to draw one arrange call (owner 2026-12-06 10:40: "a proper visualiser for our
+    geometric planning"): the limits the planner checks (workspace box, reach ring, clearances), goal objects and
+    bricks with their keep-out circles, the fitted places (footprint + jaw-room keep-out, brick, order) and, when the
+    request was adjusted or failed, the places as requested with the errors. Plain JSON, metres, base frame."""
+    import re
+    layout, errors, warnings, adjusted = result
+    r2 = lambda v: [round(float(v[0]), 4), round(float(v[1]), 4)]
+    poly = lambda q: [r2(p) for p in q]
+
+    def kind_of(bid):
+        b = ids.get(bid) if bid else None
+        return getattr(b, "kind", None) or "brick_2x4"
+
+    def guide(params):
+        g = {"shape": params.get("shape")}
+        c = params.get("center")
+        try:
+            anchor = _anchor(ids, c if c is not None else ("robot" if params.get("shape") == "arc" else None), [], "center")
+        except Exception:
+            anchor = None
+        if anchor is not None:
+            g["center"] = r2(anchor)
+        for k in ("radius_cm", "start_deg", "end_deg", "spacing_cm", "rows", "cols", "start", "end", "orientation"):
+            if k in params:
+                g[k] = params[k]
+        return g
+
+    view = {"shape": str(shape), "ok": layout is not None, "errors": list(errors or []), "warnings": list(warnings or []),
+            "adjusted": {k: (round(v, 1) if isinstance(v, float) else v) for k, v in (adjusted or {}).items()},
+            "given": {k: v for k, v in (given or {}).items()},
+            "limits": {"workspace_x": WORKSPACE_X, "workspace_y": WORKSPACE_Y, "reach_r": REACH_R, "jaw_room": JAW_ROOM,
+                       "gap": GAP, "goal_clear": GOAL_CLEAR, "brick_clear": BRICK_CLEAR},
+            "goals": [{"id": g.id, "xy": r2(g.xyz), "radius": round(float(g.radius), 4), "color": g.color, "kind": g.kind}
+                      for g in ids.goals],
+            "bricks": [], "places": [], "requested": [], "order": []}
+    moving = {}
+    if layout is not None:
+        view["params"] = {k: v for k, v in layout.params.items()}
+        view["guide"] = guide(layout.params)
+        view["order"] = list(layout.order)
+        for p in layout.places:
+            k = kind_of(p.brick)
+            moving[p.brick] = p.id
+            view["places"].append({"id": p.id, "xy": r2(p.xyz), "yaw": round(float(p.yaw), 4), "brick": p.brick,
+                                   "kind": k, "foot": poly(_rect(p.xyz[:2], p.yaw, *FOOTPRINT.get(k, DEFAULT_FOOTPRINT))),
+                                   "keepout": poly(_keepout(p.xyz, p.yaw, k)),
+                                   "step": layout.order.index(p.brick) + 1 if p.brick in layout.order else None})
+    if layout is None or adjusted:                     # what was asked for, before the search moved it
+        try:
+            errs: list = []
+            made = generate(ids, shape, places, errors=errs, **(given or {}))
+        except Exception:
+            made = None
+        if made is not None:
+            pts, yaws, params = made
+            bad = {int(n) for e in (errors or []) for n in re.findall(r"\bP(\d+)\b", e)}
+            view["requested_guide"] = guide(params)
+            view["requested"] = [{"id": f"P{i + 1}", "xy": r2(pts[i]), "yaw": round(float(yaws[i]), 4),
+                                  "foot": poly(_rect(pts[i], yaws[i], *DEFAULT_FOOTPRINT)), "bad": (i + 1) in bad}
+                                 for i in range(len(pts))]
+    if isinstance(assignments, dict):
+        assignments = [{"brick": k, "place": v} for k, v in assignments.items()]
+    asked = {str(a.get("brick")): str(a.get("place")) for a in (assignments or []) if isinstance(a, dict)}
+    for b in ids.bricks:
+        view["bricks"].append({"id": b.id, "xy": r2(b.xyz), "color": b.color, "kind": b.kind, "in_goal": b.in_goal,
+                               "can_pick": bool(getattr(b, "can_pick", True)), "place": moving.get(b.id),
+                               "asked": b.id in asked, "stays": b.id not in moving and not b.in_goal})
+    return view
