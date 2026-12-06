@@ -156,12 +156,42 @@ class Policy:
     def __init__(self, path, device, cal):
         from lerobot.configs.policies import PreTrainedConfig
         from lerobot.policies.factory import get_policy_class, make_pre_post_processors
+        # OpenVINO backend (opt-in): SO101_POLICY_BACKEND=openvino (or --backend openvino) runs
+        # <checkpoint>/openvino/model.xml, the policy's action sampling exported with flow noise as an input
+        # (sorter's modal_export.py, or scripts/smolvla_ov_export.py on the laptop), on SO101_OV_DEVICE (GPU) at
+        # SO101_OV_PRECISION (default f32; f16 is what the chain and ~/sort_demo run for s4: 0.007 max error on 24
+        # real frames, 51 ms vs 143 ms PyTorch XPU; openvino#40374 reports GPU f16 wrong for another SmolVLA on
+        # Panther Lake, so check each new IR first). Pre- and post-processing stay LeRobot's. Anything else, or no IR
+        # next to the checkpoint: PyTorch as before.
+        self.ov = None
+        ir = Path(path) / 'openvino' / 'model.xml'
+        if os.environ.get('SO101_POLICY_BACKEND', '').lower() == 'openvino' and ir.exists():
+            device = 'cpu'  # LeRobot's processors run on the CPU; the IR runs on the OpenVINO device
         if device == 'xpu' and not (hasattr(torch, 'xpu') and torch.xpu.is_available()):
             device = 'cpu'
         self.device, self.bf16 = device, device in ('xpu', 'cuda')
         self.cfg = PreTrainedConfig.from_pretrained(path)
         self.cfg.device = device
-        self.policy = get_policy_class(self.cfg.type).from_pretrained(path, config=self.cfg).to(device).eval()
+        if os.environ.get('SO101_POLICY_BACKEND', '').lower() == 'openvino' and ir.exists():
+            import openvino as ov
+            ov_dev = os.environ.get('SO101_OV_DEVICE', 'GPU')
+            prec = os.environ.get('SO101_OV_PRECISION', 'f32')
+            cache = os.path.expanduser(os.environ.get('SO101_OV_CACHE', '~/so101-bench/ov_cache'))
+            compiled = ov.Core().compile_model(str(ir), ov_dev, {'PERFORMANCE_HINT': 'LATENCY', 'INFERENCE_PRECISION_HINT': prec,
+                                                                 'CACHE_DIR': cache})
+            self.ov = compiled.create_infer_request()
+            # each input port has several names (the export set the LeRobot key; get_any_name may return another)
+            known = set(self.cfg.image_features) | {'observation.state', 'observation.language.tokens',
+                                                    'observation.language.attention_mask', 'flow_noise'}
+            ports = {next(n for n in p.get_names() if n in known): p for p in compiled.inputs}
+            self.ov_names = list(ports)
+            self.ov_len = {n: p.get_partial_shape()[-1].get_length() for n, p in ports.items()}
+            self.ov_noise = ports['flow_noise'].get_partial_shape().to_shape()
+            self.ov_rng = np.random.default_rng()
+            self.device, self.bf16 = f'OpenVINO {ov_dev} {prec}', False
+            self.policy = None
+        else:
+            self.policy = get_policy_class(self.cfg.type).from_pretrained(path, config=self.cfg).to(device).eval()
         self.pre, self.post = make_pre_post_processors(self.cfg, pretrained_path=path,
                                                        preprocessor_overrides={'device_processor': {'device': device}})
         keys = list(self.cfg.image_features)  # trained with top -> camera1, hand -> camera2
@@ -188,13 +218,27 @@ class Policy:
                 im = cv2.resize(im, (w, h), interpolation=cv2.INTER_AREA)
             batch[k] = torch.as_tensor(np.ascontiguousarray(im)).permute(2, 0, 1).float() / 255.0
         batch = self.pre(batch)
-        with torch.inference_mode():
+        if self.ov is not None:
+            feed = {}
+            for name in self.ov_names:
+                if name == 'flow_noise':
+                    feed[name] = self.ov_rng.standard_normal(tuple(self.ov_noise)).astype(np.float32)
+                    continue
+                v = batch[name]
+                v = v.cpu().numpy()
+                if name.startswith('observation.language') and v.shape[-1] < self.ov_len[name]:  # IR: fixed length
+                    v = np.pad(v, [(0, 0)] * (v.ndim - 1) + [(0, self.ov_len[name] - v.shape[-1])])
+                feed[name] = v.astype(np.float32) if v.dtype == np.float64 else v
+            out = torch.from_numpy(np.asarray(self.ov.infer(feed)[0]).copy())
+            out = self.post(out)
+        else:
+          with torch.inference_mode():
             if self.bf16:
                 with torch.autocast(self.device, dtype=torch.bfloat16):
                     out = self.policy.predict_action_chunk(batch)
             else:
                 out = self.policy.predict_action_chunk(batch)
-        out = self.post(out)
+          out = self.post(out)
         out = out.float().cpu().numpy() if hasattr(out, 'cpu') else np.asarray(out, np.float32)
         out = out.reshape(-1, out.shape[-1])[:, :6]
         return np.array([sim_to_m100(x, self.cal) for x in out]) if self.sim else out
@@ -314,6 +358,12 @@ def main():
     p.add_argument('--go', action='store_true', help='move the arm (default: dry run)')
     p.add_argument('--selftest', action='store_true', help='load the policy and time predictions only')
     p.add_argument('--device', default='xpu')
+    p.add_argument('--backend', choices=('torch', 'openvino'),
+                   help='policy runtime (default: $SO101_POLICY_BACKEND, else torch). openvino needs <checkpoint>/openvino/'
+                        'model.xml (scripts/smolvla_ov_export.py); without one the policy runs on PyTorch')
+    p.add_argument('--ov-device', help='OpenVINO device for --backend openvino (default $SO101_OV_DEVICE, else GPU)')
+    p.add_argument('--ov-precision', choices=('f16', 'f32'),
+                   help='OpenVINO inference precision (default $SO101_OV_PRECISION, else f32)')
     p.add_argument('--horizon', type=int, default=None,
                    help='actions executed per prediction (default 25; 20 for a simulation-trained policy, as there)')
     p.add_argument('--max-seconds', type=float, default=10.0)
@@ -368,6 +418,9 @@ def main():
 
     a.checkpoint = checkpoint_path(a.checkpoint)
     prompt = prompt_for(a.brick) if a.brick else ''
+    for key, val in (('SO101_POLICY_BACKEND', a.backend), ('SO101_OV_DEVICE', a.ov_device), ('SO101_OV_PRECISION', a.ov_precision)):
+        if val:  # the flags override the environment (the chain sets its defaults there); unset: as before
+            os.environ[key] = val
     t0 = time.time()
     pol = Policy(a.checkpoint, a.device, json.loads(a.calib.read_text()))
     a.horizon = a.horizon or (SIM_HORIZON if pol.sim else 25)
