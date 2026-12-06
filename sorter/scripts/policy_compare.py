@@ -70,15 +70,20 @@ NAMES = list(POLICIES)  # GRAB+, s4, s4new, Pi0.5
 # Williams square for four policies: every policy once in every place of each row set, and every policy directly
 # follows every other one exactly once per square
 WILLIAMS = [[0, 1, 3, 2], [1, 2, 0, 3], [2, 3, 1, 0], [3, 0, 2, 1]]
-# (spot, brick, row of the square): each row three times in the main block, and within each group of four slots
-# (outside the zone; 2x2 inside; 2x4 inside) every row once, so there every policy is first, second, third and
-# fourth once (a second round reverses every order)
+# Without s4new, the three others go through all six orders, each twice in the main block (PERMS3; each policy 4x
+# first, second and third, near balanced inside/outside and per size). Two policies alone (--only A B, e.g. s4new s4
+# as a later block) take turns in ABBA order over the slots (each first 6x; 2:2 in every group of four).
+PERMS3 = [['GRAB+', 's4', 'Pi0.5'], ['GRAB+', 'Pi0.5', 's4'], ['s4', 'GRAB+', 'Pi0.5'], ['s4', 'Pi0.5', 'GRAB+'],
+          ['Pi0.5', 'GRAB+', 's4'], ['Pi0.5', 's4', 'GRAB+']]
+# (spot, brick, row of the Williams square, order of the three): each row three times in the main block, and within
+# each group of four slots (outside the zone; 2x2 inside; 2x4 inside) every row once, so there every policy is first,
+# second, third and fourth once (a second round reverses every order)
 BLOCKS = {
-    'main': [('Z2', 'orange 2x2', 1), ('Z1', 'green 2x4', 2), ('O1', 'red 2x2', 0), ('Z5', 'green 2x4', 3),
-             ('Z6', 'green 2x2', 2), ('O3', 'green 2x4', 1), ('Z3', 'orange 2x2', 3), ('Z8', 'green 2x4', 0),
-             ('O2', 'green 2x4', 2), ('Z7', 'red 2x2', 0), ('Z4', 'green 2x4', 1), ('O4', 'orange 2x2', 3)],
-    'onebytwo': [('Z2', 'blue 1x2', 0), ('Z5', 'blue 1x2', 1), ('Z7', 'blue 1x2', 2)],
-    'warmup': [('Z2', 'orange 2x2', 0)],
+    'main': [('Z2', 'orange 2x2', 1, 0), ('Z1', 'green 2x4', 2, 3), ('O1', 'red 2x2', 0, 4), ('Z5', 'green 2x4', 3, 1),
+             ('Z6', 'green 2x2', 2, 2), ('O3', 'green 2x4', 1, 5), ('Z3', 'orange 2x2', 3, 3), ('Z8', 'green 2x4', 0, 0),
+             ('O2', 'green 2x4', 2, 1), ('Z7', 'red 2x2', 0, 4), ('Z4', 'green 2x4', 1, 5), ('O4', 'orange 2x2', 3, 2)],
+    'onebytwo': [('Z2', 'blue 1x2', 0, 0), ('Z5', 'blue 1x2', 1, 3), ('Z7', 'blue 1x2', 2, 4)],
+    'warmup': [('Z2', 'orange 2x2', 0, 0)],
 }
 S4NEW = [str(H / 'so101-models/s4new_latest')]  # set by --s4new
 DROP_AFTER = {'Pi0.5': 4}  # fixed beforehand: a challenger with 0 of its first 4 held is left out
@@ -86,8 +91,18 @@ INTERVENTIONS = {'s': 'stopped the run', 'p': 'moved or held the brick', 'a': 'h
                  'd': 'detection or prompt wrong'}
 
 
-def order(row, round_no=1):
-    o = [NAMES[i] for i in WILLIAMS[row]]
+def order(slot, k, active, round_no=1):
+    """The policies' order for slot number k: the Williams row with all four, the six orders with the three without
+    s4new, ABBA with two, the Williams row's order otherwise; a second round reverses it."""
+    _, _, row, perm3 = slot
+    if set(active) == set(NAMES):
+        o = [NAMES[i] for i in WILLIAMS[row]]
+    elif set(active) == set(PERMS3[0]):
+        o = list(PERMS3[perm3])
+    elif len(active) == 2:
+        o = list(active) if (k - 1) % 4 in (0, 3) else list(active)[::-1]
+    else:
+        o = [n for n in (NAMES[i] for i in WILLIAMS[row]) if n in active]
     return o if round_no % 2 else o[::-1]
 
 
@@ -159,7 +174,8 @@ def main():
     p.add_argument('block', nargs='?', default='main', choices=list(BLOCKS))
     p.add_argument('--round', type=int, default=1)
     p.add_argument('--from', dest='first', type=int, default=1, help='first slot of the block')
-    p.add_argument('--without', nargs='*', default=[], help='leave these policies out (e.g. Pi0.5)')
+    p.add_argument('--without', nargs='*', default=[], help='leave these policies out (e.g. s4new until it is ready)')
+    p.add_argument('--only', nargs='*', default=[], help='only these policies, e.g. --only s4new s4 (two: ABBA order)')
     p.add_argument('--s4new', default=S4NEW[0], help='folder of the retrained s4 (default ~/so101-models/s4new_latest)')
     p.add_argument('--spots', action='store_true', help='only draw the spots onto the reference top picture')
     a = p.parse_args()
@@ -170,7 +186,12 @@ def main():
     if pi05_scripted():  # the same execution and verdict as the others, its own start pose
         POLICIES['Pi0.5'] = dict(cmd=[str(H / 'so101-vla-env/bin/python'), str(H / 'grasp_pi05.py'), *COMMON])
     print(f"Pi0.5 runs {'from the script (~/grasp_pi05.py)' if POLICIES['Pi0.5']['cmd'] else 'by hand from Studio'}")
-    left_out = set(a.without)
+    active = [n for n in (a.only or NAMES) if n not in a.without]
+    unknown = [n for n in active if n not in POLICIES]
+    if unknown or not active:
+        sys.exit(f'unknown policies {unknown}: choose from {NAMES}')
+    left_out = set(NAMES) - set(active)
+    print(f'policies: {", ".join(active)}')
     if 's4new' not in left_out and not (Path(S4NEW[0]) / 'config.json').exists():
         sys.exit(f'no retrained s4 at {S4NEW[0]}: give its folder with --s4new, or leave it out with --without s4new')
     log = H / f'so101-data/grasp_tests/policy_compare_{datetime.now():%Y-%m-%d}.csv'
@@ -189,13 +210,13 @@ def main():
     print(__doc__.split('\n\n')[2])
     slots = BLOCKS[a.block]
     for k in range(a.first, len(slots) + 1):
-        spot, brick, perm = slots[k - 1]
+        spot, brick = slots[k - 1][:2]
         x, y = SPOTS[spot]
-        for i, name in enumerate(order(perm, a.round)):
+        for i, name in enumerate(order(slots[k - 1], k, active, a.round)):
             if name in left_out:
                 continue
             for attempt in (1, 2):  # a run spoiled by a wrong detection or prompt is repeated once
-                ans = input(f'\n[{a.block} {a.round}, slot {k}/{len(slots)}, run {i + 1}/{len(NAMES)}: {name}] Lay the {brick} '
+                ans = input(f'\n[{a.block} {a.round}, slot {k}/{len(slots)}, run {i + 1}/{len(active)}: {name}] Lay the {brick} '
                             f'{"again " if i or attempt > 1 else ""}on {spot} (x {x:g}, y {y:+g} cm), studs up, hands out; '
                             'Enter = go, s = skip, q = quit: ').strip().lower()
                 if ans == 'q':
