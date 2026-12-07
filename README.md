@@ -30,6 +30,16 @@ anomaly detector and a mark classifier judge it, and inverse kinematics places i
 
 <p align="center"><img src="assets/pipeline.svg" width="900" alt="brickd pipeline: speech, plan, see, grasp, inspect, place"></p>
 
+**Highlights**
+
+- **Language in, closed loop out.** Gemma plans with tools (`choose_targets`, `submit_command_chain`). It gets every
+  inspection report back, decides the drop-off itself and asks you when an order is unclear.
+- **Defects caught before the grasp.** The top camera fits a 3D box to every brick and unwraps its visible faces into
+  textures. If the mark classifier is already sure from above (≥ 0.9), the brick skips the inspection station.
+- **The camera may move.** Every 3 s the top view is matched against a reference view (ORB homography), so a bumped
+  camera is corrected on the fly: 16 px of drift became 0.3–0.5 px. After a hard knock, one call re-bases the camera
+  live, without a restart.
+
 ## Results
 
 **Simulation to real.** The grasp policy is a SmolVLA trained on 2,400 simulated episodes with randomised lighting,
