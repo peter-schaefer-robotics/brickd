@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>brickd · SO-101 scene</title>
+<link rel="stylesheet" href="fonts.css">
+<style>
+/* VOICE: a silent product film, slow and certain
+   IDEA: one pool of light on a black stage, the arm steps out of the dark
+   PICTURE: the white SO-101 picking a signal-red brick off a slate block
+   COLOUR and TYPE: pure black, white, Signal Red #FF2E1F; Unbounded 900 + Geist Mono
+   LAYOUT: full-bleed canvas, wordmark bottom-left, one status line, pose panel on demand */
+:root{color-scheme:dark;--red:#FF2E1F;--ink:#fff;--dim:#8a8a8a}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%;background:#000;color:var(--ink);overflow:hidden}
+body{font:13px/1.4 "Geist Mono",ui-monospace,monospace}
+canvas{display:block;position:fixed;inset:0;width:100%;height:100%;touch-action:none}
+.mark{position:fixed;left:max(4vw,18px);bottom:max(3.5vh,16px);font:900 clamp(26px,3.4vw,44px)/1 Unbounded,system-ui,sans-serif;letter-spacing:-.02em;pointer-events:none}
+.status{position:fixed;left:max(4vw,18px);top:max(3.5vh,16px);color:var(--dim);display:flex;gap:10px;align-items:center;pointer-events:none}
+.status i{width:8px;height:8px;border-radius:50%;background:#444;display:inline-block}
+.status.live i{background:var(--red);box-shadow:0 0 10px var(--red)}
+.status.replay i{background:#fff}
+.legend{position:fixed;left:max(4vw,18px);top:calc(max(3.5vh,16px) + 26px);color:#666;display:none;gap:10px;align-items:center;pointer-events:none}
+.legend.on{display:flex}
+.legend i{width:8px;height:8px;background:rgba(255,46,31,.4);outline:1px solid var(--red);display:inline-block}
+.tag{position:fixed;left:0;top:0;transform:translate(-50%,-260%);display:flex;gap:8px;align-items:center;color:#fff;white-space:nowrap;opacity:0;transition:opacity .6s;pointer-events:none;font-weight:500;text-shadow:0 0 6px #000,0 0 2px #000}
+.tag i{width:9px;height:9px;border-radius:50%;background:var(--red)}
+.tag.on{opacity:1}
+.tag.plain i{background:#fff}
+.camtag{position:fixed;left:0;top:0;transform:translate(-50%,-190%);color:#cfcfcf;white-space:nowrap;opacity:0;transition:opacity .3s;pointer-events:none;font-size:11px;text-shadow:0 0 5px #000,0 0 2px #000}
+.camtag i{display:none}
+.camtag.on{opacity:1}
+.ctrl{position:fixed;right:max(4vw,18px);bottom:max(3.5vh,16px);display:flex;gap:8px}
+button{font:inherit;color:#fff;background:#111;border:1px solid #2a2a2a;border-radius:22px;min-height:44px;padding:0 18px;cursor:pointer}
+button:hover{border-color:#555}button:focus-visible{outline:2px solid #fff;outline-offset:2px}
+.panel{position:fixed;right:max(4vw,18px);top:max(3.5vh,16px);width:min(320px,calc(100vw - 36px));background:rgba(10,10,10,.92);border:1px solid #222;border-radius:14px;padding:16px;display:none}
+.panel.on{display:block}
+.panel label{display:grid;grid-template-columns:1fr auto;gap:2px 8px;margin-bottom:10px;color:var(--dim)}
+.panel label b{color:#fff;font-weight:500;text-align:right;font-variant-numeric:tabular-nums}
+.panel input{grid-column:1/-1;width:100%;accent-color:#fff;height:22px}
+.panel .row{display:flex;gap:8px;margin-top:6px}
+.load{position:fixed;inset:0;display:grid;place-items:center;color:var(--dim);pointer-events:none;transition:opacity .8s}
+.load.done{opacity:0}
+.hint{position:fixed;right:max(4vw,18px);bottom:calc(max(3.5vh,16px) + 54px);color:#555;pointer-events:none;text-align:right}
+@media(max-width:600px){.hint{display:none}}
+.embed .mark,.embed .status,.embed .hint,.embed .ctrl,.embed .panel,.embed:not(.unk) .legend{display:none!important}
+.deck .load{display:none!important}
+.deck.notags .tag{display:none}
+.deck .tag{font:500 22px/1.2 "Geist Mono",ui-monospace,monospace;transform:translate(-50%,-150%);text-shadow:0 0 8px #000,0 0 3px #000}
+.embed .tag{transform:translate(-50%,-170%)}.embed .tag.plain i{display:none}   /* inside the run console (?embed=1): the console has its own */
+</style>
+
+</head>
+<body>
+<div class="load" id="load">loading so-101</div>
+<div class="status" id="status"><i></i><span id="statusText">sample run · scripted motion, not live data</span></div>
+<div class="legend" id="legend"><i></i><span>red box · seen by the cameras, not a known brick or plate</span></div>
+<div class="tag" id="tag"><i></i><span>defect · 0.94</span></div>
+<div class="mark">brickd</div>
+<div class="hint" id="hint">drag to orbit · space replay · p pose</div>
+<div class="ctrl"><button id="bCams" type="button" hidden>cameras</button><button id="bReplay" type="button">replay</button><button id="bPose" type="button">pose</button></div>
+<div class="panel" id="panel">
+  <div id="sliders"></div>
+  <div class="row"><button id="bCopy" type="button">copy pose</button><button id="bIntro" type="button">back to intro</button></div>
+</div>
+
+<script src="data.js" defer></script>
+<script src="scene.js" defer></script>
+</body>
+</html>
