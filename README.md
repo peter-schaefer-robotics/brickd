@@ -112,7 +112,7 @@ Tests without hardware: `cd lab && PYTHONPATH=. pytest -q tests/test_orchestrato
 
 <p align="center"><img src="assets/team.jpg" width="600" alt="The four team members holding the first-place check of the Intel Physical AI Challenge"></p>
 
-Julian Mörk · Tomo Clement · Bernhard Viertel · Peter Schaefer
+Bernhard Viertel · Julian Mörk · Peter Schaefer · Tomo Clement
 
 ## License
 
