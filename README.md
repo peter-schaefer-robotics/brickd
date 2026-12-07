@@ -14,7 +14,8 @@ entirely on one Intel Core Ultra laptop.
   <a href="https://peter-schaefer-robotics.github.io/brickd/media/demo_inspect.mp4">▶ Video: grasp and inspect</a> ·
   <a href="https://peter-schaefer-robotics.github.io/brickd/media/demo_sort.mp4">▶ Video: sorting</a> ·
   <a href="https://peter-schaefer-robotics.github.io/brickd/">Pitch deck</a> ·
-  <a href="docs/brickd_report.pdf">Project report (PDF)</a>
+  <a href="docs/brickd_report.pdf">Project report (PDF)</a> ·
+  <a href="https://huggingface.co/collections/peter-schaefer-robotics/team-brickd-intel-physical-ai-challenge-2026-6b1732a8521c428e95dc4e65">Models on Hugging Face</a>
 </p>
 
 ## What it does
@@ -116,4 +117,5 @@ Bernhard Viertel · Julian Mörk · Peter Schaefer · Tomo Clement
 
 ## License
 
-The code is released under the [MIT License](LICENSE).
+The code is released under the [MIT License](LICENSE). The models on [Hugging Face](https://huggingface.co/collections/peter-schaefer-robotics/team-brickd-intel-physical-ai-challenge-2026-6b1732a8521c428e95dc4e65) carry their own
+licenses: Apache-2.0 for the SmolVLA policies, AGPL-3.0 for the YOLO models.
