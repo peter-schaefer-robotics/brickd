@@ -1,4 +1,4 @@
-# brickd: Winner of the Intel Physical AI Challenge 2026 in Zurich
+# Team brickd: Winner of the Intel Physical AI Challenge 2026 in Zurich
 
 🏆 **1st place and €5,000 prize**, awarded by Intel Robotics on 6 December 2026.
 
