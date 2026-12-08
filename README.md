@@ -62,6 +62,20 @@ recording: [`console_gemma_plan.mp4`](docs/media/console_gemma_plan.mp4).
 on llama.cpp, on a Ryzen laptop instead of the Core Ultra, so the latencies differ from the robot's. The twin pane is
 hidden in this capture.</sub>
 
+## Arranging by colour
+
+"Arrange the bricks in a half circle around the robot, sorted by colour": Gemma calls the geometric planner, which fits
+the widest arc the arm reaches, orders the places by hue and picks an order in which no brick is put where another one
+still lies.
+
+| On the real arm | In the console |
+|---|---|
+| <img src="docs/media/layout_real.gif" width="440" alt="The real SO-101 moving six bricks into a rough half circle in front of it"> | <img src="docs/media/layout_twin.gif" width="520" alt="The console's twin view: the half circle, an arrow from every brick to its place, and the plan from above"> |
+| 6 December, 4× speed: the bricks end up in a rough half circle, not yet the clean arc of the plan. [MP4](docs/media/layout_real.mp4) | The same request on the sim stand-in with the real Gemma plan. The 3D twin draws the arc and an arrow from each brick to its place; a line disappears once its brick is down. Right: the console's Plan panel from above. [MP4](docs/media/layout_twin.mp4) |
+
+<sub>The arrows in the 3D twin come from a small overlay added for this recording; the Plan panel is the console's
+own. Sim stand-in with scripted IK on a Ryzen laptop, no receptacles in the scene.</sub>
+
 ## Results
 
 **Simulation to real.** The grasp policy is a SmolVLA trained on 2,400 simulated episodes with randomised lighting,
