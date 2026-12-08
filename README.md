@@ -40,6 +40,23 @@ anomaly detector and a mark classifier judge it, and inverse kinematics places i
   camera is corrected on the fly: 16 px of drift became 0.3–0.5 px. After a hard knock, one call re-bases the camera
   live, without a restart.
 
+## Talking to it
+
+<p align="center"><img src="docs/media/console_gemma_plan.gif" width="800" alt="The run console: an instruction goes in, Gemma plans, the arm works through the steps"></p>
+
+You type or say an instruction. Gemma 4 E4B turns it into tool calls (`choose_targets`, then `submit_command_chain`),
+the plan checker validates them, and the chain works through the steps while the console shows the headline
+(*Working.* → *Picking B2.* → *Placing on G2.* → *Done.*), the step dots, and plan / policy / cycle latencies. Full
+recording: [`console_gemma_plan.mp4`](docs/media/console_gemma_plan.mp4).
+
+| | |
+|---|---|
+| ![Console while picking](docs/media/console_picking.jpg) | ![The Run drawer: instruction, Gemma's steps with results, model calls](docs/media/console_plan_drawer.jpg) |
+
+<sub>Recorded with the console's sim rig (MuJoCo arm, scripted IK instead of the policy) and the real Gemma 4 E4B Q4_0
+on llama.cpp, on a Ryzen laptop instead of the Core Ultra, so the latencies differ from the robot's. The 3D twin pane is
+empty in this capture.</sub>
+
 ## Results
 
 **Simulation to real.** The grasp policy is a SmolVLA trained on 2,400 simulated episodes with randomised lighting,
@@ -65,6 +82,22 @@ clean brick was flagged.
 
 **Perception.** The brick detector is a YOLO11n-seg trained on 1,547 real frames that were labelled automatically, with
 no hand labels. On a hand-checked test set from held-out episodes it reaches F1 0.97 (158 of 162 bricks found).
+
+## What it looks like
+
+<p align="center"><img src="docs/media/real_sort_3plates.gif" width="640" alt="The SO-101 sorting Duplo bricks into three plates on the real table (5x speed)"></p>
+<p align="center"><sub>The real arm sorting bricks onto the pink, green and blue plates (5× speed).</sub></p>
+
+![What the system sees on the real rig: the detector finds bricks and plates, the hand camera guides the grasp, the side camera inspects the brick, a drawn circle marks it as defective](docs/media/hero.jpg)
+
+| | |
+|---|---|
+| ![Brick detector on real top-camera frames](docs/media/brickseg_real_top.jpg) | **Seeing.** YOLO11n-seg on the real top camera, trained on 1,547 auto-labelled frames (no hand labels). It finds the five brick colours and the plates at 2.4 ms per frame on the NPU. |
+| ![GRAB+ grasp, simulated hand camera](docs/media/grabplus_grasp.gif) | **Learning to grasp in simulation.** GRAB+ sees only the hand camera. It was trained on 8,826 grasp/release segments from a MuJoCo twin of our table, starting from the sim-only policy s4. |
+| ![GRAB+ checkpoints vs s4](docs/media/grabplus_checkpoints.png) | **Picking the checkpoint by closed-loop sim eval, not loss.** On the same 108 trials, the 10k checkpoint grasps 78 % (s4: 43 %). Later checkpoints copy a teacher flaw and get worse. |
+| ![18 inspection views of one brick](docs/media/station_sheet_circle.jpg) | **Inspection.** The arm turns each brick through 18 views in front of the side camera. A drawn mark shows only in some views, so the worst view decides. |
+| ![Clean faces and marks after masking](docs/media/inspection_masked_crops.jpg) | **What the inspection models see.** The held brick is cut out (jaws and background black). YOLO classifier: clean / circle / cross. PatchCore: "anything wrong?" |
+| ![Twin SmolVLA eval](docs/media/twin_eval.gif) | **The digital twin.** A SmolVLA trained on 1,000 kinematic demos in Tomo's twin of the real table, here in a held-out eval. |
 
 ## Every chip has a job
 
