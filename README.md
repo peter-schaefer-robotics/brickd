@@ -102,7 +102,7 @@ no hand labels. On a hand-checked test set from held-out episodes it reaches F1 
 | ![GRAB+ checkpoints vs s4](docs/media/grabplus_checkpoints.png) | **Picking the checkpoint by closed-loop sim eval, not loss.** On the same 108 trials, the 10k checkpoint grasps 78 % (s4: 43 %). Later checkpoints copy a teacher flaw and get worse. |
 | ![18 inspection views of one brick](docs/media/station_sheet_circle.jpg) | **Inspection.** The arm turns each brick through 18 views in front of the side camera. A drawn mark shows only in some views, so the worst view decides. |
 | ![Clean faces and marks after masking](docs/media/inspection_masked_crops.jpg) | **What the inspection models see.** The held brick is cut out (jaws and background black). YOLO classifier: clean / circle / cross. PatchCore: "anything wrong?" |
-| ![Twin SmolVLA eval](docs/media/twin_eval.gif) | **The digital twin.** A SmolVLA trained on 1,000 kinematic demos in Tomo's twin of the real table, here in a held-out eval. |
+| ![Twin SmolVLA grasping a held-out brick](docs/media/twin_eval.gif) | **The digital twin.** A SmolVLA trained on 1,000 kinematic demos in a digital twin of the real table grasps and lifts a brick in a held-out eval scene (top, side and hand camera). |
 
 ## Every chip has a job
 
