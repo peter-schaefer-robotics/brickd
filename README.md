@@ -1,5 +1,10 @@
 # Team brickd: Winner of the Intel Physical AI Challenge 2026 in Zurich
 
+<p align="center">
+  <a href="docs/media/brickd_trailer.mp4"><img src="docs/media/brickd_trailer.gif" width="720" alt="brickd trailer: the challenge, the digital twin, 2,400 simulated episodes, first place"></a>
+  <br><sub>The brickd trailer (46 s). <a href="docs/media/brickd_trailer.mp4">▶ MP4</a></sub>
+</p>
+
 🏆 **1st place and €5,000 prize**, awarded by Intel Robotics on 6 December 2026.
 
 **Pick. Inspect. Place.** A robot cell that checks every part before it places it, steered by voice and running
@@ -54,8 +59,8 @@ recording: [`console_gemma_plan.mp4`](docs/media/console_gemma_plan.mp4).
 | ![Console while picking](docs/media/console_picking.jpg) | ![The Run drawer: instruction, Gemma's steps with results, model calls](docs/media/console_plan_drawer.jpg) |
 
 <sub>Recorded with the console's sim rig (MuJoCo arm, scripted IK instead of the policy) and the real Gemma 4 E4B Q4_0
-on llama.cpp, on a Ryzen laptop instead of the Core Ultra, so the latencies differ from the robot's. The 3D twin pane is
-empty in this capture.</sub>
+on llama.cpp, on a Ryzen laptop instead of the Core Ultra, so the latencies differ from the robot's. The twin pane is
+hidden in this capture.</sub>
 
 ## Results
 
